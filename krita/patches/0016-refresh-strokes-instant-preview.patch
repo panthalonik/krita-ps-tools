@@ -899,7 +899,7 @@ index 8a83aae..26b1778 100644
  
  Filter * FilterMask::filter()
 diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
-index b1c1078..de8bb24 100644
+index b1c1078..f5cb193 100644
 --- a/libs/libkis/Node.cpp
 +++ b/libs/libkis/Node.cpp
 @@ -48,6 +48,7 @@
@@ -922,14 +922,22 @@ index b1c1078..de8bb24 100644
  }
  
  
-@@ -537,7 +542,16 @@ bool Node::hasKeyframeAtTime(int frameNumber)
+@@ -537,7 +542,24 @@ bool Node::hasKeyframeAtTime(int frameNumber)
  void Node::setVisible(bool visible)
  {
      if (!d->node) return;
 +    if (visible == d->node->visible()) return;
      d->node->setVisible(visible);
 +    // ps_tools patch (0016): see setOpacity()
-+    KisNodeRefreshStrokeStrategy::requestRefresh(d->image.toStrongRef(), d->node);
++    KisImageSP image = d->image.toStrongRef();
++    KisGroupLayer *group = qobject_cast<KisGroupLayer*>(d->node.data());
++    if (image && visible && group && group->passThroughMode() && d->node->parent()) {
++        // like KisNodePropertyListCommand: a Pass Through group that shows up
++        // again changes how its parent is composited
++        image->refreshGraphAsync(d->node->parent());
++        return;
++    }
++    KisNodeRefreshStrokeStrategy::requestRefresh(image, d->node);
 +}
 +
 +void Node::refresh()
@@ -939,7 +947,7 @@ index b1c1078..de8bb24 100644
  }
  
  
-@@ -607,6 +621,12 @@ bool Node::setPixelData(QByteArray value, int x, int y, int w, int h)
+@@ -607,6 +629,12 @@ bool Node::setPixelData(QByteArray value, int x, int y, int w, int h)
          return false;
      }
      dev->writeBytes((const quint8*)value.constData(), x, y, w, h);
