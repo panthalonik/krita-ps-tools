@@ -12,10 +12,10 @@ index 57737c1..4e2ea3b 100644
     KisRunnableStrokeJobsInterface.cpp
 diff --git a/libs/image/KisNodeRefreshStrokeStrategy.cpp b/libs/image/KisNodeRefreshStrokeStrategy.cpp
 new file mode 100644
-index 0000000..ad11220
+index 0000000..a159a5e
 --- /dev/null
 +++ b/libs/image/KisNodeRefreshStrokeStrategy.cpp
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,428 @@
 +/*
 + *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
 + *
@@ -24,10 +24,12 @@ index 0000000..ad11220
 +
 +#include "KisNodeRefreshStrokeStrategy.h"
 +
++#include <QCoreApplication>
 +#include <QHash>
 +#include <QMutex>
 +#include <QMutexLocker>
 +#include <QPair>
++#include <QThread>
 +#include <QVector>
 +
 +#include <algorithm>
@@ -38,6 +40,7 @@ index 0000000..ad11220
 +#include "kis_node.h"
 +#include "kis_lod_transform.h"
 +#include "kis_paintop_utils.h"
++#include "kis_post_execution_undo_adapter.h"
 +#include "krita_utils.h"
 +#include "kis_node_filter_interface.h"
 +#include "filter/kis_filter.h"
@@ -53,10 +56,26 @@ index 0000000..ad11220
 + * stroke starts working (take()); after that a new request needs a new stroke.
 + * That is what merges the many changes of a dragged slider: while one frame
 + * is being computed, all the changes that come in wait in one stroke.
++ *
++ * Commands are run once, by the half of the stroke that runs first (the
++ * Instant Preview one when there is one); the full resolution half redraws
++ * their nodes and puts them on the undo stack.
 + */
 +struct KisNodeRefreshStrokeStrategy::SharedRequests
 +{
 +    using Item = QPair<KisNodeSP, QRect>;
++
++    struct Command {
++        KUndo2CommandSP command;
++        KisNodeSP node;
++        bool undoable {true};
++    };
++
++    struct Snapshot {
++        QVector<Item> items;
++        QVector<Command> commands;
++        bool runCommands {false};      // this half is the first one: run them
++    };
 +
 +    bool tryAdd(KisNodeSP node, const QRect &rect) {
 +        QMutexLocker l(&mutex);
@@ -73,20 +92,52 @@ index 0000000..ad11220
 +        return true;
 +    }
 +
-+    QVector<Item> take() {
++    bool tryAddCommand(KisNodeSP node, KUndo2CommandSP command, bool undoable) {
 +        QMutexLocker l(&mutex);
-+        started = true;
-+        return items;
++        if (started) return false;
++
++        Command c;
++        c.command = command;
++        c.node = node;
++        c.undoable = undoable;
++        commands.append(c);
++        return true;
 +    }
 +
-+    QVector<Item> peek() {
++    Snapshot take() {
 +        QMutexLocker l(&mutex);
-+        return items;
++        started = true;
++
++        Snapshot s;
++        s.items = items;
++        s.commands = commands;
++        s.runCommands = !commandsRun;
++        commandsRun = true;
++        return s;
++    }
++
++    QVector<KisNodeSP> nodes() {
++        QMutexLocker l(&mutex);
++        QVector<KisNodeSP> result;
++        for (const Item &item : items) result << item.first;
++        for (const Command &c : commands) result << c.node;
++        return result;
++    }
++
++    /// the full resolution half took care of the commands (undo stack)
++    bool markFinished() {
++        QMutexLocker l(&mutex);
++        const bool wasFinished = finished;
++        finished = true;
++        return wasFinished;
 +    }
 +
 +    QMutex mutex;
 +    bool started {false};
++    bool commandsRun {false};
++    bool finished {false};
 +    QVector<Item> items;
++    QVector<Command> commands;
 +};
 +
 +
@@ -123,7 +174,7 @@ index 0000000..ad11220
 +        KisFilterConfigurationSP config = filterNode->filter();
 +        if (config) {
 +            KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
-+            if (filter && !filter->supportsLevelOfDetail(config.data(), levelOfDetail)) {
++            if (filter && !filter->supportsLevelOfDetail(config, levelOfDetail)) {
 +                return false;
 +            }
 +        }
@@ -131,20 +182,23 @@ index 0000000..ad11220
 +    return true;
 +}
 +
++bool isGuiThread()
++{
++    return QCoreApplication::instance() &&
++        QThread::currentThread() == QCoreApplication::instance()->thread();
 +}
 +
-+
-+void KisNodeRefreshStrokeStrategy::requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect)
++/// adds to the stroke waiting for \p image (not started yet), or starts a new one
++template <typename AddFunc>
++void addToPendingStroke(KisImageSP image, AddFunc add)
 +{
-+    if (!image || !node) return;
-+
-+    SharedRequestsSP requests;
++    KisNodeRefreshStrokeStrategy::SharedRequestsSP requests;
 +    {
 +        QMutexLocker l(&s_pendingMutex);
 +
 +        requests = s_pending.value(image.data()).toStrongRef();
-+        if (requests && requests->tryAdd(node, rect)) {
-+            return;     // the stroke waiting in the queue will draw it too
++        if (requests && add(requests)) {
++            return;     // the stroke waiting in the queue will do it too
 +        }
 +
 +        for (auto it = s_pending.begin(); it != s_pending.end();) {
@@ -155,13 +209,49 @@ index 0000000..ad11220
 +            }
 +        }
 +
-+        requests.reset(new SharedRequests());
-+        requests->tryAdd(node, rect);
++        requests.reset(new KisNodeRefreshStrokeStrategy::SharedRequests());
++        add(requests);
 +        s_pending.insert(image.data(), requests);
 +    }
 +
 +    KisStrokeId id = image->startStroke(new KisNodeRefreshStrokeStrategy(image, requests));
 +    image->endStroke(id);
++}
++
++}
++
++
++void KisNodeRefreshStrokeStrategy::requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect)
++{
++    if (!image || !node) return;
++
++    if (!isGuiThread()) {
++        node->setDirty(rect.isEmpty() ? node->extent() : rect);
++        return;
++    }
++
++    addToPendingStroke(image, [node, rect] (SharedRequestsSP requests) {
++        return requests->tryAdd(node, rect);
++    });
++}
++
++bool KisNodeRefreshStrokeStrategy::requestCommand(KisImageSP image, KisNodeSP node, KUndo2Command *command, bool undoable)
++{
++    if (!image || !node || !command || !isGuiThread()) return false;
++
++    KUndo2CommandSP cmd(command);
++    addToPendingStroke(image, [node, cmd, undoable] (SharedRequestsSP requests) {
++        return requests->tryAddCommand(node, cmd, undoable);
++    });
++    return true;
++}
++
++
++bool KisNodeRefreshStrokeStrategy::hasUnfinishedStrokes(KisImageSP image)
++{
++    if (!image) return false;
++    QMutexLocker l(&s_pendingMutex);
++    return bool(s_pending.value(image.data()).toStrongRef());
 +}
 +
 +
@@ -173,17 +263,17 @@ index 0000000..ad11220
 +    m_d->requests = requests;
 +
 +    // a barrier: starts only when the updates already in the queue (the
-+    // previous frame) are done - the frames do not pile up
-+    enableJob(JOB_INIT, true, KisStrokeJobData::BARRIER);
++    // previous frame) are done - the frames do not pile up; and nothing else
++    // runs while it changes the layer properties
++    enableJob(JOB_INIT, true, KisStrokeJobData::BARRIER, KisStrokeJobData::EXCLUSIVE);
 +    enableJob(JOB_DOSTROKE);
 +    enableJob(JOB_CANCEL, true, KisStrokeJobData::BARRIER);
 +
-+    // a background redraw: it must not end the user's stroke, clear the redo
-+    // stack or be dropped by Esc / Ctrl+Z (the canvas would show stale pixels)
++    // a background redraw: it must not end the user's stroke or clear the
++    // redo stack (the commands it puts on the undo stack do that themselves)
 +    setRequestsOtherStrokesToEnd(false);
 +    setClearsRedoOnStart(false);
 +    setCanForgetAboutMe(false);
-+    setAsynchronouslyCancellable(false);
 +}
 +
 +KisNodeRefreshStrokeStrategy::KisNodeRefreshStrokeStrategy(const KisNodeRefreshStrokeStrategy &rhs, int levelOfDetail)
@@ -204,8 +294,8 @@ index 0000000..ad11220
 +
 +KisStrokeStrategy* KisNodeRefreshStrokeStrategy::createLodClone(int levelOfDetail)
 +{
-+    Q_FOREACH (const SharedRequests::Item &item, m_d->requests->peek()) {
-+        if (!nodeSupportsLod(item.first, levelOfDetail)) return 0;
++    Q_FOREACH (KisNodeSP node, m_d->requests->nodes()) {
++        if (!nodeSupportsLod(node, levelOfDetail)) return 0;
 +    }
 +
 +    KisNodeRefreshStrokeStrategy *clone = new KisNodeRefreshStrokeStrategy(*this, levelOfDetail);
@@ -220,19 +310,18 @@ index 0000000..ad11220
 +
 +    // the LodN half takes the requests first; the Lod0 half (later, in the
 +    // background) redraws the same nodes at full resolution
-+    const QVector<SharedRequests::Item> items = m_d->requests->take();
-+    if (items.isEmpty()) return;
++    const SharedRequests::Snapshot s = m_d->requests->take();
++    if (s.items.isEmpty() && s.commands.isEmpty()) return;
 +
 +    const bool holdUpdates = !m_d->hasLodBuddy;
++    const int lod = m_d->levelOfDetail;
 +
 +    if (holdUpdates) {
 +        image->disableUIUpdates();
 +        m_d->holdingUpdates = true;
 +    }
 +
-+    const int lod = m_d->levelOfDetail;
-+
-+    Q_FOREACH (const SharedRequests::Item &item, items) {
++    Q_FOREACH (const SharedRequests::Item &item, s.items) {
 +        KisNodeSP node = item.first;
 +        if (!node || !node->graphListener()) continue;     // removed meanwhile
 +
@@ -243,6 +332,24 @@ index 0000000..ad11220
 +            node->setDirty(lod > 0 ?
 +                           KisLodTransform::scaledRect(KisLodTransform::alignedRect(item.second, lod), lod) :
 +                           item.second);
++        }
++    }
++
++    Q_FOREACH (const SharedRequests::Command &c, s.commands) {
++        KisNodeSP node = c.node;
++        if (s.runCommands) {
++            c.command->redo();              // sets the property and redraws the node
++        } else if (node && node->graphListener()) {
++            node->setDirty();               // already run by the Instant Preview half
++        }
++    }
++
++    if (lod == 0 && !s.commands.isEmpty() && !m_d->requests->markFinished()) {
++        KisPostExecutionUndoAdapter *undoAdapter = image->postExecutionUndoAdapter();
++        Q_FOREACH (const SharedRequests::Command &c, s.commands) {
++            if (c.undoable && undoAdapter) {
++                undoAdapter->addCommand(c.command);
++            }
 +        }
 +    }
 +
@@ -321,13 +428,28 @@ index 0000000..ad11220
 +void KisNodeRefreshStrokeStrategy::cancelStrokeCallback()
 +{
 +    releaseHeldUpdatesNow();
++
++    /**
++     * The full resolution half is cancelled before it ran (Ctrl+Z right
++     * after the change): the commands the Instant Preview half ran are
++     * undone, as if the change never happened. Commands nobody ran yet are
++     * simply dropped.
++     */
++    if (m_d->levelOfDetail == 0 && !m_d->requests->markFinished()) {
++        const SharedRequests::Snapshot s = m_d->requests->take();
++        if (!s.runCommands) {
++            for (auto it = s.commands.crbegin(); it != s.commands.crend(); ++it) {
++                it->command->undo();
++            }
++        }
++    }
 +}
 diff --git a/libs/image/KisNodeRefreshStrokeStrategy.h b/libs/image/KisNodeRefreshStrokeStrategy.h
 new file mode 100644
-index 0000000..bc501d9
+index 0000000..720998a
 --- /dev/null
 +++ b/libs/image/KisNodeRefreshStrokeStrategy.h
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,94 @@
 +/*
 + *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
 + *
@@ -339,6 +461,8 @@ index 0000000..bc501d9
 +
 +#include <QRect>
 +#include <QSharedPointer>
++
++#include <kundo2command.h>
 +
 +#include "KisRunnableBasedStrokeStrategy.h"
 +#include "kis_types.h"
@@ -378,6 +502,28 @@ index 0000000..bc501d9
 +     */
 +    static void requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect = QRect());
 +
++    /**
++     * Run \p command (a change of layer properties: opacity, blending mode,
++     * visibility - it redraws \p node itself in redo()) the same way, and
++     * put it on the undo stack (when \p undoable). This is what upstream
++     * Krita describes as the ideal for these changes (see
++     * KisNodePropertyListCommand::setNodePropertiesAutoUndo): the property
++     * is set once, the redraw happens at the Instant Preview level and at
++     * full resolution, and the Instant Preview copies of the layers stay
++     * valid (a legacy stroke or the legacy undo adapter throw them away,
++     * the latter also blocks the GUI until the image is idle).
++     *
++     * Only from the GUI thread. Returns false (and does not take the
++     * command) when it cannot be done this way.
++     */
++    static bool requestCommand(KisImageSP image, KisNodeSP node, KUndo2Command *command, bool undoable = true);
++
++    /**
++     * True while a refresh stroke of \p image has not finished: a property
++     * the GUI reads back from a node may still change (a queued command).
++     */
++    static bool hasUnfinishedStrokes(KisImageSP image);
++
 +    KisNodeRefreshStrokeStrategy(KisImageWSP image, SharedRequestsSP requests);
 +    ~KisNodeRefreshStrokeStrategy() override;
 +
@@ -398,6 +544,43 @@ index 0000000..bc501d9
 +};
 +
 +#endif // KISNODEREFRESHSTROKESTRATEGY_H
+diff --git a/libs/image/commands/kis_node_property_list_command.cpp b/libs/image/commands/kis_node_property_list_command.cpp
+index 0dc6383..295a9d9 100644
+--- a/libs/image/commands/kis_node_property_list_command.cpp
++++ b/libs/image/commands/kis_node_property_list_command.cpp
+@@ -20,6 +20,8 @@
+ // HACK! please refactor out!
+ #include "kis_simple_stroke_strategy.h"
+ #include "kis_abstract_projection_plane.h"
++#include "kis_group_layer.h"
++#include "KisNodeRefreshStrokeStrategy.h"
+ 
+ namespace {
+ 
+@@ -235,6 +237,23 @@ void KisNodePropertyListCommand::setNodePropertiesAutoUndo(KisNodeSP node, KisIm
+ 
+     std::unique_ptr<KUndo2Command> cmd(new KisNodePropertyListCommand(node, proplist));
+ 
++    /**
++     * ps_tools patch (0016): visibility changes (the eye in the Layers
++     * docker) go through a refresh stroke - the "ideal" described below: the
++     * property is set once, the redraw is done at the Instant Preview level
++     * and at full resolution, the Instant Preview copies of the layers stay
++     * valid, and the GUI is not blocked until the image is idle (the legacy
++     * undo adapter takes a barrier lock). Pass Through groups keep the old
++     * way (their redraw refreshes the parent's whole graph).
++     */
++    static const QSet<QString> visibleOnly {KisLayerPropertiesIcons::visible.id()};
++    KisGroupLayer *group = dynamic_cast<KisGroupLayer*>(node.data());
++    if (properties == visibleOnly && !(group && group->passThroughMode()) &&
++        KisNodeRefreshStrokeStrategy::requestCommand(image, node, cmd.get(), undo)) {
++        cmd.release();
++        return;
++    }
++
+     if (undo) {
+         image->undoAdapter()->addCommand(cmd.release());
+     }
 diff --git a/libs/image/kis_image.cc b/libs/image/kis_image.cc
 index 0c8aeee..c71db2b 100644
 --- a/libs/image/kis_image.cc
@@ -630,6 +813,73 @@ index ce63d3f..8f7da6d 100644
      /**
       * @brief pixelData reads the given rectangle from the Node's paintable pixels, if those
       * exist, and returns it as a byte array. The pixel data starts top-left, and is ordered row-first.
+diff --git a/libs/ui/kis_node_commands_adapter.cpp b/libs/ui/kis_node_commands_adapter.cpp
+index 6827451..fba4336 100644
+--- a/libs/ui/kis_node_commands_adapter.cpp
++++ b/libs/ui/kis_node_commands_adapter.cpp
+@@ -15,6 +15,7 @@
+ #include "commands/kis_node_commands.h"
+ #include "KisViewManager.h"
+ #include "kis_processing_applicator.h"
++#include "KisNodeRefreshStrokeStrategy.h"
+ 
+ KisNodeCommandsAdapter::KisNodeCommandsAdapter(KisViewManager * view)
+         : QObject(view)
+@@ -105,6 +106,11 @@ void KisNodeCommandsAdapter::removeNode(KisNodeSP node)
+ void KisNodeCommandsAdapter::setOpacity(KisNodeSP node, qint32 opacity)
+ {
+     KUndo2Command *cmd = new KisNodeOpacityCommand(node, opacity);
++    // ps_tools patch (0016): a refresh stroke - Instant Preview when zoomed
++    // out, whole frames, a dragged slider merges into one pending change, and
++    // the Instant Preview copies of the layers are kept (the legacy stroke of
++    // a processing applicator throws them away)
++    if (KisNodeRefreshStrokeStrategy::requestCommand(m_view->image(), node, cmd)) return;
+     applyOneCommandAsync(cmd);
+ }
+ 
+@@ -113,6 +119,8 @@ void KisNodeCommandsAdapter::setCompositeOp(KisNodeSP node,
+ {
+     KUndo2Command *cmd = new KisNodeCompositeOpCommand(node,
+                                                        compositeOp->id());
++    // ps_tools patch (0016): see setOpacity()
++    if (KisNodeRefreshStrokeStrategy::requestCommand(m_view->image(), node, cmd)) return;
+     applyOneCommandAsync(cmd);
+ }
+ 
+diff --git a/libs/ui/kis_node_manager.cpp b/libs/ui/kis_node_manager.cpp
+index 95db187..adfec85 100644
+--- a/libs/ui/kis_node_manager.cpp
++++ b/libs/ui/kis_node_manager.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "kis_node_manager.h"
++#include "KisNodeRefreshStrokeStrategy.h"
+ 
+ #include <QStandardPaths>
+ #include <QMessageBox>
+@@ -963,7 +964,10 @@ void KisNodeManager::setNodeName(KisNodeSP node, const QString &name)
+ void KisNodeManager::setNodeOpacity(KisNodeSP node, qint32 opacity)
+ {
+     if (!node) return;
+-    if (node->opacity() == opacity) return;
++    // ps_tools patch (0016): while a refresh stroke is queued the node may
++    // not show the latest requested value yet - do not skip
++    if (node->opacity() == opacity &&
++        !KisNodeRefreshStrokeStrategy::hasUnfinishedStrokes(m_d->view->image())) return;
+ 
+     m_d->commandsAdapter.setOpacity(node, opacity);
+ }
+@@ -972,7 +976,8 @@ void KisNodeManager::setNodeCompositeOp(KisNodeSP node,
+                                         const KoCompositeOp* compositeOp)
+ {
+     if (!node) return;
+-    if (node->compositeOp() == compositeOp) return;
++    if (node->compositeOp() == compositeOp &&
++        !KisNodeRefreshStrokeStrategy::hasUnfinishedStrokes(m_d->view->image())) return;
+ 
+     m_d->commandsAdapter.setCompositeOp(node, compositeOp);
+ }
 diff --git a/plugins/extensions/pykrita/sip/krita/Document.sip b/plugins/extensions/pykrita/sip/krita/Document.sip
 index 44c30c6..3bbc8d6 100644
 --- a/plugins/extensions/pykrita/sip/krita/Document.sip

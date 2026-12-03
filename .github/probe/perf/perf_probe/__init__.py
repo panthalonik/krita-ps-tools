@@ -253,7 +253,15 @@ class Probe(object):
 
     def move(self, doc, canvas, name, poke_lock):
         k = Krita.instance()
-        k.action("KisToolMove").trigger()
+        act = None
+        for name in ("KritaTransform/KisToolMove", "KisToolMove", "move_tool"):
+            act = k.action(name)
+            if act is not None:
+                break
+        if act is None:
+            RES["notes"].append("no Move tool action")
+            return
+        act.trigger()
         yield 0.5
         if poke_lock and doc.tryBarrierLock():
             doc.unlock()                       # the old plugin poll
