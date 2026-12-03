@@ -1239,13 +1239,7 @@ class Session(object):
         return auto_tone(self.doc, self.node)
 
     def idle(self):
-        try:
-            if not self.doc.tryBarrierLock():
-                return False
-            self.doc.unlock()
-        except Exception:
-            pass
-        return True
+        return core.image_idle(self.doc)
 
 
 class PreviewView(QWidget):
@@ -1483,7 +1477,8 @@ class CameraRawDialog(QDialog):
     def _before(self, on):
         try:
             self.session.node.setVisible(not on)
-            self.session.doc.refreshProjection()
+            if not core.live_refresh():
+                self.session.doc.refreshProjection()
         except Exception:
             pass
         self.grab_timer.start()

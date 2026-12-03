@@ -2,7 +2,8 @@ name: Build Krita PS for Windows
 
 on:
   push:
-    branches: [main]
+    # perf/**: test builds of work in progress - artifact only, no release
+    branches: [main, 'perf/**']
     paths:
       - 'krita/**'
       - 'ci/**'
@@ -19,7 +20,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-windows
+  group: build-windows-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -119,7 +120,7 @@ jobs:
       # a build whose smoke test failed is not published (it stays on the
       # run's page as the artifact above)
       - name: Publish release
-        if: steps.smoke.outcome == 'success'
+        if: steps.smoke.outcome == 'success' && github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

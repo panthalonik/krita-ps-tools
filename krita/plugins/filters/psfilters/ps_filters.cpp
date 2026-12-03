@@ -49,7 +49,11 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       (0009); new groups are Pass Through (0008)
 ///   6 = + FilterMask.setFilter() from scripts redraws the image (0011), the
 ///       Camera Raw Filter (pscameraraw)
-static const int PS_TOOLS_ENGINE_LEVEL = 6;
+///   7 = + refresh strokes (0016): FilterLayer/FilterMask.setFilter(),
+///       Node.setOpacity() and Node.setVisible() redraw the node with Instant
+///       Preview and whole frames; Node.refresh(); Document.isIdle() (an idle
+///       test that does not throw away the Instant Preview planes)
+static const int PS_TOOLS_ENGINE_LEVEL = 7;
 
 KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
     : QObject(parent)

@@ -1,0 +1,348 @@
+# -*- coding: utf-8 -*-
+"""CI only: measures how Krita feels with a big 8-bit document, in the real
+Krita window, then quits. Results: $PROBE_OUT (JSON), also printed by the
+workflow (.github/workflows/perf-probe.yml).
+
+The document: PROBE_W x PROBE_H (default 6000x4000) RGBA 8-bit, a photo-like
+background, three painted layers, three adjustment layers on top (Curves,
+Hue/Saturation, Levels). The view is left at Krita's default zoom (the whole
+image fits the window), the situation where Photoshop shows changes at
+screen resolution.
+
+Scenarios (each run a few times):
+  slider     - 24 setFilter() calls on the Curves layer, 40 ms apart (a
+               dragged slider in the plugin's Properties panel)
+  opacity    - 24 setOpacity() calls on a painted layer, 40 ms apart
+  visibility - the background toggled off and on
+  move       - Move tool: press, 20 mouse moves 30 ms apart, release
+  move_after_poll - the same, right after a tryBarrierLock()+unlock() (what
+               the old plugin did every few hundred ms)
+
+Measured for each:
+  first_paint     - seconds from the first change to the first canvas repaint
+  paints          - canvas repaints until the image is idle (many repaints
+                    while a frame is computed = the image is shown tile by
+                    tile: "flashing")
+  idle_after      - seconds from the last change until Krita is idle
+                    (everything computed at full resolution)
+  freezes         - the longest gaps of the GUI thread (a 5 ms timer)
+  frozen_total    - the sum of the gaps over 50 ms"""
+import json
+import os
+import random
+import time
+import traceback
+
+from krita import Extension, Krita
+from PyQt5.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtWidgets import QApplication, QWidget
+
+W = int(os.environ.get("PROBE_W", "6000"))
+H = int(os.environ.get("PROBE_H", "4000"))
+OUT = os.environ.get("PROBE_OUT", os.path.expanduser("~/perf_probe.json"))
+REPEAT = int(os.environ.get("PROBE_REPEAT", "3"))
+pc = time.perf_counter
+RES = {"size": [W, H], "errors": [], "runs": {}, "notes": []}
+
+
+def save():
+    with open(OUT, "w") as f:
+        json.dump(RES, f, indent=1)
+
+
+def idle(doc):
+    if hasattr(doc, "isIdle"):
+        return doc.isIdle()
+    # the official Krita / older Krita PS: the lock test (resets Instant
+    # Preview, but here it is only called after the measured action)
+    if doc.tryBarrierLock():
+        doc.unlock()
+        return True
+    return False
+
+
+# ------------------------------------------------------------------ document
+def photo_rows(seed, h0, h1):
+    rnd = random.Random(seed)
+    tile = bytearray(rnd.randbytes(512 * 4))
+    tile[3::4] = b"\xff" * 512
+    row = bytes(tile) * (W // 512) + bytes(tile[:(W % 512) * 4])
+    out = bytearray()
+    for y in range(h0, h1):
+        k = (y * 7) % 512
+        out += row[k * 4:] + row[:k * 4]
+    return bytes(out)
+
+
+def fill_photo(node, seed):
+    step = 500
+    for y in range(0, H, step):
+        h = min(step, H - y)
+        node.setPixelData(photo_rows(seed + y, y, y + h), 0, y, W, h)
+
+
+def fill_part(node, seed, x0, y0, w, h):
+    px = bytes(((seed * 40) & 255, (seed * 90) & 255, (seed * 150) & 255, 255))
+    node.setPixelData(px * (w * h), x0, y0, w, h)
+
+
+def filter_layer(k, doc, name, fid, props):
+    from krita import Selection
+    f = k.filter(fid)
+    cfg = f.configuration()
+    for key, v in props.items():
+        cfg.setProperty(key, v)
+    f.setConfiguration(cfg)
+    sel = Selection()
+    sel.select(0, 0, W, H, 255)
+    return doc.createFilterLayer(name, f, sel)
+
+
+def build(k):
+    doc = k.createDocument(W, H, "perf", "RGBA", "U8", "", 300.0)
+    root = doc.rootNode()
+    bg = root.childNodes()[0]
+    fill_photo(bg, 1)
+    above = bg
+    painted = []
+    for i in range(3):
+        n = doc.createNode("Painted %d" % i, "paintlayer")
+        root.addChildNode(n, above)
+        fill_part(n, i + 2, W // 8 * (i + 1), H // 6 * (i + 1), W // 3, H // 3)
+        painted.append(n)
+        above = n
+    adj = {}
+    for name, fid, props in (("Curves", "perchannel", {"curve0": "0,0;0.5,0.55;1,1;"}),
+                             ("Hue/Saturation", "hsvadjustment", {"s": 15}),
+                             ("Levels", "levels", {})):
+        n = filter_layer(k, doc, name, fid, props)
+        root.addChildNode(n, above)
+        adj[name] = n
+        above = n
+    doc.waitForDone()
+    return doc, bg, painted, adj
+
+
+# ------------------------------------------------------------------ helpers
+def canvas_widget(win):
+    best = None
+    for w in win.qwindow().findChildren(QWidget):
+        cls = w.metaObject().className()
+        if "Canvas" in cls and w.isVisible() and ("OpenGL" in cls or "QPainter" in cls):
+            if best is None or w.width() * w.height() > best.width() * best.height():
+                best = w
+    return best
+
+
+class PaintCounter(QObject):
+    def __init__(self):
+        super(PaintCounter, self).__init__()
+        self.times = []
+
+    def eventFilter(self, obj, ev):
+        if ev.type() in (QEvent.Paint, QEvent.UpdateRequest):
+            self.times.append(pc())
+        return False
+
+
+class Probe(object):
+    def __init__(self):
+        self.steps = self.script()
+        self.timer = QTimer()
+        self.timer.setInterval(5)
+        self.timer.timeout.connect(self.tick)
+        self.gaps = []
+        self.last = pc()
+        self.counter = PaintCounter()
+
+    def go(self, *_):
+        try:
+            wait = next(self.steps)
+        except StopIteration:
+            return self.finish()
+        except Exception:
+            RES["errors"].append(traceback.format_exc())
+            return self.finish()
+        QTimer.singleShot(int(wait * 1000), self.go)
+
+    def finish(self):
+        save()
+        os._exit(0)
+
+    def tick(self):
+        now = pc()
+        self.gaps.append(now - self.last)
+        self.last = now
+
+    # -------------------------------------------------------- measurement
+    def start(self):
+        self.gaps = []
+        self.last = pc()
+        self.counter.times = []
+        self.timer.start()
+        return pc()
+
+    def wait_idle(self, doc, timeout=60):
+        t_end = pc() + timeout
+        while pc() < t_end:
+            yield 0.02
+            if idle(doc):
+                return
+
+    def result(self, t0, t_last, t_idle):
+        self.timer.stop()
+        paints = [t for t in self.counter.times if t >= t0]
+        gaps = sorted(self.gaps, reverse=True)
+        return {"first_paint": round(paints[0] - t0, 3) if paints else None,
+                "paints": len(paints),
+                "paints_after_last_change": len([t for t in paints if t > t_last]),
+                "idle_after": round(t_idle - t_last, 3),
+                "total": round(t_idle - t0, 3),
+                "freezes": [round(g, 3) for g in gaps[:4]],
+                "frozen_total": round(sum(g - 0.005 for g in self.gaps if g > 0.05), 3)}
+
+    def record(self, name, r):
+        RES["runs"].setdefault(name, []).append(r)
+        save()
+
+    # -------------------------------------------------------- scenarios
+    def slider(self, doc, layer):
+        k = Krita.instance()
+        t0 = self.start()
+        t_last = t0
+        for i in range(24):
+            v = 0.45 + 0.2 * abs(((i % 12) - 6) / 6.0)
+            f = k.filter("perchannel")
+            cfg = f.configuration()
+            cfg.setProperty("curve0", "0,0;0.5,%.3f;1,1;" % v)
+            f.setConfiguration(cfg)
+            layer.setFilter(f)
+            if not (RES["engine_level"] or 0) >= 2:
+                doc.refreshProjection()       # what the plugin does there
+            t_last = pc()
+            yield 0.04
+        yield from self.wait_idle(doc)
+        self.record("slider", self.result(t0, t_last, pc()))
+
+    def opacity(self, doc, layer):
+        t0 = self.start()
+        t_last = t0
+        for i in range(24):
+            layer.setOpacity(255 - (i % 12) * 15)
+            if not hasattr(doc, "isIdle"):
+                doc.refreshProjection()
+            t_last = pc()
+            yield 0.04
+        layer.setOpacity(255)
+        if not hasattr(doc, "isIdle"):
+            doc.refreshProjection()
+        yield from self.wait_idle(doc)
+        self.record("opacity", self.result(t0, t_last, pc()))
+
+    def visibility(self, doc, layer):
+        for on in (False, True):
+            t0 = self.start()
+            layer.setVisible(on)
+            if not hasattr(doc, "isIdle"):
+                doc.refreshProjection()
+            t_last = pc()
+            yield from self.wait_idle(doc)
+            self.record("visibility", self.result(t0, t_last, pc()))
+            yield 1.0
+
+    def move(self, doc, canvas, name, poke_lock):
+        k = Krita.instance()
+        k.action("KisToolMove").trigger()
+        yield 0.5
+        if poke_lock and doc.tryBarrierLock():
+            doc.unlock()                       # the old plugin poll
+        yield 0.3
+        c = canvas.rect().center()
+        t0 = self.start()
+
+        def send(kind, pos, buttons):
+            ev = QMouseEvent(kind, pos, canvas.mapToGlobal(pos), Qt.LeftButton, buttons, Qt.NoModifier)
+            QApplication.sendEvent(canvas, ev)
+
+        send(QEvent.MouseButtonPress, c, Qt.LeftButton)
+        for i in range(1, 21):
+            yield 0.03
+            send(QEvent.MouseMove, c + QPoint(i * 6, i * 3), Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, c + QPoint(120, 60), Qt.NoButton)
+        t_last = pc()
+        yield from self.wait_idle(doc)
+        self.record(name, self.result(t0, t_last, pc()))
+        yield 0.5
+        k.action("edit_undo").trigger()
+        yield from self.wait_idle(doc)
+        yield 0.5
+
+    # -------------------------------------------------------- the whole test
+    def script(self):
+        k = Krita.instance()
+        RES["version"] = k.version()
+        RES["engine_level"] = QApplication.instance().property("ps_tools_engine")
+        RES["extensions"] = [type(e).__module__ for e in k.extensions()]
+        RES["settings"] = {key: k.readSetting("", key, "?") for key in
+                           ("canvasState", "OpenGLRenderer", "useOpenGL", "levelOfDetailEnabled")}
+        win = k.activeWindow()
+        win.qwindow().showMaximized()
+        yield 2.0
+        t = pc()
+        doc, bg, painted, adj = build(k)
+        RES["build_s"] = round(pc() - t, 1)
+        view = win.addView(doc)
+        k.setActiveDocument(doc)
+        yield 4.0
+        yield from self.wait_idle(doc, 120)
+        canvas = canvas_widget(win)
+        RES["canvas_widget"] = canvas.metaObject().className() if canvas else None
+        RES["canvas_size"] = [canvas.width(), canvas.height()] if canvas else None
+        try:
+            RES["zoom"] = view.canvas().zoomLevel()
+        except Exception:
+            pass
+        RES["screen"] = [QApplication.primaryScreen().size().width(),
+                         QApplication.primaryScreen().size().height()]
+        if canvas is None:
+            RES["errors"].append("no canvas widget")
+            return
+        canvas.installEventFilter(self.counter)
+        save()
+        yield 2.0
+        for rep in range(REPEAT):
+            for name, fn in (("slider", lambda: self.slider(doc, adj["Curves"])),
+                             ("opacity", lambda: self.opacity(doc, painted[2])),
+                             ("visibility", lambda: self.visibility(doc, bg))):
+                try:
+                    doc.setActiveNode(adj["Curves"] if name == "slider" else painted[2])
+                    yield 1.0
+                    yield from fn()
+                    yield 1.0
+                except Exception:
+                    RES["errors"].append(name + ": " + traceback.format_exc())
+                    save()
+            for name, poke in (("move", False), ("move_after_poll", True)):
+                try:
+                    doc.setActiveNode(painted[2])
+                    yield 1.0
+                    yield from self.move(doc, canvas, name, poke)
+                except Exception:
+                    RES["errors"].append(name + ": " + traceback.format_exc())
+                    save()
+        doc.setModified(False)
+
+
+class PerfProbeExtension(Extension):
+    def setup(self):
+        self.probe = Probe()
+        Krita.instance().notifier().windowCreated.connect(
+            lambda: QTimer.singleShot(8000, self.probe.go))
+        QTimer.singleShot(1500000, lambda: (RES["errors"].append("timeout"), save(), os._exit(1)))
+
+    def createActions(self, window):
+        pass
+
+
+Krita.instance().addExtension(PerfProbeExtension(Krita.instance()))

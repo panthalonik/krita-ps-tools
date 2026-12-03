@@ -235,7 +235,8 @@ def maintain(doc, active=None):
             layer = layer.parentNode()
         if layer is not None and _fix_layer(layer):
             changed = True
-    if changed:
+    if changed and not core.live_refresh():
+        # (setBlendingMode() runs Krita's command, which redraws the layer)
         doc.refreshProjection()
     return changed
 

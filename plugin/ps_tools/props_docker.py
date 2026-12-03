@@ -1227,7 +1227,10 @@ class PropertiesDocker(DockWidget):
             cfg.setProperty(k, v)
         f.setConfiguration(cfg)
         node.setFilter(f)
-        doc.refreshProjection()
+        if core.engine_level() < 2:
+            # Krita PS: setFilter() redraws the layer by itself (in the
+            # background; engine 7: Instant Preview, whole frames)
+            doc.refreshProjection()
 
     def _update_blendif(self):
         node, doc = self.node, self.doc
@@ -1281,12 +1284,14 @@ class PropertiesDocker(DockWidget):
     def _eye(self):
         if self.node is not None:
             self.node.setVisible(not self.node.visible())
-            self.doc.refreshProjection()
+            if not core.live_refresh():
+                self.doc.refreshProjection()
 
     def _delete(self):
         if self.node is not None:
             n = self.node
             self.node = None
             n.remove()
-            self.doc.refreshProjection()
+            if not core.live_refresh():     # Remove Layer redraws by itself
+                self.doc.refreshProjection()
             self.node_key = None

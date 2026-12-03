@@ -367,14 +367,10 @@ def tick(doc):
         _touched.pop(key, None)
         return
     # Krita still running a stroke (painting, transform, filter preview...)?
-    try:
-        if not doc.tryBarrierLock():
-            _touch(key)
-            _set_blocked("Krita is busy (a stroke/transform is still running)")
-            return
-        doc.unlock()
-    except Exception:
-        pass
+    if not core.image_idle(doc):
+        _touch(key)
+        _set_blocked("Krita is busy (a stroke/transform is still running)")
+        return
     _set_blocked(None)
     sig, start = scan(doc)
     st = _state.get(key)

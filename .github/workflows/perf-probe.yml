@@ -1,0 +1,83 @@
+# Diagnostics only (no build, no release): measures adjustment sliders, opacity,
+# visibility and the Move tool on a big 8-bit document in the real Krita
+# window (.github/probe/perf). Two variants side by side:
+#   baseline - the latest Krita PS release with the plugin from main
+#   new      - the newest successful build of this branch (its artifact) with
+#              the plugin from this branch
+# The results are printed at the end of the "Run" step.
+name: Perf probe
+
+on:
+  push:
+    branches: ['perf/**']
+    paths:
+      - '.github/probe/perf/**'
+      - '.github/workflows/perf-probe.yml'
+  workflow_run:
+    workflows: ['Build Krita PS for Windows']
+    types: [completed]
+    branches: ['perf/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  perf:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, new]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Get Krita
+        id: krita
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force C:\probe | Out-Null
+          if ('${{ matrix.variant }}' -eq 'baseline') {
+            $tag = gh release list -L 20 --json tagName,isPrerelease -q '[.[] | select(.isPrerelease | not)][0].tagName'
+            Write-Host "release: $tag"
+            gh release download $tag -p 'Krita-PS-*.zip' -D C:\probe
+            git checkout -q origin/main -- plugin
+          } else {
+            $branch = '${{ github.event.workflow_run.head_branch || github.ref_name }}'
+            $run = gh run list -w 'Build Krita PS for Windows' -b $branch -s success -L 1 --json databaseId -q '.[0].databaseId'
+            if (-not $run) { Write-Host "no successful build of $branch yet"; "skip=1" >> $env:GITHUB_OUTPUT; exit 0 }
+            Write-Host "build run: $run"
+            gh run download $run -D C:\probe\art
+            Get-ChildItem -Recurse C:\probe\art -Filter 'krita-x64-*.zip' | Select-Object -First 1 | Move-Item -Destination C:\probe\krita.zip
+          }
+          $zip = Get-ChildItem C:\probe -Filter *.zip | Select-Object -First 1
+          7z x $zip.FullName -oC:\probe\k -y | Out-Null
+
+      - name: Run
+        if: steps.krita.outputs.skip != '1'
+        shell: pwsh
+        run: |
+          $res = Join-Path $env:APPDATA 'krita'
+          $py = Join-Path $res 'pykrita'
+          New-Item -ItemType Directory -Force $py, (Join-Path $res 'actions') | Out-Null
+          Copy-Item -Recurse .github\probe\perf\perf_probe $py
+          Copy-Item .github\probe\perf\perf_probe.desktop $py
+          Copy-Item -Recurse plugin\ps_tools $py
+          Copy-Item plugin\ps_tools.desktop $py
+          Copy-Item plugin\ps_tools.action (Join-Path $res 'actions')
+          Set-Content (Join-Path $env:LOCALAPPDATA 'kritarc') "[python]`nenable_perf_probe=true`nenable_ps_tools=true`n"
+          $exe = Get-ChildItem -Recurse C:\probe\k -Filter 'krita.exe' | Select-Object -First 1
+          $env:PROBE_OUT = 'C:\probe\perf.json'
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError C:\probe\krita.err -RedirectStandardOutput C:\probe\krita.out
+          if (-not $p.WaitForExit(1800000)) { Write-Host 'Krita did not quit'; $p | Stop-Process -Force }
+          Write-Host '--- stderr (last lines)'
+          Get-Content C:\probe\krita.err -ErrorAction SilentlyContinue | Select-Object -Last 30
+          Write-Host '--- perf.json (${{ matrix.variant }})'
+          Get-Content C:\probe\perf.json -ErrorAction SilentlyContinue

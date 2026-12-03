@@ -259,7 +259,10 @@ def engine_level():
     3 = + Photoshop clipping masks in the engine (and in PSD files),
     4 = + brush axis lock in C++,
     5 = + clipping to Pass Through groups in the engine,
-    6 = + filter masks redraw after a scripted setFilter(), Camera Raw Filter."""
+    6 = + filter masks redraw after a scripted setFilter(), Camera Raw Filter,
+    7 = + refresh strokes: setFilter(), setOpacity(), setVisible() and
+          Node.refresh() redraw with Instant Preview and whole frames (no
+          Document.refreshProjection() needed); Document.isIdle()."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
@@ -291,12 +294,43 @@ def native_blend_if():
     return engine_level() >= 2
 
 
-def idle(doc):
-    """True when nothing is being painted / transformed right now."""
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QApplication
-    if QApplication.mouseButtons() != Qt.NoButton:
-        return False
+def live_refresh():
+    """Krita PS (engine 7): layer changes made from Python redraw by
+    themselves - asynchronously, with Instant Preview when zoomed out and
+    without showing half-computed frames. Document.refreshProjection() (a
+    blocking re-render of the whole image from scratch) is not needed."""
+    return engine_level() >= 7
+
+
+def refresh_nodes(doc, nodes):
+    """Redraw these nodes (after setPixelData() etc.): only them, in the
+    background, in Krita PS; the whole image, blocking, elsewhere."""
+    nodes = [n for n in nodes if n is not None]
+    if live_refresh():
+        for n in nodes:
+            try:
+                n.refresh()
+            except Exception:
+                doc.refreshProjection()
+                return
+    elif nodes:
+        doc.refreshProjection()
+
+
+def image_idle(doc):
+    """True when Krita has no stroke / update running or waiting.
+
+    Krita PS: Document.isIdle() - it does not lock the image. The old test
+    (tryBarrierLock() + unlock()) told Krita "a script may have changed the
+    image" on every call, and Krita then threw away the Instant Preview
+    copies of all the layers: the next move, transform or brush stroke on a
+    big document first had to rebuild them (a visible hitch). The plugin
+    polls this every few hundred milliseconds."""
+    try:
+        if hasattr(doc, "isIdle"):
+            return bool(doc.isIdle())
+    except Exception:
+        pass
     try:
         if not doc.tryBarrierLock():
             return False
@@ -304,6 +338,15 @@ def idle(doc):
     except Exception:
         pass
     return True
+
+
+def idle(doc):
+    """True when nothing is being painted / transformed right now."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    if QApplication.mouseButtons() != Qt.NoButton:
+        return False
+    return image_idle(doc)
 
 
 # ------------------------------------------------------- off-screen captures
