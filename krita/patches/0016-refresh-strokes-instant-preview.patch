@@ -12,10 +12,10 @@ index 57737c1..4e2ea3b 100644
     KisRunnableStrokeJobsInterface.cpp
 diff --git a/libs/image/KisNodeRefreshStrokeStrategy.cpp b/libs/image/KisNodeRefreshStrokeStrategy.cpp
 new file mode 100644
-index 0000000..a159a5e
+index 0000000..8aa54df
 --- /dev/null
 +++ b/libs/image/KisNodeRefreshStrokeStrategy.cpp
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,453 @@
 +/*
 + *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
 + *
@@ -136,6 +136,7 @@ index 0000000..a159a5e
 +    bool started {false};
 +    bool commandsRun {false};
 +    bool finished {false};
++    bool carriesCommands {false};   // a user action (undo stack) - see the stroke id
 +    QVector<Item> items;
 +    QVector<Command> commands;
 +};
@@ -160,7 +161,8 @@ index 0000000..a159a5e
 +namespace {
 +
 +QMutex s_pendingMutex;
-+QHash<const KisImage*, QWeakPointer<KisNodeRefreshStrokeStrategy::SharedRequests>> s_pending;
++/// the latest stroke of each image and kind (false: redraws, true: commands)
++QHash<QPair<const KisImage*, bool>, QWeakPointer<KisNodeRefreshStrokeStrategy::SharedRequests>> s_pending;
 +
 +bool nodeSupportsLod(KisNodeSP node, int levelOfDetail)
 +{
@@ -190,13 +192,15 @@ index 0000000..a159a5e
 +
 +/// adds to the stroke waiting for \p image (not started yet), or starts a new one
 +template <typename AddFunc>
-+void addToPendingStroke(KisImageSP image, AddFunc add)
++void addToPendingStroke(KisImageSP image, bool commands, AddFunc add)
 +{
++    const QPair<const KisImage*, bool> key(image.data(), commands);
++
 +    KisNodeRefreshStrokeStrategy::SharedRequestsSP requests;
 +    {
 +        QMutexLocker l(&s_pendingMutex);
 +
-+        requests = s_pending.value(image.data()).toStrongRef();
++        requests = s_pending.value(key).toStrongRef();
 +        if (requests && add(requests)) {
 +            return;     // the stroke waiting in the queue will do it too
 +        }
@@ -210,8 +214,9 @@ index 0000000..a159a5e
 +        }
 +
 +        requests.reset(new KisNodeRefreshStrokeStrategy::SharedRequests());
++        requests->carriesCommands = commands;
 +        add(requests);
-+        s_pending.insert(image.data(), requests);
++        s_pending.insert(key, requests);
 +    }
 +
 +    KisStrokeId id = image->startStroke(new KisNodeRefreshStrokeStrategy(image, requests));
@@ -230,7 +235,7 @@ index 0000000..a159a5e
 +        return;
 +    }
 +
-+    addToPendingStroke(image, [node, rect] (SharedRequestsSP requests) {
++    addToPendingStroke(image, false, [node, rect] (SharedRequestsSP requests) {
 +        return requests->tryAdd(node, rect);
 +    });
 +}
@@ -240,7 +245,7 @@ index 0000000..a159a5e
 +    if (!image || !node || !command || !isGuiThread()) return false;
 +
 +    KUndo2CommandSP cmd(command);
-+    addToPendingStroke(image, [node, cmd, undoable] (SharedRequestsSP requests) {
++    addToPendingStroke(image, true, [node, cmd, undoable] (SharedRequestsSP requests) {
 +        return requests->tryAddCommand(node, cmd, undoable);
 +    });
 +    return true;
@@ -251,12 +256,17 @@ index 0000000..a159a5e
 +{
 +    if (!image) return false;
 +    QMutexLocker l(&s_pendingMutex);
-+    return bool(s_pending.value(image.data()).toStrongRef());
++    return bool(s_pending.value(qMakePair((const KisImage*)image.data(), true)).toStrongRef()) ||
++        bool(s_pending.value(qMakePair((const KisImage*)image.data(), false)).toStrongRef());
 +}
 +
 +
 +KisNodeRefreshStrokeStrategy::KisNodeRefreshStrokeStrategy(KisImageWSP image, SharedRequestsSP requests)
-+    : KisRunnableBasedStrokeStrategy(QLatin1String("ps_node_refresh_stroke")),
++    // the id tells KisStrokesQueue::tryUndoLastStrokeAsync() that a pure
++    // redraw is not a user action Ctrl+Z could cancel
++    : KisRunnableBasedStrokeStrategy(requests->carriesCommands ?
++                                     QLatin1String("ps_node_command_stroke") :
++                                     QLatin1String("ps_node_refresh_stroke")),
 +      m_d(new Private())
 +{
 +    m_d->image = image;
@@ -274,6 +284,8 @@ index 0000000..a159a5e
 +    setRequestsOtherStrokesToEnd(false);
 +    setClearsRedoOnStart(false);
 +    setCanForgetAboutMe(false);
++    // Esc must not drop it (the canvas would keep showing stale pixels)
++    setAsynchronouslyCancellable(false);
 +}
 +
 +KisNodeRefreshStrokeStrategy::KisNodeRefreshStrokeStrategy(const KisNodeRefreshStrokeStrategy &rhs, int levelOfDetail)
@@ -341,6 +353,19 @@ index 0000000..a159a5e
 +            c.command->redo();              // sets the property and redraws the node
 +        } else if (node && node->graphListener()) {
 +            node->setDirty();               // already run by the Instant Preview half
++        }
++    }
++
++    if (lod > 0 && s.runCommands && !s.commands.isEmpty()) {
++        /**
++         * Like every Instant Preview stroke: one entry in the LodN undo store.
++         * When Ctrl+Z cancels the Lod0 half after this half was done, the
++         * strokes queue undoes the last LodN entry - it must be this one (an
++         * empty command: the Lod0 half undoes the commands themselves).
++         */
++        KisPostExecutionUndoAdapter *lodNUndoAdapter = image->postExecutionUndoAdapter();
++        if (lodNUndoAdapter) {
++            lodNUndoAdapter->addCommand(KUndo2CommandSP(new KUndo2Command()));
 +        }
 +    }
 +
@@ -616,6 +641,26 @@ index c086a2e..68128bb 100644
  public:
  
      /**
+diff --git a/libs/image/kis_strokes_queue.cpp b/libs/image/kis_strokes_queue.cpp
+index 5da6871..359fb9f 100644
+--- a/libs/image/kis_strokes_queue.cpp
++++ b/libs/image/kis_strokes_queue.cpp
+@@ -491,6 +491,15 @@ UndoResult KisStrokesQueue::tryUndoLastStrokeAsync()
+             break;
+         }
+ 
++        /**
++         * ps_tools patch (0016): a refresh stroke (KisNodeRefreshStrokeStrategy)
++         * only redraws a node after a change that is not on the undo stack -
++         * it is not the user action Ctrl+Z should take back
++         */
++        if ((*it)->id() == QLatin1String("ps_node_refresh_stroke")) {
++            continue;
++        }
++
+         if (!lastStroke && (*it)->type() == KisStroke::LOD0 && !(*it)->isCancelled()) {
+             lastStroke = *it;
+             lastBuddy = lastStroke->lodBuddy();
 diff --git a/libs/image/kis_update_scheduler.cpp b/libs/image/kis_update_scheduler.cpp
 index 0d59360..5e8d3f0 100644
 --- a/libs/image/kis_update_scheduler.cpp
