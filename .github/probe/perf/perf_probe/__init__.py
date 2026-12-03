@@ -295,8 +295,8 @@ class Probe(object):
     def move(self, doc, canvas, name, poke_lock):
         k = Krita.instance()
         act = None
-        for name in ("KritaTransform/KisToolMove", "KisToolMove", "move_tool"):
-            act = k.action(name)
+        for action_name in ("KritaTransform/KisToolMove", "KisToolMove", "move_tool"):
+            act = k.action(action_name)
             if act is not None:
                 break
         if act is None:
@@ -319,6 +319,12 @@ class Probe(object):
             yield 0.03
             send(QEvent.MouseMove, c + QPoint(i * 6, i * 3), Qt.LeftButton)
         send(QEvent.MouseButtonRelease, c + QPoint(120, 60), Qt.NoButton)
+        yield 0.3
+        # the Move tool keeps its stroke open (successive drags = one undo
+        # step) until another tool is picked
+        brush = k.action("KritaShape/KisToolBrush")
+        if brush is not None:
+            brush.trigger()
         t_last = pc()
         yield from self.wait_idle(doc)
         self.record(name, self.result(t0, t_last, pc()))
@@ -326,6 +332,27 @@ class Probe(object):
         k.action("edit_undo").trigger()
         yield from self.wait_idle(doc)
         yield 0.5
+
+    def first_change(self, doc, layer, name, poke_lock):
+        """The first change after a pause: with poke_lock what the old plugin
+        did every 0.3-3 s (tryBarrierLock + unlock: Krita throws away the
+        Instant Preview copies of all layers and has to rebuild them before
+        the first preview)."""
+        k = Krita.instance()
+        if poke_lock and doc.tryBarrierLock():
+            doc.unlock()
+        yield 0.5
+        t0 = self.start()
+        f = k.filter("perchannel")
+        cfg = f.configuration()
+        cfg.setProperty("curve0", "0,0;0.5,%.3f;1,1;" % (0.5 + 0.1 * random.random()))
+        f.setConfiguration(cfg)
+        layer.setFilter(f)
+        if not (RES["engine_level"] or 0) >= 2:
+            doc.refreshProjection()
+        t_last = pc()
+        yield from self.wait_idle(doc)
+        self.record(name, self.result(t0, t_last, pc()))
 
     # -------------------------------------------------------- the whole test
     def script(self):
@@ -369,6 +396,13 @@ class Probe(object):
                     yield 1.0
                     yield from fn()
                     yield 1.0
+                except Exception:
+                    RES["errors"].append(name + ": " + traceback.format_exc())
+                    save()
+            for name, poke in (("first_change", False), ("first_change_after_poll", True)):
+                try:
+                    yield 1.0
+                    yield from self.first_change(doc, adj["Curves"], name, poke)
                 except Exception:
                     RES["errors"].append(name + ": " + traceback.format_exc())
                     save()

@@ -735,19 +735,22 @@ index 240d609..f532899 100644
       * Starts a synchronous recomposition of the projection: everything will
       * wait until the image is fully recomputed.
 diff --git a/libs/libkis/Filter.cpp b/libs/libkis/Filter.cpp
-index 1b9a2d8..0f9b14f 100644
+index 1b9a2d8..73c47e7 100644
 --- a/libs/libkis/Filter.cpp
 +++ b/libs/libkis/Filter.cpp
-@@ -22,6 +22,8 @@
+@@ -22,6 +22,11 @@
  #include <strokes/kis_filter_stroke_strategy.h>
  #include <krita_utils.h>
  #include <KisGlobalResourcesInterface.h>
 +#include <KoColorSpaceRegistry.h>
 +#include <kis_default_bounds_base.h>
++#include <kis_selection.h>
++#include <QThread>
++#include <QtConcurrent>
  
  #include "Krita.h"
  #include "Document.h"
-@@ -98,6 +100,49 @@ bool Filter::apply(Node *node, int x, int y, int w, int h)
+@@ -98,6 +103,67 @@ bool Filter::apply(Node *node, int x, int y, int w, int h)
      return true;
  }
  
@@ -785,13 +788,31 @@ index 1b9a2d8..0f9b14f 100644
 +    }
 +
 +    const QRect rect = image.rect();
-+    KisPaintDeviceSP dev = new KisPaintDevice(KoColorSpaceRegistry::instance()->rgb8());
-+    // set before the pixels go in: the device keeps them in the plane of this
-+    // level of detail and the filter reads the same one
-+    dev->setDefaultBounds(new PreviewBounds(rect, lod));
-+    dev->convertFromQImage(image.convertToFormat(QImage::Format_ARGB32), 0);
-+    filter->process(dev, rect, config);
-+    return dev->convertToQImage(0, rect.x(), rect.y(), rect.width(), rect.height());
++    const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
++    KisDefaultBoundsBaseSP bounds(new PreviewBounds(rect, lod));
++
++    // the bounds are set before the pixels go in: the devices keep them in
++    // the plane of this level of detail and the filter reads the same one
++    KisPaintDeviceSP src = new KisPaintDevice(cs);
++    src->setDefaultBounds(bounds);
++    src->convertFromQImage(image.convertToFormat(QImage::Format_ARGB32), 0);
++
++    KisPaintDeviceSP dst = new KisPaintDevice(cs);
++    dst->setDefaultBounds(bounds);
++
++    // in horizontal strips on all cores (tile aligned: no two strips write
++    // to the same tile); every strip reads what it needs from src
++    const int threads = qMax(1, QThread::idealThreadCount());
++    const int step = qMax(64, ((rect.height() + threads - 1) / threads + 63) / 64 * 64);
++    QVector<QRect> strips;
++    for (int y = rect.top(); y <= rect.bottom(); y += step) {
++        strips << QRect(rect.left(), y, rect.width(), qMin(step, rect.bottom() + 1 - y));
++    }
++    QtConcurrent::blockingMap(strips, [&] (const QRect &strip) {
++        filter->process(src, dst, KisSelectionSP(), strip, config);
++    });
++
++    return dst->convertToQImage(0, rect.x(), rect.y(), rect.width(), rect.height());
 +}
 +
  bool Filter::startFilter(Node *node, int x, int y, int w, int h)
