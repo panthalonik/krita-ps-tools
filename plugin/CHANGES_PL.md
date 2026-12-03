@@ -145,6 +145,18 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en21 — płynność jak w Photoshopie (Instant Preview, całe klatki)
+
+Wymaga Krita PS z łatką 0016 (poziom silnika 7). W oficjalnej Kricie wtyczka działa jak dotąd.
+
+- **Koniec kasowania podglądu co kilka sekund.** Wtyczka sprawdzała, czy Krita jest bezczynna, przez `tryBarrierLock()` + `unlock()`. Dla Krity każde odblokowanie znaczy „skrypt mógł zmienić obraz”, więc wyrzucała zmniejszone kopie wszystkich warstw (Instant Preview). Przy następnym przesunięciu, transformacji albo pociągnięciu pędzlem musiała je najpierw przeliczyć od nowa. Teraz wtyczka używa nowego `Document.isIdle()`, które obrazu nie blokuje.
+- **Suwaki korekcji jak w Photoshopie.** `setFilter()` warstwy korekcyjnej lub maski filtra uruchamia „odświeżenie” (łatka 0016). Przy oddalonym widoku najpierw liczona jest rozdzielczość ekranu, pełna rozdzielczość dochodzi w tle. Płótno pokazuje tylko gotowe klatki, nie kafelki po 512 px w trakcie liczenia (stąd było miganie). Zmiany przychodzące w czasie liczenia klatki łączą się w jedną, więc nie rośnie kolejka zaległych przeliczeń.
+- **Krycie, tryb mieszania i oko** działają tak samo: w panelu Properties wtyczki i w panelu warstw Krity. Wcześniej panel warstw przy każdej zmianie kasował kopie Instant Preview, a oko dodatkowo blokowało okno do końca obliczeń. Cofanie (Ctrl+Z) działa jak dotąd.
+- **Bez `refreshProjection()`** po zmianie widoczności, krycia, usunięciu warstwy i edycji ustawień filtra. Ta funkcja przeliczała cały dokument od zera i blokowała okno.
+- **Camera Raw:** podgląd w oknie dialogowym liczony jest od razu z małej kopii obrazu (nowe `Filter.applyToImage()`). Podąża za suwakami i histogramem zamiast czekać, aż Krita przeliczy cały dokument w pełnej rozdzielczości. Dokładny obraz zastępuje go, gdy Krita skończy. Suwaki odświeżają podgląd także w trakcie przeciągania.
+
+Pomiary: zobacz opis pull requesta (test „Perf probe” w prawdziwym oknie Krity, dokument 6000×4000 8 bit).
+
 ## Dokumenty ze starszej wersji
 
 Przy pierwszym otwarciu dokumentu wtyczka zamienia „Layer Mask” (lub ukryty magazyn) na maskę przezroczystości z tą samą zawartością, przywraca pełną wbudowaną maskę warstwy i przelicza Blend If. Po zapisaniu taki dokument nie będzie poprawnie obsługiwany przez starszą wersję wtyczki — przed pierwszym użyciem zrób kopię ważnych plików .kra.

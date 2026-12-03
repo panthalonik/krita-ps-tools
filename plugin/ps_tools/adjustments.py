@@ -620,6 +620,10 @@ def apply(doc, node, kind, params, do_refresh=True):
         # (a filter mask redraws by itself only from engine level 6)
         if node.type() != "filtermask" or core.engine_level() >= 6:
             do_refresh = False
+    if core.live_refresh():
+        # engine 7: setOpacity() redraws by itself, setBlendingMode() runs a
+        # command that does
+        do_refresh = False
     if kind in ("curves", "brightness_contrast", "exposure"):
         try:
             ok = int(node.filter().configuration().properties().get("nTransfers", 0)) > 0

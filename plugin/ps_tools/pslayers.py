@@ -763,7 +763,8 @@ class Styler(QObject):
             return
         if mods & Qt.ShiftModifier:
             mask.setVisible(not mask.visible())          # PS: Shift+click = disable mask
-            doc.refreshProjection()
+            if not core.live_refresh():
+                doc.refreshProjection()
         elif mods & Qt.AltModifier and self.ext is not None:
             self.ext.toggle_mask_view(doc, mask)          # PS: Alt+click = show the mask
         else:
