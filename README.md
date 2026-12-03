@@ -8,6 +8,12 @@ Blend If liczony przez silnik
 na żywo; clipping maski jak w Photoshopie w silniku; maski na grupach Pass
 Through; clipping i Blend If w plikach PSD; poprawki silnika).
 
+W Krita PS zmiany ustawień warstw korekcyjnych, krycia, trybu mieszania i
+widoczności (z panelu Properties wtyczki i z panelu warstw Krity) są pokazywane
+jak w Photoshopie: przy oddalonym widoku najpierw w rozdzielczości ekranu
+(Instant Preview), pełna rozdzielczość dochodzi w tle, a płótno pokazuje tylko
+gotowe klatki. Podgląd okna Camera Raw podąża za suwakami.
+
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
 Photoshopie. W oficjalnej Kricie wtyczka liczy je sama (z odświeżaniem po
 zakończeniu pociągnięcia). Dokumenty z warstwami Color Lookup / Selective
