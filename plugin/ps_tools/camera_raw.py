@@ -1216,6 +1216,49 @@ class Session(object):
         self.doc, self.node, self.created = doc, node, created
         self.original = params_from_node(node)
         self.p = dict(self.original)
+        self._src = None              # ((w, h), QImage): what the filter works on
+
+    # ------------------------------------------------ fast preview (Krita PS)
+    def can_preview_fast(self):
+        """Krita PS engine 7: the dialog filters a small copy of the image
+        itself (Filter.applyToImage) - the preview follows the sliders like
+        in Photoshop's Camera Raw instead of waiting until Krita has rendered
+        the whole document at full resolution."""
+        try:
+            return core.live_refresh() and hasattr(Krita.instance().filter(FILTER_ID), "applyToImage")
+        except Exception:
+            return False
+
+    def preview_source(self, w, h):
+        """What the filter works on, w x h: the image below a filter layer /
+        under a filter mask (rendered on an off-screen copy, once per size)."""
+        if self._src is not None and self._src[0] == (w, h):
+            return self._src[1]
+        img = None
+        try:
+            with core.below_only(self.doc, self.node) as d:
+                img = d.thumbnail(w, h)
+        except Exception:
+            img = None
+        self._src = ((w, h), img)
+        return img
+
+    def fast_preview(self, w, h, p=None):
+        """The filter with settings p (default: the current ones) applied to
+        preview_source(w, h); None when not possible."""
+        src = self.preview_source(w, h)
+        if src is None or src.isNull():
+            return None
+        f = Krita.instance().filter(FILTER_ID)
+        cfg = f.configuration()
+        for k, v in build_props(self.p if p is None else p).items():
+            cfg.setProperty(k, v)
+        f.setConfiguration(cfg)
+        # the filter scales its radii (clarity, texture, sharpening, noise
+        # reduction) like on a zoomed out canvas
+        lod = int(round(math.log(max(1.0, self.doc.width() / float(max(1, w))), 2)))
+        out = f.applyToImage(src, lod)
+        return None if out is None or out.isNull() else out
 
     def apply(self, p):
         self.p = p
@@ -1268,6 +1311,21 @@ class PreviewView(QWidget):
 
     def scale(self):
         return self.fit_scale() if self.zoom is None else self.zoom
+
+    def fit_size(self):
+        W, H = self.doc_size()
+        s = self.fit_scale()
+        return max(1, int(W * s)), max(1, int(H * s))
+
+    def show_fit_image(self, img):
+        """Shows an image computed for the Fit view (the fast preview)."""
+        if img is None or self.zoom is not None:
+            return False
+        w, h = img.width(), img.height()
+        self.img = img
+        self.img_rect = QRectF((self.width() - w) / 2.0, (self.height() - h) / 2.0, w, h)
+        self.update()
+        return True
 
     def refresh(self):
         """Grabs the current rendering (call when Krita is idle)."""
@@ -1433,7 +1491,13 @@ class CameraRawDialog(QDialog):
         self.timer.setSingleShot(True)
         self.timer.setInterval(60)
         self.timer.timeout.connect(self._apply)
-        self.panel.changed.connect(self.timer.start)
+        # throttled, not debounced: a slider being dragged keeps updating
+        self.panel.changed.connect(self._changed)
+        self.fast = session.can_preview_fast()
+        self.fast_timer = QTimer(self)
+        self.fast_timer.setSingleShot(True)
+        self.fast_timer.setInterval(15)
+        self.fast_timer.timeout.connect(self._fast)
         self.grab_timer = QTimer(self)
         self.grab_timer.setSingleShot(True)
         self.grab_timer.setInterval(120)
@@ -1456,6 +1520,32 @@ class CameraRawDialog(QDialog):
                 return
         self.zoom_box.setCurrentIndex(0)
 
+    def _changed(self):
+        if not self.timer.isActive():
+            self.timer.start()
+        if self.fast and not self.fast_timer.isActive():
+            self.fast_timer.start()
+
+    def _fast(self):
+        """Krita PS: the preview right away, from a small copy of the image."""
+        if self.view.zoom is not None:
+            return
+        try:
+            w, h = self.view.fit_size()
+            if self.before.isChecked():
+                img = self.session.preview_source(w, h)
+            else:
+                img = self.session.fast_preview(w, h, self.panel.effective_params())
+        except Exception as e:
+            print("[ps_tools] camera raw preview: %s" % e)
+            self.fast = False
+            return
+        if self.view.show_fit_image(img):
+            try:
+                self.hist.set_image(img)
+            except Exception:
+                pass
+
     def _apply(self):
         try:
             self.session.apply(self.panel.effective_params())
@@ -1465,9 +1555,11 @@ class CameraRawDialog(QDialog):
 
     def _grab(self):
         """Updates the preview and the histogram once Krita has rendered."""
-        if not self.session.idle():
+        if not self.session.idle() or self.timer.isActive() or self.fast_timer.isActive():
             self.grab_timer.start()
             return
+        if self.fast and self.view.zoom is None and self.view.img is None:
+            self._fast()                 # the first picture, without waiting
         self.view.refresh()
         try:
             self.hist.set_image(self.session.doc.thumbnail(256, 256))
@@ -1475,6 +1567,8 @@ class CameraRawDialog(QDialog):
             pass
 
     def _before(self, on):
+        if self.fast:
+            self._fast()
         try:
             self.session.node.setVisible(not on)
             if not core.live_refresh():
@@ -1502,7 +1596,7 @@ class CameraRawDialog(QDialog):
 
     def _reset(self):
         self.panel.set_params(defaults())
-        self.timer.start()
+        self._changed()
 
     def _restore_visibility(self):
         if self.before.isChecked():
@@ -1510,6 +1604,7 @@ class CameraRawDialog(QDialog):
 
     def accept(self):
         self.timer.stop()
+        self.fast_timer.stop()
         self._restore_visibility()
         try:
             self.session.apply(self.panel.effective_params())
@@ -1519,6 +1614,7 @@ class CameraRawDialog(QDialog):
 
     def reject(self):
         self.timer.stop()
+        self.fast_timer.stop()
         self._restore_visibility()
         self.session.cancel()
         super(CameraRawDialog, self).reject()

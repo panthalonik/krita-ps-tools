@@ -689,6 +689,101 @@ index 240d609..f532899 100644
      /**
       * Starts a synchronous recomposition of the projection: everything will
       * wait until the image is fully recomputed.
+diff --git a/libs/libkis/Filter.cpp b/libs/libkis/Filter.cpp
+index 1b9a2d8..0f9b14f 100644
+--- a/libs/libkis/Filter.cpp
++++ b/libs/libkis/Filter.cpp
+@@ -22,6 +22,8 @@
+ #include <strokes/kis_filter_stroke_strategy.h>
+ #include <krita_utils.h>
+ #include <KisGlobalResourcesInterface.h>
++#include <KoColorSpaceRegistry.h>
++#include <kis_default_bounds_base.h>
+ 
+ #include "Krita.h"
+ #include "Document.h"
+@@ -98,6 +100,49 @@ bool Filter::apply(Node *node, int x, int y, int w, int h)
+     return true;
+ }
+ 
++namespace {
++/// a stand-alone device "at" a level of detail: filters that support Instant
++/// Preview read it from the default bounds and scale their radii
++class PreviewBounds : public KisDefaultBoundsBase
++{
++public:
++    PreviewBounds(const QRect &rect, int levelOfDetail) : m_rect(rect), m_lod(levelOfDetail) {}
++    QRect bounds() const override { return m_rect; }
++    bool wrapAroundMode() const override { return false; }
++    WrapAroundAxis wrapAroundModeAxis() const override { return WRAPAROUND_BOTH; }
++    int currentLevelOfDetail() const override { return m_lod; }
++    int currentTime() const override { return 0; }
++    bool externalFrameActive() const override { return false; }
++    void* sourceCookie() const override { return nullptr; }
++private:
++    QRect m_rect;
++    int m_lod;
++};
++}
++
++QImage Filter::applyToImage(const QImage &image, int levelOfDetail)
++{
++    KisFilterSP filter = KisFilterRegistry::instance()->value(d->name);
++    if (!filter || image.isNull()) return QImage();
++
++    KisFilterConfigurationSP config = static_cast<KisFilterConfiguration*>(d->configuration->configuration().data());
++    config = config->cloneWithResourcesSnapshot();
++
++    int lod = qBound(0, levelOfDetail, 5);
++    if (lod > 0 && !filter->supportsLevelOfDetail(config, lod)) {
++        lod = 0;
++    }
++
++    const QRect rect = image.rect();
++    KisPaintDeviceSP dev = new KisPaintDevice(KoColorSpaceRegistry::instance()->rgb8());
++    // set before the pixels go in: the device keeps them in the plane of this
++    // level of detail and the filter reads the same one
++    dev->setDefaultBounds(new PreviewBounds(rect, lod));
++    dev->convertFromQImage(image.convertToFormat(QImage::Format_ARGB32), 0);
++    filter->process(dev, rect, config);
++    return dev->convertToQImage(0, rect.x(), rect.y(), rect.width(), rect.height());
++}
++
+ bool Filter::startFilter(Node *node, int x, int y, int w, int h)
+ {
+     if (node->locked()) return false;
+diff --git a/libs/libkis/Filter.h b/libs/libkis/Filter.h
+index 19c089d..474b37a 100644
+--- a/libs/libkis/Filter.h
++++ b/libs/libkis/Filter.h
+@@ -7,6 +7,7 @@
+ #define LIBKIS_FILTER_H
+ 
+ #include <QObject>
++#include <QImage>
+ 
+ #include "kritalibkis_export.h"
+ #include "libkis.h"
+@@ -94,6 +95,19 @@ public Q_SLOTS:
+      */
+     bool startFilter(Node *node, int x, int y, int w, int h);
+ 
++    /**
++     * @brief applyToImage returns a filtered copy of an image (Krita PS).
++     *
++     * For fast previews: filter a small version of the image (a thumbnail)
++     * instead of the document. Filters that support Instant Preview scale
++     * their radii with @p levelOfDetail: pass about log2(document size /
++     * image size) to make blur / clarity / sharpening look like they will on
++     * the document. The image is converted to 8-bit sRGB RGBA.
++     *
++     * @return the filtered image, or a null image if the filter is unknown
++     */
++    QImage applyToImage(const QImage &image, int levelOfDetail = 0);
++
+ private:
+     friend class FilterLayer;
+     friend class FilterMask;
 diff --git a/libs/libkis/FilterLayer.cpp b/libs/libkis/FilterLayer.cpp
 index 9aef3f2..62a1e47 100644
 --- a/libs/libkis/FilterLayer.cpp
@@ -892,6 +987,17 @@ index 44c30c6..3bbc8d6 100644
      void refreshProjection();
      void setHorizontalGuides(const QList<qreal> &lines);
      void setVerticalGuides(const QList<qreal> &lines);
+diff --git a/plugins/extensions/pykrita/sip/krita/Filter.sip b/plugins/extensions/pykrita/sip/krita/Filter.sip
+index 2fc8d4b..a57519b 100644
+--- a/plugins/extensions/pykrita/sip/krita/Filter.sip
++++ b/plugins/extensions/pykrita/sip/krita/Filter.sip
+@@ -30,5 +30,6 @@ public Q_SLOTS:
+     void setConfiguration(InfoObject*  value /TransferThis/ );
+     void apply(Node *node, int x, int y, int w, int h);
+     bool startFilter(Node *node, int x, int y, int w, int h);
++    QImage applyToImage(const QImage &image, int levelOfDetail = 0);
+ private:
+ };
 diff --git a/plugins/extensions/pykrita/sip/krita/Node.sip b/plugins/extensions/pykrita/sip/krita/Node.sip
 index f3247b4..e759439 100644
 --- a/plugins/extensions/pykrita/sip/krita/Node.sip

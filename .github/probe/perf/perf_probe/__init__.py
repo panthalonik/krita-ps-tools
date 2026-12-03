@@ -87,6 +87,10 @@ def fill_part(node, seed, x0, y0, w, h):
     node.setPixelData(px * (w * h), x0, y0, w, h)
 
 
+CAMERA_RAW = {"exposure": 0.3, "contrast": 10, "highlights": -30, "shadows": 25, "clarity": 30,
+              "texture": 20, "dehaze": 15, "vibrance": 15, "sharp_amount": 40, "nr_lum": 20}
+
+
 def filter_layer(k, doc, name, fid, props):
     from krita import Selection
     f = k.filter(fid)
@@ -251,6 +255,43 @@ class Probe(object):
             self.record("visibility", self.result(t0, t_last, pc()))
             yield 1.0
 
+    def cameraraw(self, doc, mask):
+        """Camera Raw dialog: what its preview waits for. Old: the whole
+        document at full resolution (idle_after). Krita PS engine 7: the
+        dialog filters a small copy itself (fast_preview_ms)."""
+        k = Krita.instance()
+        t0 = self.start()
+        t_last = t0
+        for i in range(8):
+            f = k.filter("pscameraraw")
+            cfg = f.configuration()
+            for key, v in CAMERA_RAW.items():
+                cfg.setProperty(key, float(v))
+            cfg.setProperty("exposure", 0.1 * i)
+            f.setConfiguration(cfg)
+            mask.setFilter(f)
+            if (RES["engine_level"] or 0) < 6:
+                doc.refreshProjection()
+            t_last = pc()
+            yield 0.06
+        yield from self.wait_idle(doc)
+        r = self.result(t0, t_last, pc())
+        f = k.filter("pscameraraw")
+        if hasattr(f, "applyToImage"):
+            cfg = f.configuration()
+            for key, v in CAMERA_RAW.items():
+                cfg.setProperty(key, float(v))
+            f.setConfiguration(cfg)
+            src = doc.thumbnail(900, 600)
+            times = []
+            for i in range(5):
+                t = pc()
+                out = f.applyToImage(src, 3)
+                times.append(round((pc() - t) * 1000, 1))
+            r["fast_preview_ms"] = times
+            r["fast_preview_ok"] = bool(out is not None and not out.isNull())
+        self.record("cameraraw", r)
+
     def move(self, doc, canvas, name, poke_lock):
         k = Krita.instance()
         act = None
@@ -339,6 +380,21 @@ class Probe(object):
                 except Exception:
                     RES["errors"].append(name + ": " + traceback.format_exc())
                     save()
+        if "pscameraraw" in k.filters():
+            try:
+                from krita import Selection
+                f = k.filter("pscameraraw")
+                sel = Selection()
+                sel.select(0, 0, W, H, 255)
+                mask = doc.createFilterMask("Camera Raw Filter", f, sel)
+                bg.addChildNode(mask, None)
+                yield from self.wait_idle(doc, 120)
+                for rep in range(2):
+                    yield 1.0
+                    yield from self.cameraraw(doc, mask)
+            except Exception:
+                RES["errors"].append("cameraraw: " + traceback.format_exc())
+                save()
         doc.setModified(False)
 
 
