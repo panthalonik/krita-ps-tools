@@ -313,6 +313,89 @@ class Probe(object):
             r["fast_preview_ok"] = bool(out is not None and not out.isNull())
         self.record("cameraraw", r)
 
+    def cameraraw_gpu(self, win):
+        """Krita PS engine 10: Camera Raw on the GPU - WARP here (the runner
+        has no GPU, WARP is Windows' software renderer, slower than the CPU
+        code: the times only matter on a real GPU) against the CPU: the
+        dialog's preview (Filter.applyToImage) and the canvas (a filter mask,
+        rendered tile by tile by Krita's threads). The results must match."""
+        from krita import Selection
+        k = Krita.instance()
+        app = QApplication.instance()
+        w, h = 1500, 1000
+        doc = k.createDocument(w, h, "crgpu", "RGBA", "U8", "", 300.0)
+        bg = doc.rootNode().childNodes()[0]
+        rnd = random.Random(5)
+        tile = bytearray(rnd.randbytes(256 * 4))
+        tile[3::4] = b"\xff" * 256
+        for y0 in range(0, h, 100):
+            rows = bytearray()
+            for y in range(y0, y0 + 100):
+                k0 = (y * 13) % 256
+                row = (bytes(tile[k0 * 4:]) + bytes(tile[:k0 * 4])) * (w // 256 + 1)
+                rows += row[:w * 4]
+            bg.setPixelData(bytes(rows), 0, y0, w, 100)
+        for i in range(12):
+            px = bytes(((i * 40) & 255, (i * 90) & 255, (i * 150) & 255, 255))
+            bg.setPixelData(px * (180 * 120), 60 + i * 110, 80 + (i % 5) * 170, 180, 120)
+        props = dict(CAMERA_RAW)
+        props.update({"vig_amount": -30, "grain_amount": 20, "temperature": 15, "nr_color": 30})
+
+        def config():
+            f = k.filter("pscameraraw")
+            cfg = f.configuration()
+            for key, v in props.items():
+                cfg.setProperty(key, float(v))
+            f.setConfiguration(cfg)
+            return f
+
+        def mode(m):
+            k.writeSetting("", "psCameraRawGpu", m)
+
+        def sample(data):
+            return data[::28]                  # every 7th pixel
+
+        r = {}
+        try:
+            sel = Selection()
+            sel.select(0, 0, w, h, 255)
+            mask = doc.createFilterMask("Camera Raw Filter", config(), sel)
+            mode("off")
+            bg.addChildNode(mask, None)
+            yield from self.wait_idle(doc, 300)
+            outs = {}
+            for m in ("off", "warp", "off"):
+                mode(m)
+                yield 0.3
+                t = pc()
+                mask.setFilter(config())
+                yield from self.wait_idle(doc, 600)
+                r["canvas_%s_s" % m] = round(pc() - t, 2)
+                yield 0.3
+                r["status_%s" % m] = str(app.property("ps_cameraraw_gpu"))
+                outs.setdefault(m, sample(bytes(doc.pixelData(0, 0, w, h))))
+            a, b = outs["off"], outs["warp"]
+            diffs = [abs(x - y) for x, y in zip(a, b)]
+            r["canvas_gpu_vs_cpu"] = {"max": max(diffs), "mean": round(sum(diffs) / len(diffs), 4),
+                                      "over1": sum(1 for d in diffs if d > 1)}
+            src = bg.thumbnail(900, 600)
+            imgs = {}
+            for m in ("off", "warp"):
+                mode(m)
+                f = config()
+                times = []
+                for i in range(3):
+                    t = pc()
+                    imgs[m] = f.applyToImage(src, 0)
+                    times.append(round((pc() - t) * 1000, 1))
+                r["preview_%s_ms" % m] = times
+            r["preview_gpu_vs_cpu"] = image_diff(imgs["off"], imgs["warp"])
+        finally:
+            mode("auto")
+            doc.setModified(False)
+            doc.close()
+        self.record("cameraraw_gpu", r)
+
     def gpu_slider(self, doc, canvas):
         """Krita PS engine 9: a Curves layer on top of the image, dragged -
         the graphics card shows it (no image recompute while dragging), then
@@ -722,6 +805,12 @@ class Probe(object):
                     yield from self.cameraraw(doc, mask)
             except Exception:
                 RES["errors"].append("cameraraw: " + traceback.format_exc())
+                save()
+        if (RES["engine_level"] or 0) >= 10:
+            try:
+                yield from self.cameraraw_gpu(win)
+            except Exception:
+                RES["errors"].append("cameraraw_gpu: " + traceback.format_exc())
                 save()
         doc.setModified(False)
 

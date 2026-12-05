@@ -386,8 +386,10 @@ int main(int argc, char **argv)
     if (d3d) {
 #ifdef PS_TEST_D3D11
         std::string info;
+        const auto t0 = std::chrono::steady_clock::now();
         gpu::D3D11Backend *be = gpu::D3D11Backend::create(warp, &info);
-        std::printf("d3d11: %s\n", info.c_str());
+        std::printf("d3d11: %s (device + %d shaders: %.3f s)\n", info.c_str(), int(gpu::KernelCount),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         if (!be) {
             std::printf("FAIL d3d11: no device\n");
             failures++;
