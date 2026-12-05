@@ -31,6 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         variant: [baseline, new]
+        suite: [interactive, files]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,7 +52,12 @@ jobs:
             git checkout -q origin/main -- plugin
           } else {
             $branch = '${{ github.event.workflow_run.head_branch || github.ref_name }}'
-            $run = gh run list -w 'Build Krita PS for Windows' -b $branch -s success -L 1 --json databaseId -q '.[0].databaseId'
+            $run = $null
+            # this branch, else the branch it is stacked on (perf/* work in steps)
+            foreach ($b in @($branch, 'perf/instant-preview-refresh')) {
+              $run = gh run list -w 'Build Krita PS for Windows' -b $b -s success -L 1 --json databaseId -q '.[0].databaseId'
+              if ($run) { Write-Host "build of $b"; break }
+            }
             if (-not $run) { Write-Host "no successful build of $branch yet"; "skip=1" >> $env:GITHUB_OUTPUT; exit 0 }
             Write-Host "build run: $run"
             gh run download $run -D C:\probe\art
@@ -75,9 +81,10 @@ jobs:
           Set-Content (Join-Path $env:LOCALAPPDATA 'kritarc') "[python]`nenable_perf_probe=true`nenable_ps_tools=true`n"
           $exe = Get-ChildItem -Recurse C:\probe\k -Filter 'krita.exe' | Select-Object -First 1
           $env:PROBE_OUT = 'C:\probe\perf.json'
+          $env:PROBE_SUITE = '${{ matrix.suite }}'
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError C:\probe\krita.err -RedirectStandardOutput C:\probe\krita.out
           if (-not $p.WaitForExit(1800000)) { Write-Host 'Krita did not quit'; $p | Stop-Process -Force }
           Write-Host '--- stderr (last lines)'
           Get-Content C:\probe\krita.err -ErrorAction SilentlyContinue | Select-Object -Last 30
-          Write-Host '--- perf.json (${{ matrix.variant }})'
+          Write-Host '--- perf.json (${{ matrix.variant }} ${{ matrix.suite }})'
           Get-Content C:\probe\perf.json -ErrorAction SilentlyContinue

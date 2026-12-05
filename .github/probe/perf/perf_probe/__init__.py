@@ -42,6 +42,9 @@ W = int(os.environ.get("PROBE_W", "6000"))
 H = int(os.environ.get("PROBE_H", "4000"))
 OUT = os.environ.get("PROBE_OUT", os.path.expanduser("~/perf_probe.json"))
 REPEAT = int(os.environ.get("PROBE_REPEAT", "3"))
+SUITE = os.environ.get("PROBE_SUITE", "interactive")
+EXTRA_LAYERS = int(os.environ.get("PROBE_EXTRA_LAYERS", "6"))
+FILE_TYPES = os.environ.get("PROBE_FILE_TYPES", "kra,psd,tif,png").split(",")
 pc = time.perf_counter
 RES = {"size": [W, H], "errors": [], "runs": {}, "notes": []}
 
@@ -355,6 +358,91 @@ class Probe(object):
         self.record(name, self.result(t0, t_last, pc()))
 
     # -------------------------------------------------------- the whole test
+    # -------------------------------------------------------- opening files
+    def files_suite(self, win):
+        """Saves a layered document as KRA / PSD / TIFF / PNG, closes it and
+        opens each file the way File > Open does (openDocument + a view)."""
+        from krita import InfoObject
+        k = Krita.instance()
+        t = pc()
+        doc, bg, painted, adj = build(k)
+        root = doc.rootNode()
+        extra = []
+        above = bg
+        for i in range(EXTRA_LAYERS):
+            n = doc.createNode("Photo %d" % i, "paintlayer")
+            root.addChildNode(n, above)
+            fill_photo(n, 100 + i)
+            n.setOpacity(200)
+            extra.append(n)
+            above = n
+        g = doc.createGroupLayer("Group")
+        root.addChildNode(g, painted[-1])
+        for i in range(2):
+            n = doc.createNode("In group %d" % i, "paintlayer")
+            g.addChildNode(n, None)
+            fill_part(n, 20 + i, W // 5 * (i + 1), H // 5, W // 2, H // 2)
+        m = doc.createTransparencyMask("Mask")
+        painted[0].addChildNode(m, None)
+        m.setPixelData(b"\x80" * (W * H), 0, 0, W, H)
+        doc.waitForDone()
+        RES["files_build_s"] = round(pc() - t, 1)
+        RES["files_layers"] = len(list(root.findChildNodes("", True)))
+        base = os.path.join(os.path.dirname(OUT), "perf_files")
+        os.makedirs(base, exist_ok=True)
+        doc.setBatchmode(True)
+        paths = []
+        for ext in FILE_TYPES:
+            path = os.path.join(base, "big." + ext)
+            t = pc()
+            ok = doc.exportImage(path, InfoObject())
+            self.record("save_" + ext, {"save_s": round(pc() - t, 2), "ok": bool(ok),
+                                        "mb": round(os.path.getsize(path) / 1e6, 1) if os.path.exists(path) else None})
+            if ok and os.path.exists(path):
+                paths.append((ext, path))
+        doc.close()
+        yield 3.0
+        for rep in range(2):
+            for ext, path in paths:
+                try:
+                    yield from self.open_one(win, ext, path)
+                except Exception:
+                    RES["errors"].append("open %s: %s" % (ext, traceback.format_exc()))
+                    save()
+                yield 2.0
+
+    def open_one(self, win, ext, path):
+        k = Krita.instance()
+        t0 = self.start()
+        d = k.openDocument(path)
+        t1 = pc()
+        if d is None:
+            RES["errors"].append("could not open " + path)
+            return
+        v = win.addView(d)
+        k.setActiveDocument(d)
+        t2 = pc()
+        yield from self.wait_idle(d, 120)
+        t3 = pc()
+        # what happens right after (the first polls of plugins, thumbnails)
+        yield 4.0
+        self.timer.stop()
+        gaps = sorted(self.gaps, reverse=True)
+        after = [g for g in self.gaps]
+        r = {"open_s": round(t1 - t0, 2), "view_s": round(t2 - t1, 2),
+             "idle_after_view_s": round(t3 - t2, 2), "total_s": round(t3 - t0, 2),
+             "freezes": [round(g, 3) for g in gaps[:5]],
+             "frozen_total_s": round(sum(g - 0.005 for g in after if g > 0.05), 2)}
+        # the initial composition alone (Krita runs it inside openDocument)
+        t = pc()
+        d.refreshProjection()
+        d.waitForDone()
+        r["full_refresh_s"] = round(pc() - t, 2)
+        self.record("open_" + ext, r)
+        d.setModified(False)
+        d.close()
+        yield 1.0
+
     def script(self):
         k = Krita.instance()
         RES["version"] = k.version()
@@ -365,6 +453,9 @@ class Probe(object):
         win = k.activeWindow()
         win.qwindow().showMaximized()
         yield 2.0
+        if SUITE == "files":
+            yield from self.files_suite(win)
+            return
         t = pc()
         doc, bg, painted, adj = build(k)
         RES["build_s"] = round(pc() - t, 1)
