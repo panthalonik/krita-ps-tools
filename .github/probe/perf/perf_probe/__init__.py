@@ -547,9 +547,21 @@ class Probe(object):
                     times.append((pc() - t) * 1000)
                     yield 0.02
                 times.sort()
-                self.record("plugin" + name, {"median_ms": round(times[len(times) // 2], 2),
-                                              "max_ms": round(times[-1], 2),
-                                              "sum_ms": round(sum(times), 1)})
+                rec = {"median_ms": round(times[len(times) // 2], 2),
+                       "max_ms": round(times[-1], 2), "sum_ms": round(sum(times), 1)}
+                if name == "_poll":
+                    import cProfile
+                    import io
+                    import pstats
+                    prof = cProfile.Profile()
+                    prof.enable()
+                    for i in range(20):
+                        fn()
+                    prof.disable()
+                    out = io.StringIO()
+                    pstats.Stats(prof, stream=out).sort_stats("cumulative").print_stats(25)
+                    rec["profile"] = out.getvalue()[-6000:]
+                self.record("plugin" + name, rec)
         doc.setModified(False)
 
     def script(self):
