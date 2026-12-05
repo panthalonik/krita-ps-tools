@@ -396,8 +396,13 @@ class Probe(object):
             path = os.path.join(base, "big." + ext)
             t = pc()
             ok = doc.exportImage(path, InfoObject())
-            self.record("save_" + ext, {"save_s": round(pc() - t, 2), "ok": bool(ok),
-                                        "mb": round(os.path.getsize(path) / 1e6, 1) if os.path.exists(path) else None})
+            rec = {"save_s": round(pc() - t, 2), "ok": bool(ok),
+                   "mb": round(os.path.getsize(path) / 1e6, 1) if os.path.exists(path) else None}
+            if ext in ("psd", "tif") and os.path.exists(path):
+                import hashlib
+                with open(path, "rb") as f:
+                    rec["sha256"] = hashlib.sha256(f.read()).hexdigest()[:16]
+            self.record("save_" + ext, rec)
             if ok and os.path.exists(path):
                 paths.append((ext, path))
         doc.close()
