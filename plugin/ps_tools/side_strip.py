@@ -32,8 +32,31 @@ def _set_setting(key, value):
     Krita.instance().writeSetting(SETTINGS_GROUP, key, value)
 
 
+_frames = {}          # inner class -> (frame or None, time of the last search)
+
+
 def find_frame(inner_class):
-    """Krita's popup frame (KisPopupButtonFrame) that holds the given widget."""
+    """Krita's popup frame (KisPopupButtonFrame) that holds the given widget.
+    Remembered: the plugin's poll asks for it every 300 ms and going through
+    all top-level widgets each time was half of the poll's cost. A frame not
+    found yet (created when its popup is first shown) is looked for again at
+    most twice a second."""
+    frame, when = _frames.get(inner_class, (None, 0.0))
+    if frame is not None:
+        try:
+            if not sip.isdeleted(frame) and frame.objectName() == "KisPopupButtonFrame":
+                return frame
+        except RuntimeError:
+            pass
+        frame = None
+    elif time.time() - when < 0.5:
+        return None
+    frame = _search_frame(inner_class)
+    _frames[inner_class] = (frame, time.time())
+    return frame
+
+
+def _search_frame(inner_class):
     for w in QApplication.topLevelWidgets():
         try:
             if w.objectName() != "KisPopupButtonFrame":
