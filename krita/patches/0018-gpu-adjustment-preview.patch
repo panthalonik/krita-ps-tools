@@ -297,10 +297,10 @@ index 767bc9b..c93efd8 100644
  
 diff --git a/libs/ui/opengl/KisGpuAdjustmentPreview.cpp b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
 new file mode 100644
-index 0000000..f07c297
+index 0000000..bc7a8e6
 --- /dev/null
 +++ b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,466 @@
 +/*
 + *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
 + *
@@ -473,7 +473,12 @@ index 0000000..f07c297
 +        if (s->visible()) return no(QStringLiteral("a layer above"));
 +    }
 +
-+    if (node->compositeOpId() != COMPOSITE_OVER) return no(QStringLiteral("blending mode ") + node->compositeOpId());
++    // adjustment layers composite with "copy" by default (the filtered image
++    // replaces what is below, mixed by the opacity), "normal" is the same
++    // for them; the LUT mixes in the opacity like that
++    if (node->compositeOpId() != COMPOSITE_COPY && node->compositeOpId() != COMPOSITE_OVER) {
++        return no(QStringLiteral("blending mode ") + node->compositeOpId());
++    }
 +    if (layer->alphaChannelDisabled()) return no(QStringLiteral("clipped"));       // clipped (Krita PS)
 +    if (layer->layerStyle() && layer->layerStyle()->isEnabled()) return no(QStringLiteral("layer style"));
 +    if (node->childCount() > 0) return no(QStringLiteral("has masks"));             // masks, Blend If
