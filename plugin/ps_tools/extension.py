@@ -759,8 +759,9 @@ class PSToolsExtension(Extension):
                     iso.trigger()              # selected something else -> leave mask view
                     self.mask_view = None
             clip.sync(doc)
-            masks.maintain(doc, doc.activeNode())
-            groupmask.sync(doc, doc.activeNode())
+            active = doc.activeNode()        # (not cheap: once per poll)
+            masks.maintain(doc, active)
+            groupmask.sync(doc, active)
         except Exception:
             self._poll_errors = getattr(self, "_poll_errors", 0) + 1
             if self._poll_errors <= 5:

@@ -42,6 +42,9 @@ W = int(os.environ.get("PROBE_W", "6000"))
 H = int(os.environ.get("PROBE_H", "4000"))
 OUT = os.environ.get("PROBE_OUT", os.path.expanduser("~/perf_probe.json"))
 REPEAT = int(os.environ.get("PROBE_REPEAT", "3"))
+SUITE = os.environ.get("PROBE_SUITE", "interactive")
+EXTRA_LAYERS = int(os.environ.get("PROBE_EXTRA_LAYERS", "6"))
+FILE_TYPES = os.environ.get("PROBE_FILE_TYPES", "kra,psd,tif,png").split(",")
 pc = time.perf_counter
 RES = {"size": [W, H], "errors": [], "runs": {}, "notes": []}
 
@@ -292,6 +295,46 @@ class Probe(object):
             r["fast_preview_ok"] = bool(out is not None and not out.isNull())
         self.record("cameraraw", r)
 
+    def clip_toggle(self, doc, layer):
+        """Alt+click clipping: Krita's "inherit alpha" toggle on a layer
+        (what the plugin runs), on and off."""
+        k = Krita.instance()
+        act = k.action("toggle_layer_inherit_alpha")
+        if act is None:
+            RES["notes"].append("no toggle_layer_inherit_alpha action")
+            return
+        doc.setActiveNode(layer)
+        yield 0.5
+        for i in range(2):
+            t0 = self.start()
+            act.trigger()
+            t_last = pc()
+            yield from self.wait_idle(doc)
+            self.record("clip_toggle", self.result(t0, t_last, pc()))
+            yield 0.8
+
+    def add_adjustment(self, doc, above):
+        """The plugin's "new adjustment layer" (Curves), then Ctrl+Z."""
+        try:
+            from ps_tools import adjustments
+        except Exception:
+            RES["notes"].append("no ps_tools.adjustments")
+            return
+        k = Krita.instance()
+        doc.setActiveNode(above)
+        yield 0.5
+        t0 = self.start()
+        node = adjustments.create("curves")
+        t_last = pc()
+        yield from self.wait_idle(doc)
+        r = self.result(t0, t_last, pc())
+        r["call_s"] = round(t_last - t0, 3)
+        self.record("add_adjustment", r)
+        yield 0.5
+        if node is not None:
+            node.remove()
+        yield from self.wait_idle(doc)
+
     def move(self, doc, canvas, name, poke_lock):
         k = Krita.instance()
         act = None
@@ -355,6 +398,172 @@ class Probe(object):
         self.record(name, self.result(t0, t_last, pc()))
 
     # -------------------------------------------------------- the whole test
+    # -------------------------------------------------------- opening files
+    def files_suite(self, win):
+        """Saves a layered document as KRA / PSD / TIFF / PNG, closes it and
+        opens each file the way File > Open does (openDocument + a view)."""
+        from krita import InfoObject
+        k = Krita.instance()
+        t = pc()
+        doc, bg, painted, adj = build(k)
+        root = doc.rootNode()
+        extra = []
+        above = bg
+        for i in range(EXTRA_LAYERS):
+            n = doc.createNode("Photo %d" % i, "paintlayer")
+            root.addChildNode(n, above)
+            fill_photo(n, 100 + i)
+            n.setOpacity(200)
+            extra.append(n)
+            above = n
+        g = doc.createGroupLayer("Group")
+        root.addChildNode(g, painted[-1])
+        for i in range(2):
+            n = doc.createNode("In group %d" % i, "paintlayer")
+            g.addChildNode(n, None)
+            fill_part(n, 20 + i, W // 5 * (i + 1), H // 5, W // 2, H // 2)
+        m = doc.createTransparencyMask("Mask")
+        painted[0].addChildNode(m, None)
+        m.setPixelData(b"\x80" * (W * H), 0, 0, W, H)
+        doc.waitForDone()
+        RES["files_build_s"] = round(pc() - t, 1)
+        RES["files_layers"] = len(list(root.findChildNodes("", True)))
+        base = os.path.join(os.path.dirname(OUT), "perf_files")
+        os.makedirs(base, exist_ok=True)
+        doc.setBatchmode(True)
+        paths = []
+        for ext in FILE_TYPES:
+            path = os.path.join(base, "big." + ext)
+            t = pc()
+            ok = doc.exportImage(path, InfoObject())
+            rec = {"save_s": round(pc() - t, 2), "ok": bool(ok),
+                   "mb": round(os.path.getsize(path) / 1e6, 1) if os.path.exists(path) else None}
+            if ext in ("psd", "tif") and os.path.exists(path):
+                import hashlib
+                with open(path, "rb") as f:
+                    rec["sha256"] = hashlib.sha256(f.read()).hexdigest()[:16]
+            self.record("save_" + ext, rec)
+            if ok and os.path.exists(path):
+                paths.append((ext, path))
+        doc.close()
+        yield 3.0
+        for rep in range(2):
+            for ext, path in paths:
+                try:
+                    yield from self.open_one(win, ext, path)
+                except Exception:
+                    RES["errors"].append("open %s: %s" % (ext, traceback.format_exc()))
+                    save()
+                yield 2.0
+
+    def open_one(self, win, ext, path):
+        k = Krita.instance()
+        t0 = self.start()
+        d = k.openDocument(path)
+        t1 = pc()
+        if d is None:
+            RES["errors"].append("could not open " + path)
+            return
+        v = win.addView(d)
+        k.setActiveDocument(d)
+        t2 = pc()
+        yield from self.wait_idle(d, 120)
+        t3 = pc()
+        # what happens right after (the first polls of plugins, thumbnails)
+        yield 4.0
+        self.timer.stop()
+        gaps = sorted(self.gaps, reverse=True)
+        after = [g for g in self.gaps]
+        r = {"open_s": round(t1 - t0, 2), "view_s": round(t2 - t1, 2),
+             "idle_after_view_s": round(t3 - t2, 2), "total_s": round(t3 - t0, 2),
+             "freezes": [round(g, 3) for g in gaps[:5]],
+             "frozen_total_s": round(sum(g - 0.005 for g in after if g > 0.05), 2)}
+        # the initial composition alone (Krita runs it inside openDocument)
+        t = pc()
+        d.refreshProjection()
+        d.waitForDone()
+        r["full_refresh_s"] = round(pc() - t, 2)
+        self.record("open_" + ext, r)
+        d.setModified(False)
+        d.close()
+        yield 1.0
+
+    # -------------------------------------------------------- idle with many layers
+    def many_layers_suite(self, win):
+        """A document with many layers (groups, adjustment layers, masks):
+        how much the GUI stutters while nothing happens (plugin polls, Krita
+        timers), and what the plugin's periodic work costs."""
+        from krita import Selection
+        k = Krita.instance()
+        w, h = 3000, 2000
+        doc = k.createDocument(w, h, "many", "RGBA", "U8", "", 300.0)
+        root = doc.rootNode()
+        n_layers = 0
+        for gi in range(15):
+            g = doc.createGroupLayer("Group %d" % gi)
+            root.addChildNode(g, None)
+            for li in range(8):
+                n = doc.createNode("L %d.%d" % (gi, li), "paintlayer")
+                g.addChildNode(n, None)
+                px = bytes(((gi * 17) & 255, (li * 31) & 255, 90, 255))
+                n.setPixelData(px * (200 * 150), 100 * li, 80 * gi, 200, 150)
+                n_layers += 1
+                if li == 3:
+                    m = doc.createTransparencyMask("Mask")
+                    n.addChildNode(m, None)
+            f = k.filter("hsvadjustment")
+            sel = Selection()
+            sel.select(0, 0, w, h, 255)
+            a = doc.createFilterLayer("Hue %d" % gi, f, sel)
+            g.addChildNode(a, None)
+            n_layers += 1
+        doc.waitForDone()
+        win.addView(doc)
+        k.setActiveDocument(doc)
+        yield 3.0
+        yield from self.wait_idle(doc, 60)
+        RES["many_layers"] = n_layers
+        # stutter while idle
+        for rep in range(2):
+            self.start()
+            yield 10.0
+            self.timer.stop()
+            gaps = sorted(self.gaps, reverse=True)
+            self.record("idle_stutter", {"max_gaps": [round(g, 3) for g in gaps[:6]],
+                                         "gaps_over_30ms": len([g for g in self.gaps if g > 0.03]),
+                                         "stalled_s": round(sum(g - 0.005 for g in self.gaps if g > 0.02), 3)})
+        # the plugin's periodic work, called directly
+        ext = [e for e in k.extensions() if type(e).__module__.startswith("ps_tools")]
+        if ext:
+            ext = ext[0]
+            for name in ("_poll", "_auto_tick"):
+                fn = getattr(ext, name, None)
+                if fn is None:
+                    continue
+                times = []
+                for i in range(30):
+                    t = pc()
+                    fn()
+                    times.append((pc() - t) * 1000)
+                    yield 0.02
+                times.sort()
+                rec = {"median_ms": round(times[len(times) // 2], 2),
+                       "max_ms": round(times[-1], 2), "sum_ms": round(sum(times), 1)}
+                if name == "_poll":
+                    import cProfile
+                    import io
+                    import pstats
+                    prof = cProfile.Profile()
+                    prof.enable()
+                    for i in range(20):
+                        fn()
+                    prof.disable()
+                    out = io.StringIO()
+                    pstats.Stats(prof, stream=out).sort_stats("cumulative").print_stats(25)
+                    rec["profile"] = out.getvalue()[-6000:]
+                self.record("plugin" + name, rec)
+        doc.setModified(False)
+
     def script(self):
         k = Krita.instance()
         RES["version"] = k.version()
@@ -365,6 +574,13 @@ class Probe(object):
         win = k.activeWindow()
         win.qwindow().showMaximized()
         yield 2.0
+        if SUITE == "files":
+            yield from self.files_suite(win)
+            try:
+                yield from self.many_layers_suite(win)
+            except Exception:
+                RES["errors"].append("many layers: " + traceback.format_exc())
+            return
         t = pc()
         doc, bg, painted, adj = build(k)
         RES["build_s"] = round(pc() - t, 1)
@@ -396,6 +612,14 @@ class Probe(object):
                     yield 1.0
                     yield from fn()
                     yield 1.0
+                except Exception:
+                    RES["errors"].append(name + ": " + traceback.format_exc())
+                    save()
+            for name, fn in (("clip_toggle", lambda: self.clip_toggle(doc, painted[2])),
+                             ("add_adjustment", lambda: self.add_adjustment(doc, painted[2]))):
+                try:
+                    yield 1.0
+                    yield from fn()
                 except Exception:
                     RES["errors"].append(name + ": " + traceback.format_exc())
                     save()

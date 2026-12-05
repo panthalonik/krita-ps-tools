@@ -53,7 +53,9 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       Node.setOpacity() and Node.setVisible() redraw the node with Instant
 ///       Preview and whole frames; Node.refresh(); Document.isIdle() (an idle
 ///       test that does not throw away the Instant Preview planes)
-static const int PS_TOOLS_ENGINE_LEVEL = 7;
+///   8 = + Node.setInheritAlpha() redraws, clipping from the Layers docker
+///       as a refresh stroke; .kra / .psd read and written on all cores (0017)
+static const int PS_TOOLS_ENGINE_LEVEL = 8;
 
 KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
     : QObject(parent)

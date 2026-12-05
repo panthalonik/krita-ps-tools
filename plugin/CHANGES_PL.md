@@ -145,6 +145,16 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en22 — szybsze otwieranie plików, clipping i nowe korekcje bez przeliczania całości
+
+Wymaga Krita PS z łatką 0017 (poziom silnika 8).
+
+- **Otwieranie .kra** na wszystkich rdzeniach: kafelki warstw są rozpakowywane równolegle. Zapis .kra pakuje je równolegle, a plik jest bajt w bajt taki sam.
+- **Otwieranie .psd:** wiersze warstw (RLE) są dekodowane równolegle, zamiast czytać plik wiersz po wierszu. Zapis .psd kompresuje wiersze równolegle i zapisuje tabelę długości wierszy naraz. Plik wychodzi identyczny (sprawdzone sumą SHA-256).
+- **Clipping (Alt+klik) i oko** z panelu warstw nie blokują okna i nie kasują kopii Instant Preview. `Node.setInheritAlpha()` sam odświeża warstwę.
+- **Nowa warstwa korekcyjna** z menu wtyczki nie przelicza już całego dokumentu od zera (wcześniej było `refreshProjection()`, które blokowało okno).
+- **Odpytywanie wtyczki co 300 ms** jest ok. 6× tańsze (z ~7 ms do ~1 ms). Ramka okienek bocznego paska jest zapamiętywana, zamiast przeszukiwać wszystkie okna aplikacji przy każdym ticku.
+
 ## Wersja en21 — płynność jak w Photoshopie (Instant Preview, całe klatki)
 
 Wymaga Krita PS z łatką 0016 (poziom silnika 7). W oficjalnej Kricie wtyczka działa jak dotąd.

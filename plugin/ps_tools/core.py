@@ -262,7 +262,8 @@ def engine_level():
     6 = + filter masks redraw after a scripted setFilter(), Camera Raw Filter,
     7 = + refresh strokes: setFilter(), setOpacity(), setVisible() and
           Node.refresh() redraw with Instant Preview and whole frames (no
-          Document.refreshProjection() needed); Document.isIdle()."""
+          Document.refreshProjection() needed); Document.isIdle(),
+    8 = + setInheritAlpha() redraws; .kra / .psd open and save on all cores."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
