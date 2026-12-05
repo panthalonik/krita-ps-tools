@@ -322,7 +322,7 @@ def camera_raw_gpu_enabled():
 
 def set_camera_raw_gpu(on):
     """On: the GPU when there is a hardware one (the default), off: the CPU.
-    Applies from the next render on."""
+    The filter reads the setting every 0.4 s: applies from the next render."""
     Krita.instance().writeSetting("", CAMERA_RAW_GPU_KEY, "auto" if on else "off")
 
 

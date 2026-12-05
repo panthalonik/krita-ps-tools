@@ -33,8 +33,10 @@
 #include <kis_default_bounds_base.h>
 #include <kis_paint_device.h>
 
+#include <QAtomicPointer>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QTimer>
 #include <QMetaObject>
 #include <QPointer>
 
@@ -72,6 +74,10 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       ps_cameraraw_d3d11.h), the CPU when there is no GPU
 static const int PS_TOOLS_ENGINE_LEVEL = 10;
 
+namespace {
+void watchCameraRawGpuSetting();
+}
+
 KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
     : QObject(parent)
 {
@@ -84,6 +90,7 @@ KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
             axisLock = new PsAxisLock(QCoreApplication::instance());
             QCoreApplication::instance()->installEventFilter(axisLock);
         }
+        watchCameraRawGpuSetting();
     }
     KisFilterRegistry::instance()->add(KisFilterSP(new KisFilterPsColorLookup()));
     KisFilterRegistry::instance()->add(KisFilterSP(new KisFilterPsSelectiveColor()));
@@ -533,11 +540,43 @@ private:
 /// "auto" (default) - the GPU when there is a hardware one, "off" - always
 /// the CPU, "warp" - Windows' software renderer (tests on machines without a
 /// GPU; slower than the CPU code).
+///
+/// The setting is read on the GUI thread (now and every 0.4 s): Krita's
+/// threads would get their own copy of kritarc (KSharedConfig is per
+/// thread), without what a script has just changed.
+QAtomicPointer<const QString> &cameraRawGpuSetting()
+{
+    static QAtomicPointer<const QString> setting(new QString(QStringLiteral("auto")));
+    return setting;
+}
+
+void readCameraRawGpuSetting()
+{
+    const QString value = KisConfig(true).readEntry<QString>("psCameraRawGpu", QStringLiteral("auto")).trimmed().toLower();
+    const QString *old = cameraRawGpuSetting().loadAcquire();
+    if (old && *old == value) return;
+    // the old string is kept (a few bytes per change): a render thread may
+    // still be reading it
+    cameraRawGpuSetting().storeRelease(new QString(value));
+}
+
+void watchCameraRawGpuSetting()
+{
+    static QTimer *timer = nullptr;
+    if (timer || !QCoreApplication::instance()) return;
+    readCameraRawGpuSetting();
+    timer = new QTimer(QCoreApplication::instance());
+    timer->setInterval(400);
+    QObject::connect(timer, &QTimer::timeout, [] () { readCameraRawGpuSetting(); });
+    timer->start();
+}
+
 QString cameraRawGpuMode()
 {
     const QByteArray env = qgetenv("KRITA_PS_CAMERARAW_GPU");
     if (!env.isEmpty()) return QString::fromLatin1(env).trimmed().toLower();
-    return KisConfig(true).readEntry<QString>("psCameraRawGpu", QStringLiteral("auto")).trimmed().toLower();
+    const QString *setting = cameraRawGpuSetting().loadAcquire();
+    return setting ? *setting : QStringLiteral("auto");
 }
 
 /// Tells the ps_tools plugin where Camera Raw ran:

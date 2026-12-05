@@ -92,6 +92,8 @@ jobs:
             Write-Host "--- Camera Raw tiles: $(($log | Select-String '^gpu ').Count) on the GPU, $(($log | Select-String '^cpu ').Count) on the CPU"
             $log | Select-String -NotMatch '^(gpu|cpu) ' | Select-Object -First 10
             $log | Select-String '^gpu ' | Select-Object -First 3
+            Write-Host '--- last tiles'
+            $log | Select-Object -Last 12
           }
           Write-Host '--- perf.json (${{ matrix.variant }} ${{ matrix.suite }})'
           Get-Content C:\probe\perf.json -ErrorAction SilentlyContinue

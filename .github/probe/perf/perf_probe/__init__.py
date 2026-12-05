@@ -366,9 +366,10 @@ class Probe(object):
             outs = {}
             for m in ("off", "warp", "off"):
                 mode(m)
-                yield 0.3
+                yield 0.8                      # the filter reads the setting every 0.4 s
                 t = pc()
                 mask.setFilter(config())
+                yield 0.3
                 yield from self.wait_idle(doc, 600)
                 r["canvas_%s_s" % m] = round(pc() - t, 2)
                 yield 0.3
@@ -382,6 +383,7 @@ class Probe(object):
             imgs = {}
             for m in ("off", "warp"):
                 mode(m)
+                yield 0.8
                 f = config()
                 times = []
                 for i in range(3):
@@ -389,6 +391,8 @@ class Probe(object):
                     imgs[m] = f.applyToImage(src, 0)
                     times.append(round((pc() - t) * 1000, 1))
                 r["preview_%s_ms" % m] = times
+                yield 0.3
+                r["preview_status_%s" % m] = str(app.property("ps_cameraraw_gpu"))
             r["preview_gpu_vs_cpu"] = image_diff(imgs["off"], imgs["warp"])
         finally:
             mode("auto")
