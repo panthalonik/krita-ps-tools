@@ -29,8 +29,19 @@
 
 #include <KoColorProfile.h>
 #include <KoUpdater.h>
+#include <kis_config.h>
 #include <kis_default_bounds_base.h>
 #include <kis_paint_device.h>
+
+#include <QElapsedTimer>
+#include <QFile>
+#include <QMetaObject>
+#include <QPointer>
+
+#ifdef Q_OS_WIN
+#include "ps_cameraraw_d3d11.h"
+#include <mutex>
+#endif
 
 K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registerPlugin<KritaPsFilters>();)
 
@@ -514,6 +525,118 @@ private:
     QVector<quint8> m_tmp;
 };
 
+// ------------------------------------------------------------- GPU
+/// Where Camera Raw runs: KRITA_PS_CAMERARAW_GPU (environment) or the
+/// psCameraRawGpu setting (kritarc, the ps_tools plugin's settings):
+/// "auto" (default) - the GPU when there is a hardware one, "off" - always
+/// the CPU, "warp" - Windows' software renderer (tests on machines without a
+/// GPU; slower than the CPU code).
+QString cameraRawGpuMode()
+{
+    const QByteArray env = qgetenv("KRITA_PS_CAMERARAW_GPU");
+    if (!env.isEmpty()) return QString::fromLatin1(env).trimmed().toLower();
+    return KisConfig(true).readEntry<QString>("psCameraRawGpu", QStringLiteral("auto")).trimmed().toLower();
+}
+
+/// Tells the ps_tools plugin where Camera Raw ran:
+/// QApplication.instance().property("ps_cameraraw_gpu") is the GPU's name,
+/// or "cpu: <why>". Set on the GUI thread, only when it changes.
+void publishCameraRawStatus(const QString &status)
+{
+    static QMutex mutex;
+    static QString last;
+    {
+        QMutexLocker l(&mutex);
+        if (status == last) return;
+        last = status;
+    }
+    QCoreApplication *app = QCoreApplication::instance();
+    if (!app) return;
+    QPointer<QCoreApplication> guard(app);
+    QMetaObject::invokeMethod(app, [guard, status]() {
+        if (guard) guard->setProperty("ps_cameraraw_gpu", status);
+    }, Qt::QueuedConnection);
+}
+
+/// KRITA_PS_CAMERARAW_GPU_LOG=file: a line per Camera Raw tile (tests).
+void logCameraRaw(const QString &line)
+{
+    const QByteArray path = qgetenv("KRITA_PS_CAMERARAW_GPU_LOG");
+    if (path.isEmpty()) return;
+    static QMutex mutex;
+    QMutexLocker l(&mutex);
+    QFile f(QString::fromLocal8Bit(path));
+    if (f.open(QIODevice::Append | QIODevice::Text)) f.write((line + QLatin1Char('\n')).toUtf8());
+}
+
+#ifdef Q_OS_WIN
+struct CameraRawGpu {
+    std::mutex mutex;
+    ps::cr::gpu::D3D11Backend *backend = nullptr;
+    bool tried = false;
+    bool warp = false;
+    QString why;
+};
+
+CameraRawGpu &cameraRawGpu()
+{
+    static CameraRawGpu g;   // the device lives as long as Krita
+    return g;
+}
+#endif
+
+/// Camera Raw on the GPU. false: the CPU has to do it (no GPU, turned off,
+/// or the GPU failed - buf is then unchanged).
+bool cameraRawOnGpu(const ps::cr::Settings &s, ps::cr::Buffer &buf, const ps::cr::Frame &frame,
+                    const ps::cr::ToneLuts &tone, const ps::cr::Target &target)
+{
+    const QString mode = cameraRawGpuMode();
+    if (mode == QLatin1String("off") || mode == QLatin1String("0") || mode == QLatin1String("false") ||
+        mode == QLatin1String("cpu")) {
+        publishCameraRawStatus(QStringLiteral("cpu: off"));
+        return false;
+    }
+#ifdef Q_OS_WIN
+    const bool warp = mode == QLatin1String("warp");
+    CameraRawGpu &g = cameraRawGpu();
+    // one tile at a time on the GPU: Krita's threads take turns (the GPU
+    // does a tile in a few milliseconds, they read and convert the next ones
+    // meanwhile)
+    std::lock_guard<std::mutex> lock(g.mutex);
+    if (!g.tried || g.warp != warp) {
+        delete g.backend;
+        std::string info;
+        g.backend = ps::cr::gpu::D3D11Backend::create(warp, &info);
+        g.tried = true;
+        g.warp = warp;
+        g.why = QString::fromStdString(info);
+        logCameraRaw(QStringLiteral("device: %1%2").arg(g.backend ? QString() : QStringLiteral("none, "), g.why));
+    }
+    if (!g.backend || g.backend->broken()) {
+        publishCameraRawStatus(QStringLiteral("cpu: ") + (g.backend ? QStringLiteral("GPU error") : g.why));
+        return false;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    const int w = buf.width, h = buf.height;
+    ps::cr::gpu::Pipeline pipeline(*g.backend);
+    const bool ok = pipeline.run(s, buf, frame, tone, target);
+    if (!ok) {
+        const QString error = QString::fromStdString(g.backend->lastError());
+        logCameraRaw(QStringLiteral("gpu failed: %1").arg(error));
+        publishCameraRawStatus(QStringLiteral("cpu: GPU error ") + error);
+        return false;
+    }
+    logCameraRaw(QStringLiteral("gpu %1x%2 lod %3 %4 ms").arg(w).arg(h).arg(frame.lod).arg(timer.nsecsElapsed() / 1e6, 0, 'f', 2));
+    publishCameraRawStatus(QString::fromStdString(g.backend->adapter()));
+    return true;
+#else
+    Q_UNUSED(s); Q_UNUSED(buf); Q_UNUSED(frame); Q_UNUSED(tone); Q_UNUSED(target);
+    publishCameraRawStatus(QStringLiteral("cpu: no Direct3D 11"));
+    return false;
+#endif
+}
+
 int lodOf(KisPaintDeviceSP device)
 {
     return device && device->defaultBounds() ? device->defaultBounds()->currentLevelOfDetail() : 0;
@@ -589,7 +712,12 @@ void KisFilterPsCameraRaw::processImpl(KisPaintDeviceSP device, const QRect &app
     target.y = applyRect.y();
     target.width = applyRect.width();
     target.height = applyRect.height();
-    ps::cr::process(s, buf, frame, tone, target);
+    if (!cameraRawOnGpu(s, buf, frame, tone, target)) {
+        QElapsedTimer timer;
+        timer.start();
+        ps::cr::process(s, buf, frame, tone, target);
+        logCameraRaw(QStringLiteral("cpu %1x%2 lod %3 %4 ms").arg(area.width()).arg(area.height()).arg(lod).arg(timer.nsecsElapsed() / 1e6, 0, 'f', 2));
+    }
     if (progressUpdater) progressUpdater->setProgress(90);
 
     QVector<quint8> out;
