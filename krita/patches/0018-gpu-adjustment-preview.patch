@@ -297,10 +297,10 @@ index 767bc9b..c93efd8 100644
  
 diff --git a/libs/ui/opengl/KisGpuAdjustmentPreview.cpp b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
 new file mode 100644
-index 0000000..9bc96af
+index 0000000..f07c297
 --- /dev/null
 +++ b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,461 @@
 +/*
 + *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
 + *
@@ -309,11 +309,14 @@ index 0000000..9bc96af
 +
 +#include "KisGpuAdjustmentPreview.h"
 +
++#include <QCoreApplication>
 +#include <QElapsedTimer>
 +#include <QHash>
 +#include <QMutex>
 +#include <QMutexLocker>
 +#include <QPointer>
++#include <QStringList>
++#include <QThread>
 +#include <QTimer>
 +
 +#include <cstring>
@@ -443,34 +446,59 @@ index 0000000..9bc96af
 +    return state;
 +}
 +
-+bool KisGpuAdjustmentPreview::nodeIsEligible(KisImageSP image, KisNodeSP node)
++void KisGpuAdjustmentPreview::note(const char *property, const QString &text)
 +{
-+    KisAdjustmentLayer *layer = qobject_cast<KisAdjustmentLayer*>(node.data());
-+    if (!image || !layer) return false;
++    QCoreApplication *app = QCoreApplication::instance();
++    if (!app || QThread::currentThread() != app->thread()) return;
++    if (app->property(property).toString() != text) {
++        app->setProperty(property, text);
++    }
++}
 +
-+    if (node->parent() != KisNodeSP(image->root())) return false;
-+    if (!node->visible()) return false;
++bool KisGpuAdjustmentPreview::nodeIsEligible(KisImageSP image, KisNodeSP node, QString *why)
++{
++    auto no = [why] (const QString &reason) {
++        if (why) *why = reason;
++        return false;
++    };
++    KisAdjustmentLayer *layer = qobject_cast<KisAdjustmentLayer*>(node.data());
++    if (!image || !layer) return no(QStringLiteral("not an adjustment layer"));
++
++    if (node->parent() != KisNodeSP(image->root())) return no(QStringLiteral("inside a group"));
++    if (!node->visible()) return no(QStringLiteral("hidden"));
 +
 +    // nothing is drawn above it
 +    for (KisNodeSP s = node->nextSibling(); s; s = s->nextSibling()) {
 +        if (qobject_cast<KisMask*>(s.data())) continue;
-+        if (s->visible()) return false;
++        if (s->visible()) return no(QStringLiteral("a layer above"));
 +    }
 +
-+    if (node->compositeOpId() != COMPOSITE_OVER) return false;
-+    if (layer->alphaChannelDisabled()) return false;               // clipped (Krita PS)
-+    if (layer->layerStyle() && layer->layerStyle()->isEnabled()) return false;
-+    if (node->childCount() > 0) return false;                      // masks, Blend If
++    if (node->compositeOpId() != COMPOSITE_OVER) return no(QStringLiteral("blending mode ") + node->compositeOpId());
++    if (layer->alphaChannelDisabled()) return no(QStringLiteral("clipped"));       // clipped (Krita PS)
++    if (layer->layerStyle() && layer->layerStyle()->isEnabled()) return no(QStringLiteral("layer style"));
++    if (node->childCount() > 0) return no(QStringLiteral("has masks"));             // masks, Blend If
 +
-+    if (image->colorSpace()->colorModelId() != RGBAColorModelID) return false;
++    if (image->colorSpace()->colorModelId() != RGBAColorModelID) return no(QStringLiteral("not RGB"));
 +
 +    KisFilterConfigurationSP config = layer->filter();
-+    if (!config) return false;
++    if (!config) return no(QStringLiteral("no filter"));
 +    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
-+    if (!filter || !dynamic_cast<KisColorTransformationFilter*>(filter.data())) return false;
++    // filters that change each pixel by its own colour only, smoothly: a
++    // LUT made by the filter itself is the filter. Known ids first (no RTTI
++    // across the filter plugins' DLLs), then any colour transformation filter
++    static const QStringList perPixel = {
++        QStringLiteral("perchannel"), QStringLiteral("levels"), QStringLiteral("hsvadjustment"),
++        QStringLiteral("colorbalance"), QStringLiteral("desaturate"), QStringLiteral("invert"),
++        QStringLiteral("crosschannel"), QStringLiteral("asc-cdl"), QStringLiteral("brightnesscontrast"),
++        QStringLiteral("pscolorlookup"), QStringLiteral("psselectivecolor"),
++    };
++    if (!filter) return no(QStringLiteral("unknown filter ") + config->name());
++    if (!perPixel.contains(config->name()) && !dynamic_cast<KisColorTransformationFilter*>(filter.data())) {
++        return no(QStringLiteral("not a per-pixel filter: ") + config->name());
++    }
 +    // hard steps do not survive a LUT's interpolation
 +    if (config->name() == QLatin1String("threshold") || config->name() == QLatin1String("posterize")) {
-+        return false;
++        return no(QStringLiteral("hard steps: ") + config->name());
 +    }
 +
 +    KisSelectionSP selection = layer->internalSelection();
@@ -503,7 +531,7 @@ index 0000000..9bc96af
 +                cache.insert(key, qMakePair(seq, full));
 +            }
 +        }
-+        if (!full) return false;
++        if (!full) return no(QStringLiteral("not the whole image"));
 +    }
 +
 +    return true;
@@ -530,13 +558,20 @@ index 0000000..9bc96af
 +
 +    if (exists && !sameNode) {
 +        commitNow(image);           // another layer: that one is rendered now
++        note("ps_gpu_preview", QStringLiteral("off: another layer"));
 +        return false;
 +    }
 +    if (!capable) {
 +        if (exists) commitNow(image);
++        note("ps_gpu_preview", QStringLiteral("off: the canvas can not"));
 +        return false;
 +    }
-+    if (!exists && !nodeIsEligible(image, node)) return false;
++    QString why;
++    if (!exists && !nodeIsEligible(image, node, &why)) {
++        note("ps_gpu_preview", QStringLiteral("off: ") + why);
++        return false;
++    }
++    note("ps_gpu_preview", QStringLiteral("on: ") + node->name());
 +
 +    bool hide = false;
 +    int token = 0;
@@ -729,10 +764,10 @@ index 0000000..9bc96af
 +}
 diff --git a/libs/ui/opengl/KisGpuAdjustmentPreview.h b/libs/ui/opengl/KisGpuAdjustmentPreview.h
 new file mode 100644
-index 0000000..0b5f2c4
+index 0000000..014c547
 --- /dev/null
 +++ b/libs/ui/opengl/KisGpuAdjustmentPreview.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,110 @@
 +/*
 + *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
 + *
@@ -816,7 +851,13 @@ index 0000000..0b5f2c4
 +                                    const KoColorSpace *textureColorSpace, int size);
 +
 +    /// can \p node be previewed this way at all (its own properties)?
-+    static bool nodeIsEligible(KisImageSP image, KisNodeSP node);
++    /// \p why: what rules it out
++    static bool nodeIsEligible(KisImageSP image, KisNodeSP node, QString *why = nullptr);
++
++    /// what the preview does / why not: QApplication properties
++    /// "ps_gpu_preview" (the last change) and "ps_gpu_preview_canvas" (the
++    /// canvas' capability), for the ps_tools plugin and the tests
++    static void note(const char *property, const QString &text);
 +
 +Q_SIGNALS:
 +    /// canvases of this image repaint (queued to the GUI thread)
@@ -838,7 +879,7 @@ index 0000000..0b5f2c4
 +
 +#endif // KISGPUADJUSTMENTPREVIEW_H
 diff --git a/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp b/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
-index 93bd8b9..1da4f1d 100644
+index 93bd8b9..3621650 100644
 --- a/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
 +++ b/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
 @@ -37,6 +37,11 @@
@@ -867,7 +908,7 @@ index 93bd8b9..1da4f1d 100644
      // Stores a quad for drawing the canvas
      QOpenGLVertexArrayObject quadVAO;
  
-@@ -162,9 +174,100 @@ KisOpenGLCanvasRenderer::KisOpenGLCanvasRenderer(CanvasBridge *canvasBridge,
+@@ -162,9 +174,111 @@ KisOpenGLCanvasRenderer::KisOpenGLCanvasRenderer(CanvasBridge *canvasBridge,
  
  KisOpenGLCanvasRenderer::~KisOpenGLCanvasRenderer()
  {
@@ -896,6 +937,17 @@ index 93bd8b9..1da4f1d 100644
 +        textureColorSpace->colorModelId() == RGBAColorModelID &&
 +        textureColorSpace->colorDepthId() == Integer8BitsColorDepthID &&
 +        !(kisCanvas->imageView() && kisCanvas->imageView()->softProofing());
++
++    KisGpuAdjustmentPreview::note("ps_gpu_preview_canvas",
++        QStringLiteral("%1: lut uniform %2, GL %3.%4, display filter %5, textures %6 %7, soft proofing %8")
++            .arg(capable ? QStringLiteral("capable") : QStringLiteral("not capable"))
++            .arg(enabledLocation >= 0 ? 1 : 0)
++            .arg(ctx ? ctx->format().majorVersion() : 0)
++            .arg(ctx ? ctx->format().minorVersion() : 0)
++            .arg(d->displayFilter ? 1 : 0)
++            .arg(textureColorSpace ? textureColorSpace->colorModelId().id() : QStringLiteral("-"))
++            .arg(textureColorSpace ? textureColorSpace->colorDepthId().id() : QStringLiteral("-"))
++            .arg(kisCanvas && kisCanvas->imageView() && kisCanvas->imageView()->softProofing() ? 1 : 0));
 +
 +    KisGpuAdjustmentPreview *preview = KisGpuAdjustmentPreview::instance();
 +    if (image) {
@@ -968,7 +1020,7 @@ index 93bd8b9..1da4f1d 100644
  KisCanvas2 *KisOpenGLCanvasRenderer::canvas() const
  {
      return d->canvasBridge->canvas();
-@@ -858,6 +961,8 @@ void KisOpenGLCanvasRenderer::drawImage(const QRect &updateRect)
+@@ -858,6 +972,8 @@ void KisOpenGLCanvasRenderer::drawImage(const QRect &updateRect)
          d->displayFilter->setupTextures(this, d->displayShader);
      }
  

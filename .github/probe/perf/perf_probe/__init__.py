@@ -353,6 +353,9 @@ class Probe(object):
             yield from self.wait_idle(doc)
             r = self.result(t0, t_last, pc())
             r["idle_while_dragging"] = idle_during
+            app = QApplication.instance()
+            r["preview_state"] = str(app.property("ps_gpu_preview"))
+            r["canvas_state"] = str(app.property("ps_gpu_preview_canvas"))
             try:
                 after = canvas.grabFramebuffer() if hasattr(canvas, "grabFramebuffer") else canvas.grab().toImage()
                 if during is not None and not during.isNull() and not after.isNull():
