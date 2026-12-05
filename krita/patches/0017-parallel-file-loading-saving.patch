@@ -1,3 +1,22 @@
+diff --git a/libs/image/commands/kis_node_property_list_command.cpp b/libs/image/commands/kis_node_property_list_command.cpp
+index 295a9d9..3864eb0 100644
+--- a/libs/image/commands/kis_node_property_list_command.cpp
++++ b/libs/image/commands/kis_node_property_list_command.cpp
+@@ -246,9 +246,12 @@ void KisNodePropertyListCommand::setNodePropertiesAutoUndo(KisNodeSP node, KisIm
+      * undo adapter takes a barrier lock). Pass Through groups keep the old
+      * way (their redraw refreshes the parent's whole graph).
+      */
+-    static const QSet<QString> visibleOnly {KisLayerPropertiesIcons::visible.id()};
++    // patches/0017: also clipping (inherit alpha, Alt+click in Krita PS)
++    static const QSet<QString> fastProperties {KisLayerPropertiesIcons::visible.id(),
++                                               KisLayerPropertiesIcons::inheritAlpha.id()};
+     KisGroupLayer *group = dynamic_cast<KisGroupLayer*>(node.data());
+-    if (properties == visibleOnly && !(group && group->passThroughMode()) &&
++    if (!properties.isEmpty() && fastProperties.contains(properties) &&
++        !(group && group->passThroughMode()) &&
+         KisNodeRefreshStrokeStrategy::requestCommand(image, node, cmd.get(), undo)) {
+         cmd.release();
+         return;
 diff --git a/libs/image/tiles3/kis_tiled_data_manager.cc b/libs/image/tiles3/kis_tiled_data_manager.cc
 index 64a37cc..015af8d 100644
 --- a/libs/image/tiles3/kis_tiled_data_manager.cc
@@ -244,6 +263,23 @@ index fd7d4fb..9d66227 100644
      bool readTile(QIODevice *io, KisTiledDataManager *dm) override;
  
  
+diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
+index f5cb193..e63980c 100644
+--- a/libs/libkis/Node.cpp
++++ b/libs/libkis/Node.cpp
+@@ -404,7 +404,11 @@ void Node::setInheritAlpha(bool value)
+ {
+     if (!d->node) return;
+     if (!d->node->inherits("KisLayer")) return;
+-    const_cast<KisLayer*>(qobject_cast<const KisLayer*>(d->node))->disableAlphaChannel(value);
++    KisLayer *layer = const_cast<KisLayer*>(qobject_cast<const KisLayer*>(d->node));
++    if (layer->alphaChannelDisabled() == value) return;
++    layer->disableAlphaChannel(value);
++    // ps_tools patch (0017): redraw like setVisible() (clipping on / off)
++    KisNodeRefreshStrokeStrategy::requestRefresh(d->image.toStrongRef(), d->node);
+ }
+ 
+ bool Node::locked() const
 diff --git a/libs/psd/psd_pixel_utils.cpp b/libs/psd/psd_pixel_utils.cpp
 index 515d6e0..d93c19b 100644
 --- a/libs/psd/psd_pixel_utils.cpp

@@ -714,7 +714,13 @@ def create(kind, params=None):
         mask.setPixelData(mask_data, 0, 0, W, H)
     doc.waitForDone()
     doc.setActiveNode(node)
-    doc.refreshProjection()
+    if core.live_refresh():
+        # Krita PS: adding the layer redraws it (in the background); only
+        # the pixels of the built-in mask written above need a redraw
+        if mask_data is not None:
+            node.refresh()
+    else:
+        doc.refreshProjection()
     return node
 
 

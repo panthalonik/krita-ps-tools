@@ -243,7 +243,8 @@ def clip(doc, layer):
             layer.setInheritAlpha(True)
             _tracked.add(_key(layer))
             doc.setActiveNode(layer)
-            doc.refreshProjection()
+            if not core.engine_level() >= 8:   # Krita PS: setInheritAlpha() redraws
+                doc.refreshProjection()
         _after(done, lambda: (layer.parentNode() is not None
                               and not _same(layer.parentNode(), parent)
                               and _same(below.parentNode(), layer.parentNode())))
@@ -325,7 +326,8 @@ def release(doc, layer):
                 for n in to_release:
                     n.setInheritAlpha(False)
                 doc.setActiveNode(layer)
-                doc.refreshProjection()
+                if not core.engine_level() >= 8:
+                    doc.refreshProjection()
             _after(done, lambda: not _same(layer.parentNode(), group))
             return
     _release_fallback(doc, layer)
@@ -639,7 +641,8 @@ def sync(doc):
             if layer.blendingMode() == "normal":
                 layer.setBlendingMode(mode)
                 changed = True
-    if changed:
+    if changed and not core.engine_level() >= 8:
+        # (Krita PS: setInheritAlpha() / setBlendingMode() redraw by themselves)
         doc.refreshProjection()
     return changed
 
@@ -743,7 +746,8 @@ def _set_clip(doc, nodes, on, active=None):
     for n in todo:                       # no Layers docker: no undo, but works
         n.setInheritAlpha(on)
     doc.setActiveNode(active)
-    doc.refreshProjection()
+    if not core.engine_level() >= 8:
+        doc.refreshProjection()
     return True
 
 
