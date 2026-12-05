@@ -1,0 +1,48 @@
+name: Camera Raw GPU test
+
+# The Direct3D 11 Camera Raw (ps_cameraraw_d3d11.h) against the CPU kernel,
+# on WARP (the runners have no GPU): a few minutes instead of a Krita build.
+on:
+  push:
+    branches: [main, 'perf/**', 'gpu/**']
+    paths:
+      - 'krita/plugins/filters/psfilters/ps_cameraraw*'
+      - 'krita/plugins/filters/psfilters/tests/cameraraw_gpu_test.cpp'
+      - '.github/workflows/cameraraw-gpu.yml'
+  workflow_dispatch:
+
+jobs:
+  d3d11:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: llvm-mingw (the compiler of the Krita build)
+        shell: pwsh
+        run: |
+          $name = 'llvm-mingw-20251118-ucrt-x86_64'
+          curl.exe -L --fail --retry 3 -o C:\llvm.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/20251118/$name.zip"
+          7z x C:\llvm.zip -oC:\ -y | Out-Null
+          "C:\$name\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build
+        shell: pwsh
+        run: |
+          clang++ --version
+          clang++ -O2 -std=c++17 -Wall -Wextra -DPS_TEST_D3D11 -static -o cameraraw_gpu_test.exe krita/plugins/filters/psfilters/tests/cameraraw_gpu_test.cpp
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Emulated kernels vs CPU
+        shell: pwsh
+        run: .\cameraraw_gpu_test.exe emu
+
+      - name: Direct3D 11 (WARP) vs CPU
+        shell: pwsh
+        run: .\cameraraw_gpu_test.exe d3d11 warp bench=768
+
+      - name: Shader cache is used the second time
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:LOCALAPPDATA\krita-ps\shaders" | Measure-Object | Select-Object -ExpandProperty Count
+          .\cameraraw_gpu_test.exe d3d11 warp

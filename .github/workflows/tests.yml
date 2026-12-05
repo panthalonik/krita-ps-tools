@@ -43,3 +43,7 @@ jobs:
         run: |
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/cameraraw_cli krita/plugins/filters/psfilters/tests/cameraraw_cli.cpp
           python krita/plugins/filters/psfilters/tests/test_cameraraw.py /tmp/cameraraw_cli
+      - name: Camera Raw GPU pipeline (kernels emulated on the CPU) vs the CPU kernel
+        run: |
+          g++ -O2 -std=c++17 -Wall -Wextra -pthread -o /tmp/cameraraw_gpu_test krita/plugins/filters/psfilters/tests/cameraraw_gpu_test.cpp
+          /tmp/cameraraw_gpu_test emu
