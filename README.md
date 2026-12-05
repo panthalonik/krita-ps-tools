@@ -14,7 +14,8 @@ jak w Photoshopie: przy oddalonym widoku najpierw w rozdzielczości ekranu
 (Instant Preview), pełna rozdzielczość dochodzi w tle, a płótno pokazuje tylko
 gotowe klatki. Warstwę korekcyjną na samej górze karta graficzna pokazuje od
 razu podczas przeciągania suwaka, a dokładny wynik dochodzi chwilę po puszczeniu.
-Podgląd okna Camera Raw podąża za suwakami. Pliki .kra i .psd otwierają się i
+Podgląd okna Camera Raw podąża za suwakami, a sam filtr Camera Raw liczy się na
+karcie graficznej (Windows, Direct3D 11). Pliki .kra i .psd otwierają się i
 zapisują na wszystkich rdzeniach procesora.
 
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
