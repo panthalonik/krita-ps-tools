@@ -295,6 +295,46 @@ class Probe(object):
             r["fast_preview_ok"] = bool(out is not None and not out.isNull())
         self.record("cameraraw", r)
 
+    def clip_toggle(self, doc, layer):
+        """Alt+click clipping: Krita's "inherit alpha" toggle on a layer
+        (what the plugin runs), on and off."""
+        k = Krita.instance()
+        act = k.action("toggle_layer_inherit_alpha")
+        if act is None:
+            RES["notes"].append("no toggle_layer_inherit_alpha action")
+            return
+        doc.setActiveNode(layer)
+        yield 0.5
+        for i in range(2):
+            t0 = self.start()
+            act.trigger()
+            t_last = pc()
+            yield from self.wait_idle(doc)
+            self.record("clip_toggle", self.result(t0, t_last, pc()))
+            yield 0.8
+
+    def add_adjustment(self, doc, above):
+        """The plugin's "new adjustment layer" (Curves), then Ctrl+Z."""
+        try:
+            from ps_tools import adjustments
+        except Exception:
+            RES["notes"].append("no ps_tools.adjustments")
+            return
+        k = Krita.instance()
+        doc.setActiveNode(above)
+        yield 0.5
+        t0 = self.start()
+        node = adjustments.create("curves")
+        t_last = pc()
+        yield from self.wait_idle(doc)
+        r = self.result(t0, t_last, pc())
+        r["call_s"] = round(t_last - t0, 3)
+        self.record("add_adjustment", r)
+        yield 0.5
+        if node is not None:
+            node.remove()
+        yield from self.wait_idle(doc)
+
     def move(self, doc, canvas, name, poke_lock):
         k = Krita.instance()
         act = None
@@ -560,6 +600,14 @@ class Probe(object):
                     yield 1.0
                     yield from fn()
                     yield 1.0
+                except Exception:
+                    RES["errors"].append(name + ": " + traceback.format_exc())
+                    save()
+            for name, fn in (("clip_toggle", lambda: self.clip_toggle(doc, painted[2])),
+                             ("add_adjustment", lambda: self.add_adjustment(doc, painted[2]))):
+                try:
+                    yield 1.0
+                    yield from fn()
                 except Exception:
                     RES["errors"].append(name + ": " + traceback.format_exc())
                     save()
