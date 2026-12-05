@@ -496,6 +496,13 @@ class PSToolsExtension(Extension):
         a.setChecked(axislock.enabled())
         a.toggled.connect(axislock.set_enabled)
         acts["ps_tools_shift_axis_lock"] = a
+        if core.camera_raw_gpu_supported():
+            a = window.createAction("ps_tools_camera_raw_gpu",
+                                    u"Camera Raw Filter on the GPU", "tools/scripts")
+            a.setCheckable(True)
+            a.setChecked(core.camera_raw_gpu_enabled())
+            a.toggled.connect(core.set_camera_raw_gpu)
+            acts["ps_tools_camera_raw_gpu"] = a
         self.my_actions = acts
         self._try_hook(window, 0)
         try:

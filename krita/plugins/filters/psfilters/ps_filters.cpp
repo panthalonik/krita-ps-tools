@@ -68,7 +68,9 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       as a refresh stroke; .kra / .psd read and written on all cores (0017)
 ///   9 = + the graphics card previews a top adjustment layer being changed
 ///       from a script (FilterLayer.setFilter, Node.setOpacity) (0018)
-static const int PS_TOOLS_ENGINE_LEVEL = 9;
+///  10 = + Camera Raw on the GPU (Direct3D 11 compute shaders, Windows;
+///       ps_cameraraw_d3d11.h), the CPU when there is no GPU
+static const int PS_TOOLS_ENGINE_LEVEL = 10;
 
 KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
     : QObject(parent)

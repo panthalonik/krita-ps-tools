@@ -1463,6 +1463,10 @@ class CameraRawDialog(QDialog):
         self.zoom_box.activated.connect(lambda i: self.view.set_zoom(self.ZOOMS[i][1]))
         self.view.zoomChanged.connect(self._zoom_shown)
         bl.addWidget(self.zoom_box)
+        # where the filter runs (Krita PS engine 10: the GPU on Windows)
+        self.engine_label = QLabel(u"")
+        self.engine_label.setStyleSheet("color: #9a9a9a; padding-left: 10px;")
+        bl.addWidget(self.engine_label)
         bl.addStretch(1)
         self.before = QToolButton()
         self.before.setText(u"◧")
@@ -1504,6 +1508,25 @@ class CameraRawDialog(QDialog):
         self.grab_timer.timeout.connect(self._grab)
         self._size()
         QTimer.singleShot(50, self._grab)
+        self.engine_timer = QTimer(self)
+        self.engine_timer.setInterval(500)
+        self.engine_timer.timeout.connect(self._show_engine)
+        if core.camera_raw_gpu_supported():
+            self.engine_timer.start()
+
+    def _show_engine(self):
+        st = core.camera_raw_gpu_status()
+        if not st:
+            text = u""
+        elif st.startswith("cpu:"):
+            why = st[4:].strip()
+            text = u"CPU" + (u" (%s)" % why if why and why != "off" else u"")
+        else:
+            text = u"GPU: " + st
+        if text != self.engine_label.text():
+            self.engine_label.setText(text)
+            self.engine_label.setToolTip(u"Where the Camera Raw filter runs. Tools > Scripts > "
+                                         u"Camera Raw Filter on the GPU switches it.")
 
     def _size(self):
         try:

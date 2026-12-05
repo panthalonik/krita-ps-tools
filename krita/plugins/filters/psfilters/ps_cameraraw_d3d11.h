@@ -126,6 +126,16 @@ public:
             delete b;
             return nullptr;
         }
+        // every shader now (from the cache: milliseconds; the first time
+        // about a second): a compiler problem means the CPU from the start,
+        // not a failure in the middle of a render
+        for (int k = 0; k < KernelCount; k++) {
+            if (!b->shader(k)) {
+                if (info) *info = b->m_error;
+                delete b;
+                return nullptr;
+            }
+        }
         if (info) *info = b->m_adapter;
         return b;
     }
