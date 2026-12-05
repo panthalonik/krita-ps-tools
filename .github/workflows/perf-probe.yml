@@ -54,7 +54,7 @@ jobs:
             $branch = '${{ github.event.workflow_run.head_branch || github.ref_name }}'
             $run = $null
             # this branch, else the branch it is stacked on (perf/* work in steps)
-            foreach ($b in @($branch, 'perf/second-pass', 'perf/instant-preview-refresh')) {
+            foreach ($b in @($branch, 'perf/gpu-preview', 'perf/second-pass', 'perf/instant-preview-refresh')) {
               $run = gh run list -w 'Build Krita PS for Windows' -b $b -s success -L 1 --json databaseId -q '.[0].databaseId'
               if ($run) { Write-Host "build of $b"; break }
             }
@@ -82,9 +82,18 @@ jobs:
           $exe = Get-ChildItem -Recurse C:\probe\k -Filter 'krita.exe' | Select-Object -First 1
           $env:PROBE_OUT = 'C:\probe\perf.json'
           $env:PROBE_SUITE = '${{ matrix.suite }}'
+          $env:KRITA_PS_CAMERARAW_GPU_LOG = 'C:\probe\cr_gpu.log'
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError C:\probe\krita.err -RedirectStandardOutput C:\probe\krita.out
           if (-not $p.WaitForExit(1800000)) { Write-Host 'Krita did not quit'; $p | Stop-Process -Force }
           Write-Host '--- stderr (last lines)'
           Get-Content C:\probe\krita.err -ErrorAction SilentlyContinue | Select-Object -Last 30
+          if (Test-Path C:\probe\cr_gpu.log) {
+            $log = Get-Content C:\probe\cr_gpu.log
+            Write-Host "--- Camera Raw tiles: $(($log | Select-String '^gpu ').Count) on the GPU, $(($log | Select-String '^cpu ').Count) on the CPU"
+            $log | Select-String -NotMatch '^(gpu|cpu) ' | Select-Object -First 10
+            $log | Select-String '^gpu ' | Select-Object -First 3
+            Write-Host '--- last tiles'
+            $log | Select-Object -Last 12
+          }
           Write-Host '--- perf.json (${{ matrix.variant }} ${{ matrix.suite }})'
           Get-Content C:\probe\perf.json -ErrorAction SilentlyContinue

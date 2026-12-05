@@ -264,7 +264,8 @@ def engine_level():
           Node.refresh() redraw with Instant Preview and whole frames (no
           Document.refreshProjection() needed); Document.isIdle(),
     8 = + setInheritAlpha() redraws; .kra / .psd open and save on all cores,
-    9 = + GPU preview of a top adjustment layer while its settings change."""
+    9 = + GPU preview of a top adjustment layer while its settings change,
+    10 = + Camera Raw Filter on the GPU (Direct3D 11, Windows)."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
@@ -302,6 +303,38 @@ def live_refresh():
     without showing half-computed frames. Document.refreshProjection() (a
     blocking re-render of the whole image from scratch) is not needed."""
     return engine_level() >= 7
+
+
+CAMERA_RAW_GPU_KEY = "psCameraRawGpu"     # kritarc, read by the C++ filter
+
+
+def camera_raw_gpu_supported():
+    """Krita PS (engine 10): Camera Raw can run on the GPU (Windows)."""
+    return engine_level() >= 10
+
+
+def camera_raw_gpu_enabled():
+    try:
+        return Krita.instance().readSetting("", CAMERA_RAW_GPU_KEY, "auto").strip().lower() != "off"
+    except Exception:
+        return True
+
+
+def set_camera_raw_gpu(on):
+    """On: the GPU when there is a hardware one (the default), off: the CPU.
+    The filter reads the setting every 0.4 s: applies from the next render."""
+    Krita.instance().writeSetting("", CAMERA_RAW_GPU_KEY, "auto" if on else "off")
+
+
+def camera_raw_gpu_status():
+    """Where Camera Raw last ran: the GPU's name, "cpu: <why>", or "" (not
+    yet)."""
+    try:
+        from PyQt5.QtWidgets import QApplication
+        v = QApplication.instance().property("ps_cameraraw_gpu")
+        return str(v) if v is not None else ""
+    except Exception:
+        return ""
 
 
 def refresh_nodes(doc, nodes):

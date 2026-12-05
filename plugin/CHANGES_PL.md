@@ -145,6 +145,17 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en24 — Camera Raw na karcie graficznej
+
+Wymaga Krita PS z poziomem silnika 10 (Windows).
+
+- **Camera Raw Filter liczy się na karcie graficznej** (Direct3D 11, compute shadery). Algorytm jest ten sam co na procesorze, krok po kroku: redukcja szumu, balans bieli i ekspozycja, Dehaze, Highlights/Shadows, Clarity, Texture, krzywe, kolor, wyostrzanie, ziarno, winieta. Dotyczy warstwy i maski Camera Raw na płótnie, zapisu pliku i podglądu w oknie Camera Raw.
+- **Wynik jak na procesorze:** w testach różnica to najwyżej 0,0001 (ok. 1/40 poziomu 8-bit) na 24 zestawach ustawień, przy różnych poziomach Instant Preview i przy liczeniu kafelkami.
+- Używana jest karta z największą pamięcią (np. RTX). Bez karty graficznej albo gdy coś zawiedzie (brak pamięci, błąd sterownika) filtr liczy się na procesorze jak dotąd, a obraz się nie psuje.
+- Shadery kompilują się przy pierwszym użyciu (ok. 0,5 s) i są zapamiętywane w `%LOCALAPPDATA%\krita-ps\shaders`; potem start trwa kilkadziesiąt milisekund.
+- **Tools > Scripts > Camera Raw Filter on the GPU** włącza i wyłącza to (ustawienie `psCameraRawGpu` w kritarc: `auto` albo `off`). Okno Camera Raw pokazuje na dole, gdzie liczy się filtr, np. „GPU: NVIDIA GeForce RTX 3090 Ti” albo „CPU”.
+- Testy: `tests/cameraraw_gpu_test.cpp` porównuje wersję GPU z CPU. Na Linuksie kernele są kompilowane jako C++ (ten sam kod źródłowy), na Windows działają w Direct3D 11 na WARP, bo maszyny GitHuba nie mają karty graficznej (workflow „Camera Raw GPU test”).
+
 ## Wersja en23 — podgląd warstwy korekcyjnej na karcie graficznej
 
 Wymaga Krita PS z łatką 0018 (poziom silnika 9).
