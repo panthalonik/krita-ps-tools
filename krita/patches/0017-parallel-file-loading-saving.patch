@@ -18,7 +18,7 @@ index 295a9d9..3864eb0 100644
          cmd.release();
          return;
 diff --git a/libs/image/tiles3/kis_tiled_data_manager.cc b/libs/image/tiles3/kis_tiled_data_manager.cc
-index 64a37cc..939787e 100644
+index 64a37cc..518b100 100644
 --- a/libs/image/tiles3/kis_tiled_data_manager.cc
 +++ b/libs/image/tiles3/kis_tiled_data_manager.cc
 @@ -20,6 +20,13 @@
@@ -65,7 +65,7 @@ index 64a37cc..939787e 100644
  bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
  {
      QReadLocker locker(&m_lock);
-@@ -116,6 +146,43 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
+@@ -116,6 +146,44 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
      KisTileHashTableConstIterator iter(m_hashTable);
      KisTileSP tile;
  
@@ -85,13 +85,14 @@ index 64a37cc..939787e 100644
 +        for (int start = 0; retval && start < tiles.size(); start += batchSize) {
 +            const int end = qMin(tiles.size(), start + batchSize);
 +            QVector<QByteArray> records(end - start);
++            QByteArray *recordData = records.data();     // detached once, here
 +            const int nChunks = (end - start + chunk - 1) / chunk;
 +
 +            parallelFor(nChunks, [&] (int c) {
 +                const int first = start + c * chunk;
 +                KisTileCompressor2 compressor;
 +                for (int i = first; i < qMin(end, first + chunk); i++) {
-+                    records[i - start] = compressor.tileRecord(tiles[i]);
++                    recordData[i - start] = compressor.tileRecord(tiles.at(i));
 +                }
 +            });
 +
@@ -109,7 +110,7 @@ index 64a37cc..939787e 100644
      KisAbstractTileCompressorSP compressor =
          KisTileCompressorFactory::create(CURRENT_VERSION);
  
-@@ -130,6 +197,86 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
+@@ -130,6 +198,87 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
  
      return retval;
  }
@@ -170,12 +171,13 @@ index 64a37cc..939787e 100644
 +            batch.append(pending);
 +        }
 +
++        PendingTile *batchData = batch.data();     // detached once, here
 +        const int nChunks = (batch.size() + chunk - 1) / chunk;
 +        parallelFor(nChunks, [&] (int c) {
 +            const int first = c * chunk;
 +            KisTileCompressor2 compressor;
 +            for (int i = first; i < qMin(batch.size(), first + chunk); i++) {
-+                PendingTile &p = batch[i];
++                PendingTile &p = batchData[i];
 +                p.tile->lockForWrite();
 +                const bool ok = compressor.decompressTileData((quint8*)p.data.data(), p.data.size(),
 +                                                              p.tile->tileData());
@@ -196,7 +198,7 @@ index 64a37cc..939787e 100644
  bool KisTiledDataManager::read(QIODevice *stream)
  {
      clear();
-@@ -164,6 +311,12 @@ bool KisTiledDataManager::read(QIODevice *stream)
+@@ -164,6 +313,12 @@ bool KisTiledDataManager::read(QIODevice *stream)
          numTiles = line.toUInt();
      }
  
@@ -209,7 +211,7 @@ index 64a37cc..939787e 100644
      KisAbstractTileCompressorSP compressor =
          KisTileCompressorFactory::create(tilesVersion);
  
-@@ -178,6 +331,8 @@ bool KisTiledDataManager::read(QIODevice *stream)
+@@ -178,6 +333,8 @@ bool KisTiledDataManager::read(QIODevice *stream)
      return readSuccess;
  }
  
@@ -314,7 +316,7 @@ index f5cb193..e63980c 100644
  
  bool Node::locked() const
 diff --git a/libs/psd/psd_pixel_utils.cpp b/libs/psd/psd_pixel_utils.cpp
-index 515d6e0..d93c19b 100644
+index 515d6e0..082e2f1 100644
 --- a/libs/psd/psd_pixel_utils.cpp
 +++ b/libs/psd/psd_pixel_utils.cpp
 @@ -12,6 +12,8 @@
@@ -434,7 +436,7 @@ index 515d6e0..d93c19b 100644
      } else if (fastRow) {
          const int w = layerRect.width();
          QVector<quint8> row(w * int(dev->pixelSize()));
-@@ -591,16 +687,49 @@ void writeChannelDataRLEImpl(QIODevice &io,
+@@ -591,16 +687,50 @@ void writeChannelDataRLEImpl(QIODevice &io,
          }
      }
  
@@ -456,9 +458,10 @@ index 515d6e0..d93c19b 100644
 +    for (int row = 0; row < height; ++row) rowIndexes[row] = row;
  
 -        KisAslWriterUtils::OffsetStreamPusher<quint16, byteOrder> rleExternalTag(io, 0, channelRLESizePos + row * static_cast<qint64>(sizeof(quint16)));
++    QByteArray *rowData = rows.data();     // detached once, here
 +    QtConcurrent::blockingMap(rowIndexes, [&] (int row) {
 +        const QByteArray uncompressed = QByteArray::fromRawData((const char *)plane + qint64(row) * stride, stride);
-+        rows[row] = Compression::compress(uncompressed, psd_compression_type::RLE);
++        rowData[row] = Compression::compress(uncompressed, psd_compression_type::RLE);
 +    });
  
 -        if (io.write(compressed) != compressed.size()) {
