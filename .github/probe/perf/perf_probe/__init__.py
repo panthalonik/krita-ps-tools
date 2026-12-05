@@ -94,6 +94,24 @@ CAMERA_RAW = {"exposure": 0.3, "contrast": 10, "highlights": -30, "shadows": 25,
               "texture": 20, "dehaze": 15, "vibrance": 15, "sharp_amount": 40, "nr_lum": 20}
 
 
+def image_diff(a, b):
+    """mean / max absolute difference of the RGB of two same-size images
+    (sampled), 0..255"""
+    from PyQt5.QtGui import QImage
+    a = a.convertToFormat(QImage.Format_RGB32)
+    b = b.convertToFormat(QImage.Format_RGB32)
+    w, h = min(a.width(), b.width()), min(a.height(), b.height())
+    total, count, worst = 0, 0, 0
+    for y in range(0, h, 7):
+        for x in range(0, w, 7):
+            pa, pb = a.pixel(x, y), b.pixel(x, y)
+            d = max(abs(((pa >> s) & 255) - ((pb >> s) & 255)) for s in (0, 8, 16))
+            total += d
+            count += 1
+            worst = max(worst, d)
+    return {"mean": round(total / max(1, count), 2), "max": worst, "size": [w, h]}
+
+
 def filter_layer(k, doc, name, fid, props):
     from krita import Selection
     f = k.filter(fid)
@@ -294,6 +312,57 @@ class Probe(object):
             r["fast_preview_ms"] = times
             r["fast_preview_ok"] = bool(out is not None and not out.isNull())
         self.record("cameraraw", r)
+
+    def gpu_slider(self, doc, canvas):
+        """Krita PS engine 9: a Curves layer on top of the image, dragged -
+        the graphics card shows it (no image recompute while dragging), then
+        Krita renders the exact result. Also compares the canvas during the
+        preview with the canvas after the exact render."""
+        from krita import Selection
+        k = Krita.instance()
+        f = k.filter("perchannel")
+        sel = Selection()
+        sel.select(0, 0, W, H, 255)
+        top = doc.createFilterLayer("Top Curves", f, sel)
+        doc.rootNode().addChildNode(top, None)
+        yield from self.wait_idle(doc, 60)
+        yield 1.0
+        for rep in range(2):
+            t0 = self.start()
+            t_last = t0
+            idle_during = 0
+            for i in range(24):
+                v = 0.4 + 0.3 * abs(((i % 12) - 6) / 6.0)
+                f = k.filter("perchannel")
+                cfg = f.configuration()
+                cfg.setProperty("curve0", "0,0;0.5,%.3f;1,1;" % v)
+                f.setConfiguration(cfg)
+                top.setFilter(f)
+                t_last = pc()
+                yield 0.04
+                if i > 4 and idle(doc):
+                    idle_during += 1
+            yield 0.1
+            during = None
+            try:
+                during = canvas.grabFramebuffer() if hasattr(canvas, "grabFramebuffer") else canvas.grab().toImage()
+            except Exception:
+                pass
+            yield from self.wait_idle(doc)
+            yield 0.6                      # the exact render after the pause
+            yield from self.wait_idle(doc)
+            r = self.result(t0, t_last, pc())
+            r["idle_while_dragging"] = idle_during
+            try:
+                after = canvas.grabFramebuffer() if hasattr(canvas, "grabFramebuffer") else canvas.grab().toImage()
+                if during is not None and not during.isNull() and not after.isNull():
+                    r["preview_vs_exact"] = image_diff(during, after)
+            except Exception:
+                r["diff_error"] = traceback.format_exc()[-300:]
+            self.record("gpu_slider", r)
+            yield 1.0
+        top.remove()
+        yield from self.wait_idle(doc)
 
     def clip_toggle(self, doc, layer):
         """Alt+click clipping: Krita's "inherit alpha" toggle on a layer
@@ -615,7 +684,8 @@ class Probe(object):
                 except Exception:
                     RES["errors"].append(name + ": " + traceback.format_exc())
                     save()
-            for name, fn in (("clip_toggle", lambda: self.clip_toggle(doc, painted[2])),
+            for name, fn in (("gpu_slider", lambda: self.gpu_slider(doc, canvas)),
+                             ("clip_toggle", lambda: self.clip_toggle(doc, painted[2])),
                              ("add_adjustment", lambda: self.add_adjustment(doc, painted[2]))):
                 try:
                     yield 1.0

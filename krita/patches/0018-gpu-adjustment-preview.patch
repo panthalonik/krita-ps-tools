@@ -1,0 +1,1048 @@
+diff --git a/krita/data/shaders/highq_downscale.frag b/krita/data/shaders/highq_downscale.frag
+index e33e86e..a9e0334 100644
+--- a/krita/data/shaders/highq_downscale.frag
++++ b/krita/data/shaders/highq_downscale.frag
+@@ -19,6 +19,17 @@ uniform float viewportScale;
+ uniform float fixedLodLevel;
+ #endif
+ 
++#ifdef PS_ADJUSTMENT_LUT
++/*
++ * ps_tools patch (0018): the GPU preview of an adjustment layer being
++ * changed (KisGpuAdjustmentPreview) - a 3D LUT made by the layer's own
++ * filter, applied to the image rendered without the layer
++ */
++uniform float psLutEnabled;
++uniform float psLutSize;
++uniform sampler3D psLut;
++#endif
++
+ #ifdef HIGHQ_SCALING
+ 
+ uniform float texelSize;
+@@ -117,6 +128,13 @@ void main() {
+         }
+     }
+ 
++#ifdef PS_ADJUSTMENT_LUT
++    if (psLutEnabled > 0.5) {
++        vec3 lutCoord = clamp(col.rgb, 0.0, 1.0) * ((psLutSize - 1.0) / psLutSize) + vec3(0.5 / psLutSize);
++        col.rgb = texture(psLut, lutCoord).rgb;
++    }
++#endif /* PS_ADJUSTMENT_LUT */
++
+ #ifdef USE_OCIO
+     fragColor = OCIODisplay(col);
+ #else /* USE_OCIO */
+diff --git a/libs/image/KisNodeRefreshStrokeStrategy.cpp b/libs/image/KisNodeRefreshStrokeStrategy.cpp
+index 8aa54df..1d6517f 100644
+--- a/libs/image/KisNodeRefreshStrokeStrategy.cpp
++++ b/libs/image/KisNodeRefreshStrokeStrategy.cpp
+@@ -54,14 +54,16 @@ struct KisNodeRefreshStrokeStrategy::SharedRequests
+     };
+ 
+     struct Snapshot {
++        QVector<std::function<void()>> frameShown;   // only for the first half
+         QVector<Item> items;
+         QVector<Command> commands;
+         bool runCommands {false};      // this half is the first one: run them
+     };
+ 
+-    bool tryAdd(KisNodeSP node, const QRect &rect) {
++    bool tryAdd(KisNodeSP node, const QRect &rect, std::function<void()> callback = std::function<void()>()) {
+         QMutexLocker l(&mutex);
+         if (started) return false;
++        if (callback) frameShown.append(callback);
+ 
+         for (Item &item : items) {
+             if (item.first == node) {
+@@ -91,6 +93,9 @@ struct KisNodeRefreshStrokeStrategy::SharedRequests
+         started = true;
+ 
+         Snapshot s;
++        if (!commandsRun) {
++            s.frameShown = frameShown;
++        }
+         s.items = items;
+         s.commands = commands;
+         s.runCommands = !commandsRun;
+@@ -121,6 +126,7 @@ struct KisNodeRefreshStrokeStrategy::SharedRequests
+     bool carriesCommands {false};   // a user action (undo stack) - see the stroke id
+     QVector<Item> items;
+     QVector<Command> commands;
++    QVector<std::function<void()>> frameShown;
+ };
+ 
+ 
+@@ -137,6 +143,17 @@ struct KisNodeRefreshStrokeStrategy::Private
+     bool holdingUpdates {false};
+     bool batchStarted {false};
+     QRect batchRect;
++
++    /// patches/0018: called right before the first frame is shown
++    QVector<std::function<void()>> frameShown;
++
++    void callFrameShown() {
++        const QVector<std::function<void()>> callbacks = frameShown;
++        frameShown.clear();
++        for (const std::function<void()> &f : callbacks) {
++            if (f) f();
++        }
++    }
+ };
+ 
+ 
+@@ -210,15 +227,25 @@ void addToPendingStroke(KisImageSP image, bool commands, AddFunc add)
+ 
+ void KisNodeRefreshStrokeStrategy::requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect)
+ {
+-    if (!image || !node) return;
++    requestRefresh(image, node, rect, std::function<void()>());
++}
++
++void KisNodeRefreshStrokeStrategy::requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect,
++                                                  std::function<void()> frameShown)
++{
++    if (!image || !node) {
++        if (frameShown) frameShown();
++        return;
++    }
+ 
+     if (!isGuiThread()) {
+         node->setDirty(rect.isEmpty() ? node->extent() : rect);
++        if (frameShown) frameShown();
+         return;
+     }
+ 
+-    addToPendingStroke(image, false, [node, rect] (SharedRequestsSP requests) {
+-        return requests->tryAdd(node, rect);
++    addToPendingStroke(image, false, [node, rect, frameShown] (SharedRequestsSP requests) {
++        return requests->tryAdd(node, rect, frameShown);
+     });
+ }
+ 
+@@ -305,7 +332,11 @@ void KisNodeRefreshStrokeStrategy::initStrokeCallback()
+     // the LodN half takes the requests first; the Lod0 half (later, in the
+     // background) redraws the same nodes at full resolution
+     const SharedRequests::Snapshot s = m_d->requests->take();
+-    if (s.items.isEmpty() && s.commands.isEmpty()) return;
++    m_d->frameShown = s.frameShown;
++    if (s.items.isEmpty() && s.commands.isEmpty()) {
++        m_d->callFrameShown();
++        return;
++    }
+ 
+     const bool holdUpdates = !m_d->hasLodBuddy;
+     const int lod = m_d->levelOfDetail;
+@@ -367,6 +398,8 @@ void KisNodeRefreshStrokeStrategy::initStrokeCallback()
+             finishHeldUpdates();
+         });
+         runnableJobsInterface()->addRunnableJobs(jobs);
++    } else {
++        m_d->callFrameShown();     // (no frame of its own: not the first half)
+     }
+ }
+ 
+@@ -381,7 +414,10 @@ void KisNodeRefreshStrokeStrategy::finishHeldUpdates()
+     QVector<QRect> rects = image->enableUIUpdates();
+     m_d->holdingUpdates = false;
+ 
+-    if (rects.isEmpty()) return;
++    if (rects.isEmpty()) {
++        m_d->callFrameShown();
++        return;
++    }
+ 
+     const QRect totalRect =
+         std::accumulate(rects.begin(), rects.end(), QRect(), std::bit_or<QRect>());
+@@ -402,6 +438,7 @@ void KisNodeRefreshStrokeStrategy::finishHeldUpdates()
+         });
+     }
+     KritaUtils::addJobBarrier(jobs, [this, image] () mutable {
++        m_d->callFrameShown();
+         image->notifyBatchUpdateEnded();
+         m_d->batchStarted = false;
+     });
+@@ -411,6 +448,7 @@ void KisNodeRefreshStrokeStrategy::finishHeldUpdates()
+ void KisNodeRefreshStrokeStrategy::releaseHeldUpdatesNow()
+ {
+     KisImageSP image = m_d->image.toStrongRef();
++    m_d->callFrameShown();
+ 
+     if (m_d->holdingUpdates) {
+         m_d->holdingUpdates = false;
+diff --git a/libs/image/KisNodeRefreshStrokeStrategy.h b/libs/image/KisNodeRefreshStrokeStrategy.h
+index 720998a..92678b4 100644
+--- a/libs/image/KisNodeRefreshStrokeStrategy.h
++++ b/libs/image/KisNodeRefreshStrokeStrategy.h
+@@ -10,6 +10,8 @@
+ #include <QRect>
+ #include <QSharedPointer>
+ 
++#include <functional>
++
+ #include <kundo2command.h>
+ 
+ #include "KisRunnableBasedStrokeStrategy.h"
+@@ -50,6 +52,16 @@ public:
+      */
+     static void requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect = QRect());
+ 
++    /**
++     * patches/0018: like requestRefresh(); \p frameShown is called once (on
++     * a worker thread) right before the canvas shows the first frame that
++     * contains this redraw (the Instant Preview one when there is one), or
++     * when the stroke is cancelled. The GPU preview of adjustment layers
++     * switches its shader on / off there, together with the frame.
++     */
++    static void requestRefresh(KisImageSP image, KisNodeSP node, const QRect &rect,
++                               std::function<void()> frameShown);
++
+     /**
+      * Run \p command (a change of layer properties: opacity, blending mode,
+      * visibility - it redraws \p node itself in redo()) the same way, and
+diff --git a/libs/libkis/FilterLayer.cpp b/libs/libkis/FilterLayer.cpp
+index 62a1e47..25d211e 100644
+--- a/libs/libkis/FilterLayer.cpp
++++ b/libs/libkis/FilterLayer.cpp
+@@ -11,6 +11,7 @@
+ #include <InfoObject.h>
+ #include <kis_selection.h>
+ #include <KisNodeRefreshStrokeStrategy.h>
++#include <opengl/KisGpuAdjustmentPreview.h>
+ 
+ FilterLayer::FilterLayer(KisImageSP image, QString name, Filter &filter, Selection &selection, QObject *parent) :
+     Node(image, new KisAdjustmentLayer(image, name, filter.filterConfig()->cloneWithResourcesSnapshot(), selection.selection()), parent)
+@@ -47,6 +48,10 @@ void FilterLayer::setFilter(Filter &filter)
+         // patches/0016: as a refresh stroke - Instant Preview first when
+         // zoomed out, whole frames only, a dragged slider never queues up
+         // stale frames
++        // patches/0018: the graphics card shows it while it keeps changing
++        // (a top adjustment layer, an OpenGL canvas), Krita renders the exact
++        // result a moment after the last change
++        if (KisGpuAdjustmentPreview::instance()->filterChanged(image(), this->node())) return;
+         KisNodeRefreshStrokeStrategy::requestRefresh(image(), this->node());
+     }
+ }
+diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
+index e63980c..7e1dd37 100644
+--- a/libs/libkis/Node.cpp
++++ b/libs/libkis/Node.cpp
+@@ -49,6 +49,7 @@
+ #include "Krita.h"
+ #include "Node.h"
+ #include <KisNodeRefreshStrokeStrategy.h>
++#include <opengl/KisGpuAdjustmentPreview.h>
+ #include "Channel.h"
+ #include "Filter.h"
+ #include "Selection.h"
+@@ -186,6 +187,7 @@ QString Node::blendingMode() const
+ void Node::setBlendingMode(QString value)
+ {
+     if (!d->node) return;
++    KisGpuAdjustmentPreview::instance()->commitNow(d->image.toStrongRef());   // patches/0018
+ 
+     KUndo2Command *cmd = new KisNodeCompositeOpCommand(d->node,
+                                                        value);
+@@ -403,6 +405,7 @@ bool Node::inheritAlpha() const
+ void Node::setInheritAlpha(bool value)
+ {
+     if (!d->node) return;
++    KisGpuAdjustmentPreview::instance()->commitNow(d->image.toStrongRef());   // patches/0018
+     if (!d->node->inherits("KisLayer")) return;
+     KisLayer *layer = const_cast<KisLayer*>(qobject_cast<const KisLayer*>(d->node));
+     if (layer->alphaChannelDisabled() == value) return;
+@@ -454,9 +457,13 @@ void Node::setOpacity(int value)
+     if (value > 255) value = 255;
+     if (value == (int)d->node->opacity()) return;
+     d->node->setOpacity(value);
++    // patches/0018: a layer the GPU preview shows: its LUT has the opacity in it
++    KisImageSP image = d->image.toStrongRef();
++    KisGpuAdjustmentPreview *preview = KisGpuAdjustmentPreview::instance();
++    if (preview->isActive(image) && preview->filterChanged(image, d->node)) return;
+     // ps_tools patch (0016): redraw (asynchronously, whole frames, Instant
+     // Preview when zoomed out) - no Document.refreshProjection() needed
+-    KisNodeRefreshStrokeStrategy::requestRefresh(d->image.toStrongRef(), d->node);
++    KisNodeRefreshStrokeStrategy::requestRefresh(image, d->node);
+ }
+ 
+ 
+@@ -546,6 +553,7 @@ bool Node::hasKeyframeAtTime(int frameNumber)
+ void Node::setVisible(bool visible)
+ {
+     if (!d->node) return;
++    KisGpuAdjustmentPreview::instance()->commitNow(d->image.toStrongRef());   // patches/0018
+     if (visible == d->node->visible()) return;
+     d->node->setVisible(visible);
+     // ps_tools patch (0016): see setOpacity()
+@@ -664,6 +672,7 @@ QPoint Node::position() const
+ bool Node::remove()
+ {
+     if (!d->node) return false;
++    KisGpuAdjustmentPreview::instance()->commitNow(d->image.toStrongRef());   // patches/0018
+     if (!d->node->parent()) return false;
+ 
+     KUndo2Command *cmd = new KisImageLayerRemoveCommand(d->image, d->node);
+diff --git a/libs/ui/CMakeLists.txt b/libs/ui/CMakeLists.txt
+index 767bc9b..c93efd8 100644
+--- a/libs/ui/CMakeLists.txt
++++ b/libs/ui/CMakeLists.txt
+@@ -190,6 +190,7 @@ set(kritaui_LIB_SRCS
+     opengl/KisOpenGLSync.cpp
+     opengl/KisOpenGLBufferCreationGuard.cpp
+     opengl/KisOpenGLCanvasRenderer.cpp
++    opengl/KisGpuAdjustmentPreview.cpp
+     opengl/KisOpenGLContextSwitchLock.cpp
+     kis_fps_decoration.cpp
+ 
+diff --git a/libs/ui/opengl/KisGpuAdjustmentPreview.cpp b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
+new file mode 100644
+index 0000000..9bc96af
+--- /dev/null
++++ b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
+@@ -0,0 +1,426 @@
++/*
++ *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisGpuAdjustmentPreview.h"
++
++#include <QElapsedTimer>
++#include <QHash>
++#include <QMutex>
++#include <QMutexLocker>
++#include <QPointer>
++#include <QTimer>
++
++#include <cstring>
++
++#include <KoColorSpace.h>
++#include <KoColorSpaceRegistry.h>
++#include <KoColorModelStandardIds.h>
++#include <KoCompositeOpRegistry.h>
++#include <KoColorConversionTransformation.h>
++
++#include "kis_image.h"
++#include "kis_node.h"
++#include "kis_adjustment_layer.h"
++#include "kis_mask.h"
++#include "kis_selection.h"
++#include "kis_pixel_selection.h"
++#include "kis_paint_device.h"
++#include "kis_projection_leaf.h"
++#include "kis_psd_layer_style.h"
++#include "filter/kis_filter.h"
++#include "filter/kis_filter_configuration.h"
++#include "filter/kis_filter_registry.h"
++#include "filter/kis_color_transformation_filter.h"
++#include "KisNodeRefreshStrokeStrategy.h"
++
++
++namespace {
++
++/// ms without a change before Krita renders the exact result
++const int commitDelay = 220;
++
++quint64 keyOf(const KisImage *image)
++{
++    return quint64(reinterpret_cast<quintptr>(image));
++}
++
++}
++
++
++struct KisGpuAdjustmentPreview::Private
++{
++    struct Session {
++        KisImageWSP image;
++        KisNodeWSP node;
++        /// what was asked for: the layer hidden from rendering
++        bool hidden {false};
++        /// what the canvas shows: the last frame shown still had the layer
++        /// in it (the shader must not apply it a second time)
++        bool displayIncludesLayer {true};
++        int token {0};          // the last request (hide / show)
++        int generation {0};     // changes of the settings (LUT rebuilds)
++        QElapsedTimer lastChange;
++    };
++
++    struct Canvas {
++        const KisImage *image {nullptr};
++        bool capable {false};
++    };
++
++    mutable QMutex mutex;
++    QHash<quint64, Session> sessions;
++    QHash<QObject*, Canvas> canvases;
++    int tokens {0};
++    QTimer commitTimer;
++
++    bool canvasesCapable(const KisImage *image) const {
++        bool any = false;
++        for (auto it = canvases.constBegin(); it != canvases.constEnd(); ++it) {
++            if (it->image != image) continue;
++            if (!it->capable) return false;
++            any = true;
++        }
++        return any;
++    }
++};
++
++
++KisGpuAdjustmentPreview *KisGpuAdjustmentPreview::instance()
++{
++    static KisGpuAdjustmentPreview *s_instance = new KisGpuAdjustmentPreview();
++    return s_instance;
++}
++
++KisGpuAdjustmentPreview::KisGpuAdjustmentPreview()
++    : m_d(new Private())
++{
++    m_d->commitTimer.setInterval(40);
++    connect(&m_d->commitTimer, SIGNAL(timeout()), this, SLOT(slotCommitTimeout()));
++}
++
++KisGpuAdjustmentPreview::~KisGpuAdjustmentPreview()
++{
++}
++
++void KisGpuAdjustmentPreview::registerCanvas(const KisImage *image, QObject *canvas, bool capable)
++{
++    QMutexLocker l(&m_d->mutex);
++    Private::Canvas &c = m_d->canvases[canvas];
++    c.image = image;
++    c.capable = capable;
++}
++
++void KisGpuAdjustmentPreview::unregisterCanvas(QObject *canvas)
++{
++    QMutexLocker l(&m_d->mutex);
++    m_d->canvases.remove(canvas);
++}
++
++bool KisGpuAdjustmentPreview::isActive(KisImageSP image) const
++{
++    if (!image) return false;
++    QMutexLocker l(&m_d->mutex);
++    return m_d->sessions.contains(keyOf(image.data()));
++}
++
++KisGpuAdjustmentPreview::CanvasState KisGpuAdjustmentPreview::canvasState(const KisImage *image) const
++{
++    CanvasState state;
++    QMutexLocker l(&m_d->mutex);
++    auto it = m_d->sessions.constFind(keyOf(image));
++    if (it == m_d->sessions.constEnd()) return state;
++
++    state.applyLut = !it->displayIncludesLayer;
++    state.node = it->node.toStrongRef();
++    state.generation = it->generation;
++    if (!state.node) state.applyLut = false;
++    return state;
++}
++
++bool KisGpuAdjustmentPreview::nodeIsEligible(KisImageSP image, KisNodeSP node)
++{
++    KisAdjustmentLayer *layer = qobject_cast<KisAdjustmentLayer*>(node.data());
++    if (!image || !layer) return false;
++
++    if (node->parent() != KisNodeSP(image->root())) return false;
++    if (!node->visible()) return false;
++
++    // nothing is drawn above it
++    for (KisNodeSP s = node->nextSibling(); s; s = s->nextSibling()) {
++        if (qobject_cast<KisMask*>(s.data())) continue;
++        if (s->visible()) return false;
++    }
++
++    if (node->compositeOpId() != COMPOSITE_OVER) return false;
++    if (layer->alphaChannelDisabled()) return false;               // clipped (Krita PS)
++    if (layer->layerStyle() && layer->layerStyle()->isEnabled()) return false;
++    if (node->childCount() > 0) return false;                      // masks, Blend If
++
++    if (image->colorSpace()->colorModelId() != RGBAColorModelID) return false;
++
++    KisFilterConfigurationSP config = layer->filter();
++    if (!config) return false;
++    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
++    if (!filter || !dynamic_cast<KisColorTransformationFilter*>(filter.data())) return false;
++    // hard steps do not survive a LUT's interpolation
++    if (config->name() == QLatin1String("threshold") || config->name() == QLatin1String("posterize")) {
++        return false;
++    }
++
++    KisSelectionSP selection = layer->internalSelection();
++    if (selection) {
++        KisPixelSelectionSP ps = selection->pixelSelection();
++        const QRect bounds = image->bounds();
++
++        static QMutex cacheMutex;
++        static QHash<quint64, QPair<int, bool>> cache;
++        const quint64 key = quint64(reinterpret_cast<quintptr>(ps.data()));
++        const int seq = ps->sequenceNumber();
++
++        bool full = false;
++        {
++            QMutexLocker l(&cacheMutex);
++            auto it = cache.constFind(key);
++            if (it != cache.constEnd() && it->first == seq) {
++                full = it->second;
++            } else {
++                full = true;
++                const int rows = 256;
++                QVector<quint8> buf(bounds.width() * rows);
++                QVector<quint8> ones(bounds.width() * rows, quint8(255));
++                for (int y = bounds.top(); full && y <= bounds.bottom(); y += rows) {
++                    const QRect rc(bounds.left(), y, bounds.width(), qMin(rows, bounds.bottom() + 1 - y));
++                    ps->readBytes(buf.data(), rc);
++                    full = std::memcmp(buf.constData(), ones.constData(), size_t(rc.width()) * rc.height()) == 0;
++                }
++                if (cache.size() > 256) cache.clear();
++                cache.insert(key, qMakePair(seq, full));
++            }
++        }
++        if (!full) return false;
++    }
++
++    return true;
++}
++
++bool KisGpuAdjustmentPreview::filterChanged(KisImageSP image, KisNodeSP node)
++{
++    if (!image || !node) return false;
++
++    const quint64 key = keyOf(image.data());
++
++    bool capable = false;
++    bool exists = false;
++    bool sameNode = false;
++    {
++        QMutexLocker l(&m_d->mutex);
++        capable = m_d->canvasesCapable(image.data());
++        auto it = m_d->sessions.find(key);
++        if (it != m_d->sessions.end()) {
++            exists = true;
++            sameNode = it->node.toStrongRef() == node;
++        }
++    }
++
++    if (exists && !sameNode) {
++        commitNow(image);           // another layer: that one is rendered now
++        return false;
++    }
++    if (!capable) {
++        if (exists) commitNow(image);
++        return false;
++    }
++    if (!exists && !nodeIsEligible(image, node)) return false;
++
++    bool hide = false;
++    int token = 0;
++    {
++        QMutexLocker l(&m_d->mutex);
++        Private::Session &s = m_d->sessions[key];
++        if (!exists) {
++            s.image = image;
++            s.node = node;
++        }
++        if (!s.hidden) {
++            s.hidden = true;
++            s.token = ++m_d->tokens;
++            token = s.token;
++            hide = true;
++        }
++        s.generation++;
++        s.lastChange.restart();
++    }
++
++    if (hide) {
++        // the image without the layer: computed once (Instant Preview first
++        // when zoomed out); the shader takes over when that frame is shown
++        node->projectionLeaf()->setTemporaryHiddenFromRendering(true);
++        requestFrame(image, node, key, token, false);
++    }
++
++    if (!m_d->commitTimer.isActive()) {
++        m_d->commitTimer.start();
++    }
++
++    Q_EMIT sigPreviewChanged(image.data());
++    return true;
++}
++
++void KisGpuAdjustmentPreview::requestFrame(KisImageSP image, KisNodeSP node, quint64 key, int token,
++                                           bool includesLayer)
++{
++    QPointer<KisGpuAdjustmentPreview> self(this);
++    KisNodeRefreshStrokeStrategy::requestRefresh(image, node, QRect(), [self, key, token, includesLayer] () {
++        // a worker thread, right before the frame is shown: the state is
++        // switched in the GUI thread before the canvas repaints that frame
++        if (!self) return;
++        KisGpuAdjustmentPreview *p = self.data();
++        QMetaObject::invokeMethod(p, [p, key, token, includesLayer] () {
++            p->frameShown(key, token, includesLayer);
++        }, Qt::QueuedConnection);
++    });
++}
++
++void KisGpuAdjustmentPreview::commitNow(KisImageSP image)
++{
++    if (!image) return;
++    const quint64 key = keyOf(image.data());
++
++    KisNodeSP node;
++    int token = 0;
++    {
++        QMutexLocker l(&m_d->mutex);
++        auto it = m_d->sessions.find(key);
++        if (it == m_d->sessions.end() || !it->hidden) return;
++        node = it->node.toStrongRef();
++        if (!node) {
++            m_d->sessions.erase(it);
++            return;
++        }
++        it->hidden = false;
++        it->token = ++m_d->tokens;
++        token = it->token;
++    }
++
++    // Krita renders the exact result; the shader goes off with that frame
++    node->projectionLeaf()->setTemporaryHiddenFromRendering(false);
++    requestFrame(image, node, key, token, true);
++}
++
++void KisGpuAdjustmentPreview::frameShown(quint64 imageKey, int token, bool includesLayer)
++{
++    const KisImage *image = nullptr;
++    {
++        QMutexLocker l(&m_d->mutex);
++        auto it = m_d->sessions.find(imageKey);
++        if (it == m_d->sessions.end()) return;
++        KisImageSP img = it->image.toStrongRef();
++        image = img.data();
++        // frames are shown in the order they were requested
++        it->displayIncludesLayer = includesLayer;
++        if (includesLayer && !it->hidden && it->token == token) {
++            m_d->sessions.erase(it);        // done: Krita's own rendering again
++        }
++    }
++    if (image) {
++        Q_EMIT sigPreviewChanged(image);
++    }
++}
++
++void KisGpuAdjustmentPreview::slotCommitTimeout()
++{
++    QVector<KisImageSP> toCommit;
++    QVector<const KisImage*> dropped;
++    {
++        QMutexLocker l(&m_d->mutex);
++        for (auto it = m_d->sessions.begin(); it != m_d->sessions.end();) {
++            KisImageSP image = it->image.toStrongRef();
++            KisNodeSP node = it->node.toStrongRef();
++            if (!image || !node || !node->graphListener()) {
++                if (node) node->projectionLeaf()->setTemporaryHiddenFromRendering(false);
++                if (image) dropped << image.data();
++                it = m_d->sessions.erase(it);
++                continue;
++            }
++            if (it->hidden && !it->displayIncludesLayer && it->lastChange.elapsed() >= commitDelay) {
++                toCommit << image;
++            }
++            ++it;
++        }
++        if (m_d->sessions.isEmpty()) {
++            m_d->commitTimer.stop();
++        }
++    }
++    Q_FOREACH (KisImageSP image, toCommit) {
++        commitNow(image);
++    }
++    Q_FOREACH (const KisImage *image, dropped) {
++        Q_EMIT sigPreviewChanged(image);
++    }
++}
++
++QVector<quint8> KisGpuAdjustmentPreview::buildLut(KisNodeSP node, const KoColorSpace *imageColorSpace,
++                                                  const KoColorSpace *textureColorSpace, int size)
++{
++    QVector<quint8> lut;
++
++    KisAdjustmentLayer *layer = qobject_cast<KisAdjustmentLayer*>(node.data());
++    if (!layer || !imageColorSpace || !textureColorSpace || size < 2) return lut;
++    if (textureColorSpace->colorModelId() != RGBAColorModelID ||
++        textureColorSpace->colorDepthId() != Integer8BitsColorDepthID) {
++        return lut;
++    }
++
++    KisFilterConfigurationSP config = layer->filter();
++    if (!config) return lut;
++    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
++    if (!filter) return lut;
++
++    const int n = size * size * size;
++    const auto intent = KoColorConversionTransformation::internalRenderingIntent();
++    const auto flags = KoColorConversionTransformation::internalConversionFlags();
++
++    // the grid, as the canvas textures hold colors (8-bit BGRA)
++    QVector<quint8> grid(n * 4);
++    for (int b = 0; b < size; b++) {
++        for (int g = 0; g < size; g++) {
++            for (int r = 0; r < size; r++) {
++                quint8 *p = grid.data() + 4 * (r + size * (g + size * b));
++                p[0] = quint8(qRound(b * 255.0 / (size - 1)));
++                p[1] = quint8(qRound(g * 255.0 / (size - 1)));
++                p[2] = quint8(qRound(r * 255.0 / (size - 1)));
++                p[3] = 255;
++            }
++        }
++    }
++
++    // into the image's color space, through the layer's filter, and back
++    QVector<quint8> pixels(n * int(imageColorSpace->pixelSize()));
++    textureColorSpace->convertPixelsTo(grid.constData(), pixels.data(), imageColorSpace, quint32(n), intent, flags);
++
++    const QRect rect(0, 0, size * size, size);
++    KisPaintDeviceSP device = new KisPaintDevice(imageColorSpace);
++    device->writeBytes(pixels.constData(), rect);
++    filter->process(device, rect, config->cloneWithResourcesSnapshot());
++    device->readBytes(pixels.data(), rect);
++
++    QVector<quint8> filtered(n * 4);
++    imageColorSpace->convertPixelsTo(pixels.constData(), filtered.data(), textureColorSpace, quint32(n), intent, flags);
++
++    // the layer's opacity, then RGBA order for the texture
++    const int opacity = node->opacity();
++    lut.resize(n * 4);
++    for (int i = 0; i < n; i++) {
++        const quint8 *src = grid.constData() + 4 * i;
++        const quint8 *dst = filtered.constData() + 4 * i;
++        quint8 *out = lut.data() + 4 * i;
++        out[0] = quint8(qBound(0, qRound(src[2] + (int(dst[2]) - src[2]) * opacity / 255.0), 255));
++        out[1] = quint8(qBound(0, qRound(src[1] + (int(dst[1]) - src[1]) * opacity / 255.0), 255));
++        out[2] = quint8(qBound(0, qRound(src[0] + (int(dst[0]) - src[0]) * opacity / 255.0), 255));
++        out[3] = 255;
++    }
++    return lut;
++}
+diff --git a/libs/ui/opengl/KisGpuAdjustmentPreview.h b/libs/ui/opengl/KisGpuAdjustmentPreview.h
+new file mode 100644
+index 0000000..0b5f2c4
+--- /dev/null
++++ b/libs/ui/opengl/KisGpuAdjustmentPreview.h
+@@ -0,0 +1,104 @@
++/*
++ *  SPDX-FileCopyrightText: 2026 Krita PS (krita-ps-tools)
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KISGPUADJUSTMENTPREVIEW_H
++#define KISGPUADJUSTMENTPREVIEW_H
++
++#include <QObject>
++#include <QScopedPointer>
++#include <QVector>
++
++#include "kis_types.h"
++#include "kritaui_export.h"
++
++class KoColorSpace;
++
++/**
++ * ps_tools patch (krita/patches/0018): the settings of an adjustment layer
++ * being dragged are shown by the graphics card.
++ *
++ * When a per-pixel adjustment (Curves, Levels, Hue/Saturation, Color
++ * Balance, Color Lookup, Selective Color...) is the top visible layer of the
++ * image, the layer is hidden from rendering (not from the document: it stays
++ * visible, saved and undoable as it is), the image is recomputed once
++ * without it, and the OpenGL canvases apply the adjustment in their display
++ * shader through a 3D LUT made by running the layer's own filter on a grid of
++ * colors. Every further change only rebuilds the LUT (a millisecond) and
++ * repaints the canvas - at any zoom, without recomputing the image.
++ *
++ * A moment after the last change (commitDelay) the layer is shown again and
++ * Krita renders the exact result; the shader is switched off together with
++ * that frame.
++ *
++ * Anything that does not fit (masks or Blend If on the layer, clipping,
++ * another blending mode, layers above it, a filter that is not per-pixel, a
++ * canvas without the shader) keeps the usual way: filterChanged() returns
++ * false.
++ */
++class KRITAUI_EXPORT KisGpuAdjustmentPreview : public QObject
++{
++    Q_OBJECT
++public:
++    static KisGpuAdjustmentPreview *instance();
++
++    /**
++     * The settings (or the opacity) of \p node changed - GUI thread. Returns
++     * true when the preview shows them: nothing else has to redraw the node.
++     */
++    bool filterChanged(KisImageSP image, KisNodeSP node);
++
++    /**
++     * Ends a preview of \p image now (the layer is about to be changed in
++     * another way: removed, hidden, moved...).
++     */
++    void commitNow(KisImageSP image);
++
++    /// is a preview of \p image running (any phase)?
++    bool isActive(KisImageSP image) const;
++
++    struct CanvasState {
++        bool applyLut {false};
++        KisNodeSP node;
++        int generation {0};
++    };
++
++    /// what a canvas of \p image should draw now (GUI thread)
++    CanvasState canvasState(const KisImage *image) const;
++
++    /// canvases tell whether they can draw the preview (GUI thread)
++    void registerCanvas(const KisImage *image, QObject *canvas, bool capable);
++    void unregisterCanvas(QObject *canvas);
++
++    /**
++     * The LUT of \p node: size^3 RGBA8 texels (red fastest), for values in
++     * \p textureColorSpace (what the canvas textures hold). Opacity is mixed
++     * in. Empty if the filter cannot be applied.
++     */
++    static QVector<quint8> buildLut(KisNodeSP node, const KoColorSpace *imageColorSpace,
++                                    const KoColorSpace *textureColorSpace, int size);
++
++    /// can \p node be previewed this way at all (its own properties)?
++    static bool nodeIsEligible(KisImageSP image, KisNodeSP node);
++
++Q_SIGNALS:
++    /// canvases of this image repaint (queued to the GUI thread)
++    void sigPreviewChanged(const KisImage *image);
++
++private Q_SLOTS:
++    void slotCommitTimeout();
++
++private:
++    void requestFrame(KisImageSP image, KisNodeSP node, quint64 key, int token, bool includesLayer);
++    void frameShown(quint64 imageKey, int token, bool includesLayer);
++
++    KisGpuAdjustmentPreview();
++    ~KisGpuAdjustmentPreview() override;
++
++    struct Private;
++    const QScopedPointer<Private> m_d;
++};
++
++#endif // KISGPUADJUSTMENTPREVIEW_H
+diff --git a/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp b/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
+index 93bd8b9..1da4f1d 100644
+--- a/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
++++ b/libs/ui/opengl/KisOpenGLCanvasRenderer.cpp
+@@ -37,6 +37,11 @@
+ #include <KoCompositeOpRegistry.h>
+ #include <KoColorModelStandardIds.h>
+ #include "KisOpenGLBufferCircularStorage.h"
++#include "KisGpuAdjustmentPreview.h"
++#include "KisView.h"
++#include "kis_image.h"
++#include <QOpenGLContext>
++#include <QOpenGLExtraFunctions>
+ #include "kis_painting_tweaks.h"
+ #include <KisOptimizedBrushOutline.h>
+ #include <KisDisplayConfig.h>
+@@ -91,6 +96,13 @@ public:
+     bool wrapAroundMode{false};
+     WrapAroundAxis wrapAroundModeAxis{WRAPAROUND_BOTH};
+ 
++    // ps_tools patch (0018): the GPU preview of an adjustment layer
++    GLuint adjustmentLut{0};
++    int adjustmentLutGeneration{-1};
++    KisNodeWSP adjustmentLutNode;
++    bool adjustmentLutValid{false};
++    bool adjustmentPreviewConnected{false};
++
+     // Stores a quad for drawing the canvas
+     QOpenGLVertexArrayObject quadVAO;
+ 
+@@ -162,9 +174,100 @@ KisOpenGLCanvasRenderer::KisOpenGLCanvasRenderer(CanvasBridge *canvasBridge,
+ 
+ KisOpenGLCanvasRenderer::~KisOpenGLCanvasRenderer()
+ {
++    KisGpuAdjustmentPreview::instance()->unregisterCanvas(d->canvasBridge->canvas());
++    if (d->adjustmentLut && context() && QOpenGLContext::currentContext() == context()) {
++        glDeleteTextures(1, &d->adjustmentLut);
++    }
+     delete d;
+ }
+ 
++/**
++ * ps_tools patch (0018): binds the 3D LUT of the adjustment layer the GPU
++ * preview shows (KisGpuAdjustmentPreview), or switches it off in the shader.
++ */
++void KisOpenGLCanvasRenderer::setupAdjustmentPreview()
++{
++    const int enabledLocation = d->displayShader->uniformLocation("psLutEnabled");
++
++    KisCanvas2 *kisCanvas = canvas();
++    KisImageSP image = kisCanvas ? kisCanvas->image().toStrongRef() : KisImageSP();
++    QOpenGLContext *ctx = QOpenGLContext::currentContext();
++
++    const KoColorSpace *textureColorSpace = d->openGLImageTextures->tilesDestinationColorSpace();
++    const bool capable = enabledLocation >= 0 && image && ctx && ctx->format().majorVersion() >= 3 &&
++        !d->displayFilter && textureColorSpace &&
++        textureColorSpace->colorModelId() == RGBAColorModelID &&
++        textureColorSpace->colorDepthId() == Integer8BitsColorDepthID &&
++        !(kisCanvas->imageView() && kisCanvas->imageView()->softProofing());
++
++    KisGpuAdjustmentPreview *preview = KisGpuAdjustmentPreview::instance();
++    if (image) {
++        preview->registerCanvas(image.data(), kisCanvas, capable);
++        if (!d->adjustmentPreviewConnected) {
++            d->adjustmentPreviewConnected = true;
++            KisCanvas2 *c = kisCanvas;
++            const KisImage *img = image.data();
++            QObject::connect(preview, &KisGpuAdjustmentPreview::sigPreviewChanged, kisCanvas,
++                             [c, img] (const KisImage *changed) {
++                                 if (changed == img) c->updateCanvas();
++                             });
++        }
++    }
++
++    if (enabledLocation < 0) return;
++
++    // always: a sampler3D left on unit 0 (the 2D image tiles) would make
++    // every draw call of the program invalid
++    d->displayShader->setUniformValue(d->displayShader->uniformLocation("psLut"), 7);
++
++    bool apply = false;
++    if (capable) {
++        const KisGpuAdjustmentPreview::CanvasState state = preview->canvasState(image.data());
++        if (state.applyLut && state.node) {
++            QOpenGLExtraFunctions *f = ctx->extraFunctions();
++            const int size = 33;
++            if (state.generation != d->adjustmentLutGeneration ||
++                d->adjustmentLutNode.toStrongRef() != state.node) {
++
++                d->adjustmentLutGeneration = state.generation;
++                d->adjustmentLutNode = state.node;
++                const QVector<quint8> lut = KisGpuAdjustmentPreview::buildLut(
++                    state.node, image->colorSpace(), textureColorSpace, size);
++                d->adjustmentLutValid = !lut.isEmpty();
++
++                if (d->adjustmentLutValid) {
++                    if (!d->adjustmentLut) {
++                        f->glGenTextures(1, &d->adjustmentLut);
++                    }
++                    f->glActiveTexture(GL_TEXTURE0 + 7);
++                    f->glBindTexture(GL_TEXTURE_3D, d->adjustmentLut);
++                    f->glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++                    f->glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++                    f->glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                    f->glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                    f->glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
++                    f->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++                    f->glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, size, size, size, 0,
++                                    GL_RGBA, GL_UNSIGNED_BYTE, lut.constData());
++                    f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++                    f->glActiveTexture(GL_TEXTURE0);
++                }
++            }
++
++            if (d->adjustmentLutValid) {
++                f->glActiveTexture(GL_TEXTURE0 + 7);
++                f->glBindTexture(GL_TEXTURE_3D, d->adjustmentLut);
++                f->glActiveTexture(GL_TEXTURE0);
++                d->displayShader->setUniformValue(d->displayShader->uniformLocation("psLut"), 7);
++                d->displayShader->setUniformValue(d->displayShader->uniformLocation("psLutSize"), GLfloat(size));
++                apply = true;
++            }
++        }
++    }
++
++    d->displayShader->setUniformValue(enabledLocation, GLfloat(apply ? 1.0 : 0.0));
++}
++
+ KisCanvas2 *KisOpenGLCanvasRenderer::canvas() const
+ {
+     return d->canvasBridge->canvas();
+@@ -858,6 +961,8 @@ void KisOpenGLCanvasRenderer::drawImage(const QRect &updateRect)
+         d->displayFilter->setupTextures(this, d->displayShader);
+     }
+ 
++    setupAdjustmentPreview();
++
+     const int firstCloneX = qFloor(qreal(firstColumn) / imageColumns);
+     const int lastCloneX = qFloor(qreal(lastColumn) / imageColumns);
+     const int firstCloneY = qFloor(qreal(firstRow) / imageRows);
+diff --git a/libs/ui/opengl/KisOpenGLCanvasRenderer.h b/libs/ui/opengl/KisOpenGLCanvasRenderer.h
+index caa1079..2fc8b2a 100644
+--- a/libs/ui/opengl/KisOpenGLCanvasRenderer.h
++++ b/libs/ui/opengl/KisOpenGLCanvasRenderer.h
+@@ -103,6 +103,7 @@ private:
+ 
+     void reportFailedShaderCompilation(const QString &context);
+     void drawBackground(const QRect &updateRect);
++    void setupAdjustmentPreview();   // ps_tools patch (0018)
+     void drawImage(const QRect &updateRect);
+     void drawImageTiles(int firstCol, int lastCol, int firstRow, int lastRow, qreal scaleX, qreal scaleY, const QPoint &wrapAroundOffset);
+     void drawCheckers(const QRect &updateRect);
+diff --git a/libs/ui/opengl/kis_opengl_image_textures.cpp b/libs/ui/opengl/kis_opengl_image_textures.cpp
+index 7b5fd4d..e0466b3 100644
+--- a/libs/ui/opengl/kis_opengl_image_textures.cpp
++++ b/libs/ui/opengl/kis_opengl_image_textures.cpp
+@@ -861,6 +861,7 @@ void KisOpenGLImageTextures::updateTextureFormat()
+                                                          destinationColorDepthId.id(),
+                                                          profile);
+ 
++    m_tilesDestinationColorSpace = tilesDestinationColorSpace;
+     m_updateInfoBuilder.setConversionOptions(
+         ConversionOptions(tilesDestinationColorSpace,
+                           m_renderingIntent,
+diff --git a/libs/ui/opengl/kis_opengl_image_textures.h b/libs/ui/opengl/kis_opengl_image_textures.h
+index 37a77b5..e010c2e 100644
+--- a/libs/ui/opengl/kis_opengl_image_textures.h
++++ b/libs/ui/opengl/kis_opengl_image_textures.h
+@@ -23,6 +23,7 @@ class KisOpenGLImageTextures;
+ typedef KisSharedPtr<KisOpenGLImageTextures> KisOpenGLImageTexturesSP;
+ 
+ class KoColorProfile;
++class KoColorSpace;
+ class KisTextureTileUpdateInfoPoolCollection;
+ typedef QSharedPointer<KisTextureTileInfoPool> KisTextureTileInfoPoolSP;
+ 
+@@ -147,6 +148,11 @@ public:
+         return &m_tileTexCoordBuffer;
+     }
+ 
++    /// ps_tools patch (0018): the color space the tiles are converted to
++    const KoColorSpace *tilesDestinationColorSpace() const {
++        return m_tilesDestinationColorSpace;
++    }
++
+     inline qreal texelSize() const {
+         Q_ASSERT(m_texturesInfo.width == m_texturesInfo.height);
+         return 1.0 / m_texturesInfo.width;
+@@ -187,6 +193,7 @@ private:
+ private:
+     KisImageWSP m_image;
+     QRect m_storedImageBounds;
++    const KoColorSpace *m_tilesDestinationColorSpace {nullptr};
+     const KoColorProfile *m_monitorProfile {nullptr};
+     KoColorConversionTransformation::Intent m_renderingIntent;
+     KoColorConversionTransformation::ConversionFlags m_conversionFlags;
+diff --git a/libs/ui/opengl/kis_opengl_shader_loader.cpp b/libs/ui/opengl/kis_opengl_shader_loader.cpp
+index a240362..3085fff 100644
+--- a/libs/ui/opengl/kis_opengl_shader_loader.cpp
++++ b/libs/ui/opengl/kis_opengl_shader_loader.cpp
+@@ -140,6 +140,8 @@ KisShaderProgram *KisOpenGLShaderLoader::loadDisplayShader(QSharedPointer<KisDis
+     QByteArray fragHeader;
+ 
+     if (KisOpenGL::supportsLoD()) {
++        // ps_tools patch (0018): GPU preview of adjustment layers (3D LUT)
++        fragHeader.append("#define PS_ADJUSTMENT_LUT\n");
+         fragHeader.append("#define DIRECT_LOD_FETCH\n");
+         if (useHiQualityFiltering) {
+             fragHeader.append("#define HIGHQ_SCALING\n");

@@ -263,7 +263,8 @@ def engine_level():
     7 = + refresh strokes: setFilter(), setOpacity(), setVisible() and
           Node.refresh() redraw with Instant Preview and whole frames (no
           Document.refreshProjection() needed); Document.isIdle(),
-    8 = + setInheritAlpha() redraws; .kra / .psd open and save on all cores."""
+    8 = + setInheritAlpha() redraws; .kra / .psd open and save on all cores,
+    9 = + GPU preview of a top adjustment layer while its settings change."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

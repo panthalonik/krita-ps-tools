@@ -55,7 +55,9 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       test that does not throw away the Instant Preview planes)
 ///   8 = + Node.setInheritAlpha() redraws, clipping from the Layers docker
 ///       as a refresh stroke; .kra / .psd read and written on all cores (0017)
-static const int PS_TOOLS_ENGINE_LEVEL = 8;
+///   9 = + the graphics card previews a top adjustment layer being changed
+///       from a script (FilterLayer.setFilter, Node.setOpacity) (0018)
+static const int PS_TOOLS_ENGINE_LEVEL = 9;
 
 KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
     : QObject(parent)
