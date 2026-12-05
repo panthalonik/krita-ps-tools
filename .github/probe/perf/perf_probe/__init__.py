@@ -448,6 +448,70 @@ class Probe(object):
         d.close()
         yield 1.0
 
+    # -------------------------------------------------------- idle with many layers
+    def many_layers_suite(self, win):
+        """A document with many layers (groups, adjustment layers, masks):
+        how much the GUI stutters while nothing happens (plugin polls, Krita
+        timers), and what the plugin's periodic work costs."""
+        from krita import Selection
+        k = Krita.instance()
+        w, h = 3000, 2000
+        doc = k.createDocument(w, h, "many", "RGBA", "U8", "", 300.0)
+        root = doc.rootNode()
+        n_layers = 0
+        for gi in range(15):
+            g = doc.createGroupLayer("Group %d" % gi)
+            root.addChildNode(g, None)
+            for li in range(8):
+                n = doc.createNode("L %d.%d" % (gi, li), "paintlayer")
+                g.addChildNode(n, None)
+                px = bytes(((gi * 17) & 255, (li * 31) & 255, 90, 255))
+                n.setPixelData(px * (200 * 150), 100 * li, 80 * gi, 200, 150)
+                n_layers += 1
+                if li == 3:
+                    m = doc.createTransparencyMask("Mask")
+                    n.addChildNode(m, None)
+            f = k.filter("hsvadjustment")
+            sel = Selection()
+            sel.select(0, 0, w, h, 255)
+            a = doc.createFilterLayer("Hue %d" % gi, f, sel)
+            g.addChildNode(a, None)
+            n_layers += 1
+        doc.waitForDone()
+        win.addView(doc)
+        k.setActiveDocument(doc)
+        yield 3.0
+        yield from self.wait_idle(doc, 60)
+        RES["many_layers"] = n_layers
+        # stutter while idle
+        for rep in range(2):
+            self.start()
+            yield 10.0
+            self.timer.stop()
+            gaps = sorted(self.gaps, reverse=True)
+            self.record("idle_stutter", {"max_gaps": [round(g, 3) for g in gaps[:6]],
+                                         "gaps_over_30ms": len([g for g in self.gaps if g > 0.03]),
+                                         "stalled_s": round(sum(g - 0.005 for g in self.gaps if g > 0.02), 3)})
+        # the plugin's periodic work, called directly
+        ext = [e for e in k.extensions() if type(e).__module__.startswith("ps_tools")]
+        if ext:
+            ext = ext[0]
+            for name in ("_poll", "_auto_tick"):
+                fn = getattr(ext, name, None)
+                if fn is None:
+                    continue
+                times = []
+                for i in range(30):
+                    t = pc()
+                    fn()
+                    times.append((pc() - t) * 1000)
+                    yield 0.02
+                times.sort()
+                self.record("plugin" + name, {"median_ms": round(times[len(times) // 2], 2),
+                                              "max_ms": round(times[-1], 2),
+                                              "sum_ms": round(sum(times), 1)})
+        doc.setModified(False)
+
     def script(self):
         k = Krita.instance()
         RES["version"] = k.version()
@@ -460,6 +524,10 @@ class Probe(object):
         yield 2.0
         if SUITE == "files":
             yield from self.files_suite(win)
+            try:
+                yield from self.many_layers_suite(win)
+            except Exception:
+                RES["errors"].append("many layers: " + traceback.format_exc())
             return
         t = pc()
         doc, bg, painted, adj = build(k)
