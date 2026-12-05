@@ -18,20 +18,54 @@ index 295a9d9..3864eb0 100644
          cmd.release();
          return;
 diff --git a/libs/image/tiles3/kis_tiled_data_manager.cc b/libs/image/tiles3/kis_tiled_data_manager.cc
-index 64a37cc..015af8d 100644
+index 64a37cc..939787e 100644
 --- a/libs/image/tiles3/kis_tiled_data_manager.cc
 +++ b/libs/image/tiles3/kis_tiled_data_manager.cc
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,13 @@
  #include "kis_paint_device_writer.h"
  
  #include "kis_global.h"
 +#include "swap/kis_tile_compressor_2.h"
 +#include <QAtomicInt>
-+#include <QtConcurrent>
++#include <algorithm>
++#include <atomic>
++#include <functional>
++#include <thread>
++#include <vector>
  
  
  /* The data area is divided into tiles each say 64x64 pixels (defined at compile time)
-@@ -116,6 +119,43 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
+@@ -97,6 +104,29 @@ void KisTiledDataManager::setDefaultPixelImpl(const quint8 *defaultPixel)
+     memcpy(m_defaultPixel, defaultPixel, pixelSize());
+ }
+ 
++namespace {
++/// ps_tools patch (0017): fn(i) for i in [0, n) on all cores (kritaimage
++/// does not link Qt Concurrent)
++void parallelFor(int n, const std::function<void(int)> &fn)
++{
++    const int threads = std::max(1, std::min<int>(n, std::min(16u, std::max(1u, std::thread::hardware_concurrency()))));
++    if (threads <= 1) {
++        for (int i = 0; i < n; i++) fn(i);
++        return;
++    }
++    std::atomic<int> next(0);
++    auto work = [&] () {
++        for (int i = next++; i < n; i = next++) fn(i);
++    };
++    std::vector<std::thread> pool;
++    pool.reserve(threads - 1);
++    for (int t = 0; t < threads - 1; t++) pool.emplace_back(work);
++    work();
++    for (std::thread &t : pool) t.join();
++}
++
++}
++
+ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
+ {
+     QReadLocker locker(&m_lock);
+@@ -116,6 +146,43 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
      KisTileHashTableConstIterator iter(m_hashTable);
      KisTileSP tile;
  
@@ -51,10 +85,10 @@ index 64a37cc..015af8d 100644
 +        for (int start = 0; retval && start < tiles.size(); start += batchSize) {
 +            const int end = qMin(tiles.size(), start + batchSize);
 +            QVector<QByteArray> records(end - start);
-+            QVector<int> chunks;
-+            for (int i = start; i < end; i += chunk) chunks.append(i);
++            const int nChunks = (end - start + chunk - 1) / chunk;
 +
-+            QtConcurrent::blockingMap(chunks, [&] (int first) {
++            parallelFor(nChunks, [&] (int c) {
++                const int first = start + c * chunk;
 +                KisTileCompressor2 compressor;
 +                for (int i = first; i < qMin(end, first + chunk); i++) {
 +                    records[i - start] = compressor.tileRecord(tiles[i]);
@@ -75,7 +109,7 @@ index 64a37cc..015af8d 100644
      KisAbstractTileCompressorSP compressor =
          KisTileCompressorFactory::create(CURRENT_VERSION);
  
-@@ -130,6 +170,87 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
+@@ -130,6 +197,86 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
  
      return retval;
  }
@@ -136,10 +170,9 @@ index 64a37cc..015af8d 100644
 +            batch.append(pending);
 +        }
 +
-+        QVector<int> chunks;
-+        for (int i = 0; i < batch.size(); i += chunk) chunks.append(i);
-+
-+        QtConcurrent::blockingMap(chunks, [&] (int first) {
++        const int nChunks = (batch.size() + chunk - 1) / chunk;
++        parallelFor(nChunks, [&] (int c) {
++            const int first = c * chunk;
 +            KisTileCompressor2 compressor;
 +            for (int i = first; i < qMin(batch.size(), first + chunk); i++) {
 +                PendingTile &p = batch[i];
@@ -163,7 +196,7 @@ index 64a37cc..015af8d 100644
  bool KisTiledDataManager::read(QIODevice *stream)
  {
      clear();
-@@ -164,6 +285,12 @@ bool KisTiledDataManager::read(QIODevice *stream)
+@@ -164,6 +311,12 @@ bool KisTiledDataManager::read(QIODevice *stream)
          numTiles = line.toUInt();
      }
  
@@ -176,7 +209,7 @@ index 64a37cc..015af8d 100644
      KisAbstractTileCompressorSP compressor =
          KisTileCompressorFactory::create(tilesVersion);
  
-@@ -178,6 +305,8 @@ bool KisTiledDataManager::read(QIODevice *stream)
+@@ -178,6 +331,8 @@ bool KisTiledDataManager::read(QIODevice *stream)
      return readSuccess;
  }
  
