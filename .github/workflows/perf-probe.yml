@@ -54,7 +54,7 @@ jobs:
             $branch = '${{ github.event.workflow_run.head_branch || github.ref_name }}'
             $run = $null
             # this branch, else the branch it is stacked on (perf/* work in steps)
-            foreach ($b in @($branch, 'perf/instant-preview-refresh')) {
+            foreach ($b in @($branch, 'perf/second-pass', 'perf/instant-preview-refresh')) {
               $run = gh run list -w 'Build Krita PS for Windows' -b $b -s success -L 1 --json databaseId -q '.[0].databaseId'
               if ($run) { Write-Host "build of $b"; break }
             }

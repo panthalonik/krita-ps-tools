@@ -145,6 +145,15 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en23 — podgląd warstwy korekcyjnej na karcie graficznej
+
+Wymaga Krita PS z łatką 0018 (poziom silnika 9).
+
+- **Suwak warstwy korekcyjnej na samej górze nie przelicza obrazu.** Przy pierwszej zmianie Krita liczy raz obraz bez tej warstwy. Potem filtr warstwy jest robiony na karcie graficznej: jako tabela kolorów 3D (33×33×33, liczona przez ten sam filtr), którą shader płótna nakłada na każdy piksel. Przeciąganie suwaka krzywych, poziomów, barwy/nasycenia albo krycia zmienia więc tylko tę tabelę, a obraz stoi. 220 ms po ostatniej zmianie Krita liczy dokładny wynik i płótno przechodzi na niego. Przełączenie następuje dopiero, gdy gotowa klatka jest na ekranie, więc nic nie mignie.
+- **Kiedy działa:** warstwa korekcyjna na samej górze (nad nią nic widocznego), poza grupą, w domyślnym trybie mieszania, bez masek, stylu i przycinania, z zaznaczeniem na cały obraz, w dokumencie RGB 8-bit, na płótnie OpenGL (także Direct3D przez ANGLE), bez OCIO i bez soft proofingu. Filtry: Krzywe, Poziomy, Barwa/Nasycenie, Balans kolorów, Czarno-białe, Odwróć, Color Lookup, Selective Color. W pozostałych przypadkach wszystko działa jak w en21 (Instant Preview).
+- Próg i Posteryzacja nie korzystają z tego: interpolacja tabeli rozmyłaby ich twarde progi.
+- Wtyczka i testy mogą odczytać stan podglądu: `QApplication.instance().property("ps_gpu_preview")` (np. `on: Curves` albo `off: a layer above`) i `property("ps_gpu_preview_canvas")` (czy płótno to potrafi).
+
 ## Wersja en22 — szybsze otwieranie plików, clipping i nowe korekcje bez przeliczania całości
 
 Wymaga Krita PS z łatką 0017 (poziom silnika 8).
