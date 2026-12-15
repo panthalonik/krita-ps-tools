@@ -155,7 +155,8 @@ def main(args):
             layers = {}
             for n in back.rootNode().childNodes():
                 info = {"type": n.type(), "clip": bool(n.inheritAlpha()),
-                        "masks": [c.name() for c in n.childNodes()]}
+                        "masks": [c.name() for c in n.childNodes()],
+                        "blend_if": n.psBlendIf() if hasattr(n, "psBlendIf") else ""}
                 if n.type() == "filterlayer":
                     info["filter"] = n.filter().name()
                 layers[n.name()] = info
@@ -163,13 +164,46 @@ def main(args):
             want = {"Levels": "levels", "Curves": "perchannel", "Hue/Saturation": "hsvadjustment",
                     "Color Balance": "colorbalance", "Selective Color": "psselectivecolor",
                     "Invert": "invert", "Posterize": "posterize", "Threshold": "threshold"}
+            def blend_ifs(name):
+                """Blend If of an imported layer: masks (before patches/0020)
+                or the layer property (Krita PS engine level 12)"""
+                info = layers.get(name, {})
+                return (sum(m.startswith("Blend If (") for m in info.get("masks", []))
+                        + (1 if info.get("blend_if") else 0))
             res["ok_import"] = (all(layers.get(n, {}).get("filter") == f for n, f in want.items())
                                 and layers.get("Clipped blue", {}).get("clip") is True
-                                and any(m.startswith("Blend If (")
-                                        for m in layers.get("BlendIf red", {}).get("masks", []))
-                                and sum(m.startswith("Blend If (") for m in
-                                        layers.get("Group BlendIf", {}).get("masks", [])) == 1)
+                                and blend_ifs("BlendIf red") >= 1
+                                and blend_ifs("Group BlendIf") == 1)
             back.close()
+
+        # engine level 12: Blend If is a layer property - a .kra with old
+        # "Blend If (...)" masks is converted when opened, and looks the same
+        if (res.get("engine_level") or 0) >= 12:
+            res["ok_blendif_kra"] = False
+            again = k.openDocument(os.path.join(out_dir, "smoke.kra"))
+            if again is None:
+                res["errors"].append("could not open smoke.kra again")
+            else:
+                again.waitForDone()
+                red = next((n for n in again.rootNode().childNodes() if n.name() == "BlendIf red"), None)
+                info = {"blend_if": red.psBlendIf() if red else None,
+                        "masks": [c.name() for c in red.childNodes()] if red else None}
+                again.refreshProjection()
+                info["dark"] = pixel(again, 5, 5)
+                info["bright"] = pixel(again, W - 5, 5)
+                # two channels at once: red only where the layer's own red is
+                # high AND the image below is bright
+                if red is not None:
+                    red.setPsBlendIf("Gray 0/0 255/255 | 128/128 255/255; Red 0/0 100/100 | 0/0 255/255")
+                    again.refreshProjection()
+                    info["two_channels_bright"] = pixel(again, W - 5, 5)
+                res["blendif_kra"] = info
+                res["ok_blendif_kra"] = (
+                    info["blend_if"] == "Gray 0/0 255/255 | 128/128 255/255"
+                    and not any(m.startswith("Blend If (") for m in info["masks"] or [])
+                    and info["dark"][:3] == [40, 40, 40] and info["bright"][:3] == [255, 0, 0]
+                    and info.get("two_channels_bright", [0])[:3] == [220, 220, 220])
+                again.close()
     except Exception:
         res["errors"].append(traceback.format_exc())
     try:

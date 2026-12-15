@@ -369,6 +369,8 @@ def _krita_action(name):
 
 
 def toggle(doc, layer):
+    if core.native_layers() and core.is_mask(layer):
+        layer = layer.parentNode()        # PS: with the layer mask targeted
     if layer is None or not core.is_layer(layer) or layer.parentNode() is None:
         raise ClipError(u"Select a layer.")
     if core.native_layers():
@@ -473,7 +475,7 @@ def wants_pass_through(group, baked_keys=()):
             return False
         if c.type() == "filterlayer" or _key(c) in baked_keys:
             found = True
-        elif core.find_blendif_mask(c) is not None:
+        elif core.has_blend_if(c):
             found = True                    # Blend If needs the image below
     return found
 

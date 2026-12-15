@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (QAction, QApplication, QColorDialog, QDockWidget, Q
 from . import (adjustments, axislock, brushbar, clip, core, groupmask, masks, optionsbar,
                pslayers, side_strip)
 from .widgets import adjustment_icon, make_icon
-from .dialog import BlendIfDialog, BlendIfSession
+from .dialog import BlendIfDialog, BlendIfSession, PropertyBlendIfSession
 
 TITLE = u"Blend If / Masks"
 
@@ -61,7 +61,10 @@ def open_blend_if():
         return
     QApplication.setOverrideCursor(Qt.WaitCursor)
     try:
-        session = BlendIfSession(doc, layer)
+        if core.native_blend_if_property():
+            session = PropertyBlendIfSession(doc, layer)
+        else:
+            session = BlendIfSession(doc, layer)
     finally:
         QApplication.restoreOverrideCursor()
     dlg = BlendIfDialog(session, _parent())

@@ -270,7 +270,9 @@ def engine_level():
           as a second thumbnail, clipping arrows, Alt+click / Ctrl+Alt+G
           clipping, clipping of moved / new layers, Ctrl+G with whole
           clipping stacks, filters on masks, masks on "Copy" adjustment
-          layers (see native_layers())."""
+          layers (see native_layers()),
+    12 = + Blend If is a property of the layer, all four channels at once
+          (Node.psBlendIf() / setPsBlendIf(), see native_blend_if_property())."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
@@ -293,6 +295,56 @@ def native_layers():
     its mask fixes are not needed: no polling, every change is one undo
     step of Krita's own command."""
     return engine_level() >= 11
+
+
+def native_blend_if_property():
+    """Krita PS: Blend If is a property of the layer (patches/0020), with the
+    settings of Gray, Red, Green and Blue at once, like Photoshop - no
+    "Blend If (...)" mask. Older documents are converted when opened."""
+    return engine_level() >= 12
+
+
+def blend_if_channels(text):
+    """Node.psBlendIf() text -> {channel: (this, under)} (only the channels
+    that change something)."""
+    out = {}
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, rest = part.partition(" ")
+        ranges = rest.split("|")
+        if name not in CHANNELS or len(ranges) != 2:
+            continue
+        vals = []
+        for r in ranges:
+            m = re.match(r"\s*(\d+)/(\d+) (\d+)/(\d+)\s*$", r)
+            if not m:
+                break
+            vals.append(tuple(min(255, max(0, int(v))) for v in m.groups()))
+        if len(vals) == 2:
+            out[name] = (vals[0], vals[1])
+    return out
+
+
+def blend_if_text(channels):
+    """{channel: (this, under)} -> Node.psBlendIf() text"""
+    parts = []
+    for ch in CHANNELS:
+        if ch not in channels:
+            continue
+        t, u = channels[ch]
+        if tuple(t) == NEUTRAL and tuple(u) == NEUTRAL:
+            continue
+        parts.append("%s %d/%d %d/%d | %d/%d %d/%d" % ((ch,) + tuple(t) + tuple(u)))
+    return "; ".join(parts)
+
+
+def has_blend_if(layer):
+    """The layer has Blend If (its property, or a Blend If mask)."""
+    if native_blend_if_property() and hasattr(layer, "psBlendIf") and layer.psBlendIf():
+        return True
+    return find_blendif_mask(layer) is not None
 
 
 def native_group_clipping():

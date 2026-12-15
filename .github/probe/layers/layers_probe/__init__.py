@@ -147,7 +147,7 @@ class Probe(object):
                   self.c_new_layer_in_stack, self.c_new_layer_above_group,
                   self.c_move_into_stack, self.c_move_out_of_stack, self.c_group_stack,
                   self.c_filter_on_mask, self.c_levels_on_mask, self.c_layer_to_mask_gray,
-                  self.c_adjustment_mask_no_hole]
+                  self.c_adjustment_mask_no_hole, self.c_apply_layer_mask]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -187,7 +187,7 @@ class Probe(object):
         self.click(view, QPoint(rect.left() + int(h * 1.5), rect.center().y()))
         yield 0.5
         on_mask = self.doc.activeNode().type()
-        self.click(view, QPoint(rect.right() - 60, rect.center().y()))     # the name
+        self.click(view, QPoint(rect.left() + int(h * 2) + 40, rect.center().y()))   # the name
         yield 0.5
         after_row = self.doc.activeNode().type()
         self.click(view, QPoint(rect.left() + h // 2, rect.center().y()))
@@ -424,6 +424,28 @@ class Probe(object):
         check("adjustment_mask_no_hole",
               left[3] == 255 and abs(left[0] - 200) <= 2 and right[3] == 255 and abs(right[0] - 55) <= 2,
               left=left, right=right, blending=mode)
+
+
+    def c_apply_layer_mask(self, view):
+        """Apply Layer Mask (Krita's Write as Alpha): the mask becomes the
+        layer's transparency and is gone"""
+        a = self.paint("A", rgb=(10, 200, 10))
+        mask = self.doc.createTransparencyMask("Mask")
+        a.addChildNode(mask, None)
+        data = bytearray(W * H)
+        for y in range(H):
+            for x in range(W // 2, W):
+                data[y * W + x] = 255
+        mask.setPixelData(bytes(data), 0, 0, W, H)
+        yield from self.wait_idle()
+        yield self.activate(mask)
+        act("split_alpha_write")
+        yield from self.wait_idle()
+        kids = [c.type() for c in a.childNodes()]
+        left = bytes(a.pixelData(5, 5, 1, 1))[3]
+        right = bytes(a.pixelData(W - 5, 5, 1, 1))[3]
+        check("apply_layer_mask", kids == [] and left == 0 and right == 255,
+              kids=kids, left_alpha=left, right_alpha=right)
 
 
 class LayersProbeExtension(Extension):

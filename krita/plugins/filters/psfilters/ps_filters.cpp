@@ -80,7 +80,12 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       whole clipping stacks; filters and adjustments work on masks (as
 ///       grayscale), an image pasted into a mask keeps its gray levels, a
 ///       mask on a "Copy" adjustment layer composites as Normal
-static const int PS_TOOLS_ENGINE_LEVEL = 11;
+///  12 = + Blend If is a property of the layer (0020): Gray, Red, Green and
+///       Blue at once like Photoshop, saved in .kra (layer attribute
+///       "ps-blend-if") and PSD (all blending ranges), Node.psBlendIf() /
+///       setPsBlendIf(); "Blend If (...)" masks of older .kra files are
+///       turned into the property when the file is opened
+static const int PS_TOOLS_ENGINE_LEVEL = 12;
 
 namespace {
 void watchCameraRawGpuSetting();

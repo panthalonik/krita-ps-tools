@@ -39,7 +39,7 @@ index 7ac62c1..51f8586 100644
        <statusTip/>
      </Action>
 diff --git a/libs/image/filter/kis_filter.cc b/libs/image/filter/kis_filter.cc
-index e0caf59..ad86235 100644
+index e0caf59..c3ece76 100644
 --- a/libs/image/filter/kis_filter.cc
 +++ b/libs/image/filter/kis_filter.cc
 @@ -18,6 +18,9 @@
@@ -52,7 +52,7 @@ index e0caf59..ad86235 100644
  
  KisFilter::KisFilter(const KoID& _id, const KoID & category, const QString & entry)
      : KisBaseProcessor(_id, category, entry),
-@@ -38,6 +41,123 @@ void KisFilter::process(KisPaintDeviceSP device,
+@@ -38,6 +41,150 @@ void KisFilter::process(KisPaintDeviceSP device,
      process(device, device, KisSelectionSP(), applyRect, config, progressUpdater);
  }
  
@@ -171,12 +171,39 @@ index e0caf59..ad86235 100644
 +    }
 +}
 +
++KisPaintDeviceSP grayCopy(KisPaintDeviceSP src, const QRect &rect)
++{
++    const KoColorSpace *grayCs = grayFor(src->colorSpace());
++    KisPaintDeviceSP gray = new KisPaintDevice(grayCs);
++    gray->setDefaultBounds(src->defaultBounds());
++    gray->setX(src->x());
++    gray->setY(src->y());
++    // outside the mask's tiles: its default value (black / white)
++    QVector<float> channels(2);
++    channels[0] = src->colorSpace()->opacityF(src->defaultPixel().data());
++    channels[1] = 1.0f;
++    KoColor defaultPixel(grayCs);
++    grayCs->fromNormalisedChannelsValue(defaultPixel.data(), channels);
++    gray->setDefaultPixel(defaultPixel);
++    const QRect copyRect = rect & src->extent();
++    if (!copyRect.isEmpty()) {
++        alphaToGray(src, gray, copyRect);
++    }
++    return gray;
++}
++
 +} // namespace
++
++KisPaintDeviceSP KisFilter::psGrayCopyOfMask(KisPaintDeviceSP mask)
++{
++    if (!mask || mask->colorSpace()->colorModelId() != AlphaColorModelID) return mask;
++    return grayCopy(mask, mask->extent());
++}
 +
  void KisFilter::process(const KisPaintDeviceSP src,
                          KisPaintDeviceSP dst,
                          KisSelectionSP selection,
-@@ -48,6 +168,44 @@ void KisFilter::process(const KisPaintDeviceSP src,
+@@ -48,6 +195,26 @@ void KisFilter::process(const KisPaintDeviceSP src,
      KIS_SAFE_ASSERT_RECOVER_NOOP(config->hasLocalResourcesSnapshot());
  
      if (applyRect.isEmpty()) return;
@@ -186,25 +213,7 @@ index e0caf59..ad86235 100644
 +        dst->colorSpace()->colorModelId() == AlphaColorModelID) {
 +
 +        const QRect needRect = neededRect(applyRect, config, src->defaultBounds()->currentLevelOfDetail());
-+        const KoColorSpace *grayCs = grayFor(src->colorSpace());
-+
-+        KisPaintDeviceSP gray = new KisPaintDevice(grayCs);
-+        gray->setDefaultBounds(src->defaultBounds());
-+        gray->setX(src->x());
-+        gray->setY(src->y());
-+        // outside the mask's tiles: its default value (black / white)
-+        {
-+            QVector<float> channels(2);
-+            channels[0] = src->colorSpace()->opacityF(src->defaultPixel().data());
-+            channels[1] = 1.0f;
-+            KoColor defaultPixel(grayCs);
-+            grayCs->fromNormalisedChannelsValue(defaultPixel.data(), channels);
-+            gray->setDefaultPixel(defaultPixel);
-+        }
-+        const QRect copyRect = needRect & src->extent();
-+        if (!copyRect.isEmpty()) {
-+            alphaToGray(src, gray, copyRect);
-+        }
++        KisPaintDeviceSP gray = grayCopy(src, needRect);
 +
 +        process(gray, gray, KisSelectionSP(), applyRect, config, progressUpdater);
 +
@@ -221,6 +230,26 @@ index e0caf59..ad86235 100644
      QRect needRect = neededRect(applyRect, config, src->defaultBounds()->currentLevelOfDetail());
  
      KisPaintDeviceSP temporary;
+diff --git a/libs/image/filter/kis_filter.h b/libs/image/filter/kis_filter.h
+index c33727f..edc0bc8 100644
+--- a/libs/image/filter/kis_filter.h
++++ b/libs/image/filter/kis_filter.h
+@@ -33,6 +33,15 @@ public:
+     KisFilter(const KoID& id, const KoID & category, const QString & entry);
+     ~KisFilter() override;
+ 
++    /**
++     * ps_tools patch: masks are filtered as opaque grayscale images (see
++     * process()). This is the grayscale copy of the alpha-only \p mask a
++     * filter sees: the filter dialog shows it (histograms, channels), so
++     * the settings made there fit what the filter works on. Returns \p mask
++     * itself when it is not alpha-only.
++     */
++    static KisPaintDeviceSP psGrayCopyOfMask(KisPaintDeviceSP mask);
++
+     /**
+      * Override this function with the implementation of your filter.
+      *
 diff --git a/libs/image/kis_layer_projection_plane.cpp b/libs/image/kis_layer_projection_plane.cpp
 index ed34cc6..5c8d864 100644
 --- a/libs/image/kis_layer_projection_plane.cpp
@@ -556,6 +585,21 @@ index 9e8ab7d..6f9096b 100644
  
              src += pixelSize;
              dstPtr ++;
+diff --git a/libs/ui/dialogs/kis_dlg_filter.cpp b/libs/ui/dialogs/kis_dlg_filter.cpp
+index 589caaa..5b59a2e 100644
+--- a/libs/ui/dialogs/kis_dlg_filter.cpp
++++ b/libs/ui/dialogs/kis_dlg_filter.cpp
+@@ -84,7 +84,9 @@ KisDlgFilter::KisDlgFilter(KisViewManager *view, KisNodeSP node, KisFilterManage
+         d->uiFilterDialog.pushButtonCreateMaskEffect->setVisible(false);
+     }
+ 
+-    d->uiFilterDialog.filterSelection->setPaintDevice(true, d->node->paintDevice());
++    // ps_tools patch: a mask is filtered as a grayscale image - the filter
++    // widgets (histograms, channels) see that image too
++    d->uiFilterDialog.filterSelection->setPaintDevice(true, KisFilter::psGrayCopyOfMask(d->node->paintDevice()));
+ 
+     KGuiItem::assign(d->uiFilterDialog.buttonBox->button(QDialogButtonBox::Ok), KStandardGuiItem::ok());
+     KGuiItem::assign(d->uiFilterDialog.buttonBox->button(QDialogButtonBox::Cancel), KStandardGuiItem::cancel());
 diff --git a/libs/ui/kis_layer_manager.cc b/libs/ui/kis_layer_manager.cc
 index 078e686..483a2a7 100644
 --- a/libs/ui/kis_layer_manager.cc
@@ -1266,7 +1310,7 @@ index e918b6c..4fa258b 100644
      void setPreferredThumnalSize(int preferredSize) const;
  
 diff --git a/plugins/dockers/layerdocker/LayerBox.cpp b/plugins/dockers/layerdocker/LayerBox.cpp
-index 0d4c566..94311ef 100644
+index 0d4c566..e36c3fe 100644
 --- a/plugins/dockers/layerdocker/LayerBox.cpp
 +++ b/plugins/dockers/layerdocker/LayerBox.cpp
 @@ -11,6 +11,8 @@
@@ -1278,7 +1322,40 @@ index 0d4c566..94311ef 100644
  
  #include <QApplication>
  #include <QToolButton>
-@@ -1061,6 +1063,11 @@ void LayerBox::selectionChanged(const QModelIndexList &selection)
+@@ -763,6 +765,32 @@ void LayerBox::setCurrentNode(KisNodeSP node)
+ 
+     QModelIndex index = node ? m_filteringModel->indexFromNode(node) : QModelIndex();
+     m_filteringModel->setData(index, true, KisNodeModel::ActiveRole);
++
++    /**
++     * ps_tools patch: a layer mask has no row of its own - when it becomes
++     * the active node (e.g. a new mask), its layer's row stands for it in
++     * the selection too, so Delete & co. act on the mask being edited.
++     */
++    if (node && m_nodeManager && psLayers::isLayerMask(node.data())) {
++        KisNodeList selected = m_nodeManager->selectedNodes();
++        const int i = selected.indexOf(node->parent());
++        if (i >= 0) {
++            selected[i] = node;
++            m_nodeManager->slotSetSelectedNodes(selected);
++        } else if (!selected.contains(node)) {
++            m_nodeManager->slotSetSelectedNodes(KisNodeList() << node);
++        }
++    } else if (node && m_nodeManager && node->inherits("KisLayer")) {
++        // back from the mask to its layer
++        KisNodeList selected = m_nodeManager->selectedNodes();
++        KisNodeSP mask = psLayers::layerMask(node.data());
++        const int i = mask ? selected.indexOf(mask) : -1;
++        if (i >= 0) {
++            selected[i] = node;
++            m_nodeManager->slotSetSelectedNodes(selected);
++        }
++    }
++
+     updateUI();
+ }
+ 
+@@ -1061,6 +1089,11 @@ void LayerBox::selectionChanged(const QModelIndexList &selection)
          return;
      }
  
@@ -1290,7 +1367,7 @@ index 0d4c566..94311ef 100644
      QList<KisNodeSP> selectedNodes;
      Q_FOREACH (const QModelIndex &idx, selection) {
          // Precaution because node manager doesn't like duplicates in that list.
-@@ -1068,7 +1075,11 @@ void LayerBox::selectionChanged(const QModelIndexList &selection)
+@@ -1068,7 +1101,11 @@ void LayerBox::selectionChanged(const QModelIndexList &selection)
          if (idx.column() != 0) {
              continue;
          }
@@ -1303,7 +1380,7 @@ index 0d4c566..94311ef 100644
      }
  
      m_nodeManager->slotSetSelectedNodes(selectedNodes);
-@@ -1217,6 +1228,39 @@ void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
+@@ -1217,6 +1254,48 @@ void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
  
          menu.addAction(m_colorSelectorAction);
  
@@ -1334,6 +1411,15 @@ index 0d4c566..94311ef 100644
 +                        nodeManager->slotNonUiActivatedNode(layer);
 +                        nodeManager->removeSingleNode(mask);
 +                    });
++                    // Photoshop's Apply Layer Mask: the mask becomes the
++                    // layer's transparency (Krita's "Split Alpha > Write as Alpha")
++                    if (layer->inherits("KisPaintLayer") && layer->hasEditablePaintDevice()) {
++                        QAction *apply = menu.addAction(i18n("Apply Layer Mask"));
++                        connect(apply, &QAction::triggered, this, [nodeManager, mask] () {
++                            nodeManager->slotNonUiActivatedNode(mask);
++                            nodeManager->slotSplitAlphaWrite();
++                        });
++                    }
 +                } else {
 +                    addActionToMenu(&menu, "add_new_transparency_mask");
 +                }
@@ -1666,7 +1752,7 @@ index 746f264..d1d4e62 100644
      void slotConfigChanged();
  private Q_SLOTS:
 diff --git a/plugins/dockers/layerdocker/NodeView.cpp b/plugins/dockers/layerdocker/NodeView.cpp
-index db80a5b..8a77a68 100644
+index db80a5b..5c37ab5 100644
 --- a/plugins/dockers/layerdocker/NodeView.cpp
 +++ b/plugins/dockers/layerdocker/NodeView.cpp
 @@ -32,6 +32,11 @@
@@ -1751,7 +1837,7 @@ index db80a5b..8a77a68 100644
  
  NodeView::NodeView(QWidget *parent)
      : QTreeView(parent)
-@@ -213,18 +279,47 @@ bool NodeView::viewportEvent(QEvent *e)
+@@ -213,19 +279,56 @@ bool NodeView::viewportEvent(QEvent *e)
          case QEvent::MouseButtonPress: {
              DRAG_WHILE_DRAG_WORKAROUND_STOP();
  
@@ -1798,9 +1884,18 @@ index db80a5b..8a77a68 100644
 +                return true;
 +            }
              const QPoint pos = static_cast<QMouseEvent*>(e)->pos();
++            // ps_tools patch: a click on the layer mask thumbnail was handled
++            // on press; the code below would make the layer active again
++            {
++                const QModelIndex idx = indexAt(pos);
++                if (idx.isValid() && d->delegate.psHitLayerMaskThumbnail(optionForIndex(idx), idx, pos)) {
++                    return true;
++                }
++            }
              QModelIndex index = model()->buddy(indexAt(pos));
              if (!indexAt(pos).isValid()) {
-@@ -251,7 +346,39 @@ bool NodeView::viewportEvent(QEvent *e)
+                 return QTreeView::viewportEvent(e);
+@@ -251,7 +354,39 @@ bool NodeView::viewportEvent(QEvent *e)
              }
  #endif
  
@@ -1841,7 +1936,7 @@ index db80a5b..8a77a68 100644
              QModelIndex hovered = indexAt(pos);
              if (hovered != d->hovered) {
                  if (d->hovered.isValid()) {
-@@ -299,9 +426,40 @@ void NodeView::contextMenuEvent(QContextMenuEvent *e)
+@@ -299,9 +434,40 @@ void NodeView::contextMenuEvent(QContextMenuEvent *e)
      QModelIndex i = indexAt(e->pos());
      if (model())
          i = model()->buddy(i);
@@ -1882,7 +1977,7 @@ index db80a5b..8a77a68 100644
  void NodeView::showContextMenu(const QPoint &globalPos, const QModelIndex &index)
  {
      Q_EMIT contextMenuRequested(globalPos, index);
-@@ -471,6 +629,13 @@ void NodeView::drawBranches(QPainter *painter, const QRect &rect,
+@@ -471,6 +637,13 @@ void NodeView::drawBranches(QPainter *painter, const QRect &rect,
  
  void NodeView::dropEvent(QDropEvent *ev)
  {
@@ -1896,7 +1991,7 @@ index db80a5b..8a77a68 100644
      QTreeView::dropEvent(ev);
      DRAG_WHILE_DRAG_WORKAROUND_STOP();
  }
-@@ -505,13 +670,46 @@ void NodeView::dragEnterEvent(QDragEnterEvent *ev)
+@@ -505,13 +678,46 @@ void NodeView::dragEnterEvent(QDragEnterEvent *ev)
          static_cast<void*>(const_cast<QMimeData*>(ev->mimeData())));
      model()->setData(QModelIndex(), data, KisNodeModel::DropEnabled);
  

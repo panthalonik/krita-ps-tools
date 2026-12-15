@@ -145,6 +145,33 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en26 — Blend If jako właściwość warstwy, wszystkie kanały naraz (łatka `0020`)
+
+Wymaga Krita PS z poziomem silnika 12.
+
+- **Blend If to właściwość warstwy**, jak Blending Options w Photoshopie — nie ma już ukrytej maski „Blend If (...)”, której nazwa niosła ustawienia.
+- **Gray, Red, Green i Blue jednocześnie:** każdy kanał ma własne suwaki „This Layer” i „Underlying Layer”, a krycie piksela to iloczyn wszystkich kanałów (jak w PS). W oknie Blend If przełączenie kanału pokazuje jego ustawienia; pozostałe zostają.
+- Zmiany w oknie są widoczne na żywo, OK zapisuje je jako **jeden krok Cofnij**, Cancel przywraca poprzednie. „Remove Blend If” też da się cofnąć.
+- **Zapis:** w .kra jako atrybut warstwy `ps-blend-if`; w PSD wszystkie zakresy (composite gray, R, G, B) — w obie strony.
+- **Starsze pliki .kra** z maskami „Blend If (...)” są przy otwarciu zamieniane na właściwość (wygląd się nie zmienia). Ukryta maska Blend If (wyłączony Blend If) zostaje bez zmian.
+- Skrypty: `Node.psBlendIf()` i `Node.setPsBlendIf(text, undoable=False)`.
+
+Testy: `python verification/test_layers_native.py` (16 testów), test dymny w zbudowanej Kricie: .kra ze starą maską otwiera się z właściwością i tym samym obrazem, dwa kanały naraz.
+
+## Wersja en25 — panel warstw i maski jak w Photoshopie (C++, łatka `0019`)
+
+Wymaga Krita PS z poziomem silnika 11. Obsługa warstw nie jest już nakładką wtyczki na panel Krity: to część programu (C++), bez odpytywania co 300 ms i bez dodatkowych kroków w historii Cofnij.
+
+- **Maska warstwy to druga miniatura w wierszu warstwy**, nie osobny wiersz. Klik w miniaturę maski = edycja maski (ramka wokół miniatury), klik w miniaturę warstwy = edycja warstwy, klik w nazwę zostawia to, co było edytowane (jak w PS). Shift+klik = wyłączenie/włączenie maski (czerwony krzyżyk), Alt+klik = podgląd samej maski, Ctrl+klik = zaznaczenie z maski (z Shift dodaje, z Alt odejmuje). Przeciągnięcie miniatury maski na inną warstwę przenosi maskę (z Alt kopiuje); upuścić można tylko na warstwę bez maski. Prawy klik na miniaturze: menu maski (Wyłącz / Usuń / Zastosuj maskę warstwy — Apply Layer Mask zapisuje maskę w przezroczystości warstwy). Delete przy edytowanej masce usuwa maskę, nie warstwę.
+- **Clipping jak w PS:** przycięte warstwy z wcięciem i strzałką, podkreślona nazwa bazy. Alt+klik na linii między warstwami albo Ctrl+Alt+G = Create / Release Clipping Mask (Release zwalnia też przycięte warstwy nad nią). Jeden krok Cofnij, bez blokowania okna. Quick Ungroup ma teraz Ctrl+Shift+G (jak Ungroup w PS).
+- **Przesuwanie i nowe warstwy:** warstwa przeciągnięta (albo przesunięta Ctrl+[ / Ctrl+]) do środka stosu jest przycinana, przycięta wyciągnięta ze stosu — zwalniana; to część tego samego kroku Cofnij co przesunięcie (wcześniej dwa kroki i chwilowe mignięcie). Nowa warstwa w stosie albo przy aktywnej przyciętej warstwie jest przycięta; nowa warstwa przy zaznaczonej grupie trafia nad grupę. Ctrl+G grupuje cały stos clippingu.
+- **Filtry i korekcje działają na maskach**, jak na czarno-białym obrazie: Levels, Curves, Invert, Threshold, Brightness/Contrast, rozmycia… (wcześniej korekcje kolorów na masce nic nie robiły). Okno filtru pokazuje histogram maski.
+- **Obraz wklejony do maski zachowuje odcienie szarości:** szary 128 daje w masce 128 (wcześniej ok. 137, bo Krita liczyła jasność L* z Lab). To samo przy zamianie warstwy na maskę.
+- **Maska na warstwie korekcyjnej w trybie Copy** nie robi już „dziury”: silnik składa taką warstwę jak Normal. Wtyczka nie przełącza już trybu mieszania (zapisany tryb się nie zmienia).
+- Wtyczka przy poziomie 11 nie rysuje własnego wyglądu panelu, nie pilnuje clippingu, nie przejmuje skrótów Ctrl+G / Ctrl+Alt+G i nie dubluje pozycji menu — używa poleceń Krity.
+
+Testy: `.github/workflows/layers-probe.yml` uruchamia zbudowaną Kritę z sondą (`.github/probe/layers`), która klika w panel warstw i używa akcji Krity: zwinięte maski, kliknięcia miniatur, Delete przy edytowanej masce, clipping z Cofnij, Release stosu, Alt+klik, nowe i przesuwane warstwy, Ctrl+G, filtry (Invert, Levels) na masce, warstwa zamieniona na maskę, maska na warstwie korekcyjnej, Apply Layer Mask — 16 sprawdzeń.
+
 ## Wersja en24 — Camera Raw na karcie graficznej
 
 Wymaga Krita PS z poziomem silnika 10 (Windows).

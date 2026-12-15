@@ -262,6 +262,50 @@ class BlendIfSession(object):
             core.refresh(self.doc)
 
 
+class PropertyBlendIfSession(object):
+    """Krita PS (engine level 12): Blend If is a property of the layer with
+    the settings of all four channels (Node.psBlendIf()). Changes are live;
+    OK makes them one step of Krita's undo history."""
+
+    native = True
+
+    def __init__(self, doc, layer):
+        self.doc, self.layer = doc, layer
+        self.initial_text = layer.psBlendIf()
+        self.channels = core.blend_if_channels(self.initial_text)
+        first = next((c for c in core.CHANNELS if c in self.channels), "Gray")
+        t, u = self.channels.get(first, (core.NEUTRAL, core.NEUTRAL))
+        self.initial = core.BlendIfSettings(first, t, u)
+
+    def channel_values(self, channel):
+        return self.channels.get(channel, (core.NEUTRAL, core.NEUTRAL))
+
+    def recapture(self):
+        pass
+
+    def apply(self, s):
+        self.channels[s.channel] = (s.this, s.under)
+        self.layer.setPsBlendIf(core.blend_if_text(self.channels))
+
+    def finish(self, accepted, s):
+        if accepted:
+            self.channels[s.channel] = (s.this, s.under)
+            final = core.blend_if_text(self.channels)
+            self.layer.setPsBlendIf(self.initial_text)
+            if final != self.initial_text:
+                self.layer.setPsBlendIf(final, True)          # one undo step
+        else:
+            self.layer.setPsBlendIf(self.initial_text)
+        self.doc.setActiveNode(self.layer)
+
+    def remove(self):
+        self.layer.setPsBlendIf(self.initial_text)
+        if self.initial_text:
+            self.layer.setPsBlendIf("", True)
+        self.channels = {}
+        self.doc.setActiveNode(self.layer)
+
+
 class BlendIfDialog(QDialog):
     def __init__(self, session, parent=None):
         super(BlendIfDialog, self).__init__(parent)
@@ -363,6 +407,14 @@ class BlendIfDialog(QDialog):
         self.lbl_under.setValues(self.sl_under.values())
 
     def _channel_changed(self, _i):
+        if hasattr(self.session, "channel_values"):
+            # every channel has its own settings, like Photoshop's Blend If
+            t, u = self.session.channel_values(self.combo.currentData())
+            self.sl_this.setValues(t)
+            self.sl_under.setValues(u)
+            self._applied = self.settings()
+            self._update_labels()
+            return
         self._update_labels()
         self._changed()
 

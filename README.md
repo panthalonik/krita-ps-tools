@@ -18,6 +18,15 @@ Podgląd okna Camera Raw podąża za suwakami, a sam filtr Camera Raw liczy się
 karcie graficznej (Windows, Direct3D 11). Pliki .kra i .psd otwierają się i
 zapisują na wszystkich rdzeniach procesora.
 
+W Krita PS panel warstw działa jak w Photoshopie: maska warstwy jest drugą
+miniaturą w wierszu warstwy (klik / Shift / Alt / Ctrl+klik jak w PS),
+przycięte warstwy mają wcięcie i strzałkę, Alt+klik między warstwami albo
+Ctrl+Alt+G tworzy / zwalnia clipping, a przesuwane i nowe warstwy dołączają do
+stosu clippingu lub z niego wychodzą w tym samym kroku Cofnij. Filtry i
+korekcje (Levels, Curves…) działają na maskach, a obraz wklejony do maski
+zachowuje odcienie szarości. Blend If jest właściwością warstwy, z ustawieniami
+Gray, Red, Green i Blue jednocześnie, jak Blending Options w Photoshopie.
+
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
 Photoshopie. W oficjalnej Kricie wtyczka liczy je sama (z odświeżaniem po
 zakończeniu pociągnięcia). Dokumenty z warstwami Color Lookup / Selective
