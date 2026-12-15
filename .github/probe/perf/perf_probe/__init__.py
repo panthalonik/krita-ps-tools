@@ -534,20 +534,42 @@ class Probe(object):
         r["inplace_env"] = os.environ.get("KRITA_PS_INPLACE", "")
         self.record("adjustment_stack_build", r)
 
+        # brush strokes (real partial updates, as when painting) on a layer
+        # above the stack and on one under it
+        canvas = canvas_widget(k.activeWindow())
+        brush = k.action("KritaShape/KisToolBrush")
         for where, layer_above in (("paint_above", top), ("paint_below", above)):
             n = doc.createNode("Paint " + where, "paintlayer")
             root.addChildNode(n, layer_above)
+            doc.setActiveNode(n)
+            if brush is not None:
+                brush.trigger()
             yield from self.wait_idle(doc)
+            yield 0.5
+            if canvas is None:
+                RES["notes"].append("no canvas for brush strokes")
+                n.remove()
+                continue
+            c = canvas.rect().center()
+
+            def send(kind, pos, buttons):
+                ev = QMouseEvent(kind, pos, canvas.mapToGlobal(pos), Qt.LeftButton, buttons, Qt.NoModifier)
+                QApplication.sendEvent(canvas, ev)
+
             t0 = self.start()
-            for j in range(8):
-                x, y = (j * 400) % max(1, W - 600), (j * 250) % max(1, H - 600)
-                n.setPixelData(bytes((40 + j * 20, 90, 200 - j * 10, 255)) * (600 * 600), x, y, 600, 600)
-                doc.refreshProjection()
-                yield 0.02
+            for stroke in range(3):
+                start = c + QPoint(-200, -60 + stroke * 60)
+                send(QEvent.MouseButtonPress, start, Qt.LeftButton)
+                for i in range(1, 31):
+                    yield 0.02
+                    send(QEvent.MouseMove, start + QPoint(i * 13, (i % 5) * 4), Qt.LeftButton)
+                send(QEvent.MouseButtonRelease, start + QPoint(390, 0), Qt.NoButton)
+                yield 0.05
             t_last = pc()
             yield from self.wait_idle(doc, timeout=300)
             r = self.result(t0, t_last, pc())
             r["memory_mb"] = process_memory_mb()
+            r["below_cache_env"] = os.environ.get("KRITA_PS_BELOW_CACHE", "")
             self.record("adjustment_stack_" + where, r)
             n.remove()
             yield from self.wait_idle(doc)

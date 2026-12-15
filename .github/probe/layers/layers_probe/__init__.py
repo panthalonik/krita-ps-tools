@@ -152,7 +152,8 @@ class Probe(object):
                   self.c_adjustment_one_undo, self.c_rows_like_photoshop,
                   self.c_clear_adjustment, self.c_sampler_current_below,
                   self.c_adjustment_in_place, self.c_adjustment_in_place_edits,
-                  self.c_object_selection, self.c_content_aware_fill]
+                  self.c_object_selection, self.c_content_aware_fill,
+                  self.c_below_cache]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -1016,6 +1017,94 @@ class Probe(object):
         yield from self.wait_idle()
         check("content_aware_fill", result is not None and reds == 0 and stripes_ok > 200 and undone,
               centre=result, red_left=reds, stripes_ok=stripes_ok, of=256, undone=undone)
+
+
+    # ------------------------------------------------- engine 18 (0025)
+    def c_below_cache(self, view):
+        """painting with the image under the active layer kept (merger
+        cache): brush strokes on a top layer and on a layer under it, with an
+        in-place adjustment between - the image built step by step equals
+        the image rendered again from scratch"""
+        import importlib
+        from krita import ManagedColor
+        k = Krita.instance()
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        bottom = self.paint("Bottom", rgb=(40, 90, 200))
+        middle = self.doc.createNode("Middle", "paintlayer")
+        self.root.addChildNode(middle, bottom)
+        yield self.activate(middle)
+        inv = adjustments.create("invert")                   # above Middle
+        yield from self.wait_idle()
+        # two more colour adjustments right above it (applied in one pass
+        # when the layers under them change): one masked, one at 50 %
+        yield self.activate(inv)
+        lv = adjustments.create("levels")
+        yield from self.wait_idle()
+        f = k.filter("levels")
+        cfg = lv.filter().configuration() if lv.filter() else f.configuration()
+        props = cfg.properties()
+        if "blackvalue" in props:
+            cfg.setProperty("blackvalue", 60)
+        else:
+            cfg.setProperty("lightness", "0.235;1;1;0;1")
+        f.setConfiguration(cfg)
+        lv.setFilter(f)
+        lm = [c for c in lv.childNodes() if c.type() == "transparencymask"]
+        if lm:
+            half = bytearray(b"\xff" * (W * H))
+            for y in range(H):
+                for x in range(W // 2):
+                    half[y * W + x] = 0
+            lm[0].setPixelData(bytes(half), 0, 0, W, H)
+        yield self.activate(lv)
+        inv2 = adjustments.create("invert")
+        yield from self.wait_idle()
+        inv2.setOpacity(128)
+        top = self.doc.createNode("Top", "paintlayer")
+        self.root.addChildNode(top, inv2)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+
+        win = k.activeWindow().qwindow()
+        win.activateWindow()
+        yield 0.3
+        canvas = None
+        for w in win.findChildren(QWidget):
+            cls = w.metaObject().className()
+            if "Canvas" in cls and w.isVisible() and ("OpenGL" in cls or "QPainter" in cls):
+                if canvas is None or w.width() * w.height() > canvas.width() * canvas.height():
+                    canvas = w
+        if canvas is None:
+            check("below_cache", False, error="no canvas")
+            return
+        canvas.setFocus(Qt.OtherFocusReason)
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.5
+        kview = k.activeWindow().activeView()
+
+        def color(r, g, b):
+            c = ManagedColor("RGBA", "U8", "")
+            c.setComponents([b / 255.0, g / 255.0, r / 255.0, 1.0])
+            return c
+
+        c = canvas.rect().center()
+        strokes = ((top, (255, 0, 0), -30), (middle, (0, 255, 0), 0), (top, (255, 255, 0), 30),
+                   (middle, (255, 0, 255), 15), (bottom, (90, 200, 60), -20), (top, (0, 255, 255), -10))
+        for layer, rgb, dy in strokes:
+            yield self.activate(layer)
+            kview.setForeGroundColor(color(*rgb))
+            yield 0.2
+            yield from self.drag(canvas, QPointF(c.x() - 150, c.y() + dy), QPointF(c.x() + 150, c.y() + dy + 20), steps=12)
+            yield from self.wait_idle()
+            yield 0.3
+        stepwise = bytes(self.doc.pixelData(0, 0, W, H))
+        painted = [any(bytes(n.pixelData(0, 0, W, H))[3::4]) for n in (top, middle)]
+        painted.append(bytes(bottom.pixelData(0, 0, W, H)) != bytes((200, 90, 40, 255)) * (W * H))
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        fresh = bytes(self.doc.pixelData(0, 0, W, H))
+        diff = sum(1 for i in range(0, len(fresh), 4) if fresh[i:i + 4] != stepwise[i:i + 4])
+        check("below_cache", all(painted) and diff == 0, painted=painted, differing_pixels=diff)
 
 
 class LayersProbeExtension(Extension):

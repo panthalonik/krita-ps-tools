@@ -107,7 +107,11 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///  17 = + Object Selection Tool (KisToolSelectObject, GrabCut in
 ///       KisGraphCut.h) and Content-Aware Fill (action ps_content_aware_fill,
 ///       a button of the selection actions bar; KisContentAwareFill.h) (0024)
-static const int PS_TOOLS_ENGINE_LEVEL = 17;
+///  18 = painting under adjustment layers: the image under the active layer
+///       is kept between strokes (psBelowCache in kis_async_merger.cpp) and
+///       colour adjustments one over another are applied in one pass
+///       (psFusedAdjustments) (0025)
+static const int PS_TOOLS_ENGINE_LEVEL = 18;
 
 namespace {
 void watchCameraRawGpuSetting();

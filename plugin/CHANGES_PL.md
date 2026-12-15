@@ -145,6 +145,15 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en32 — szybsze malowanie pod warstwami korekcyjnymi (łatka `0025`)
+
+Wymaga Krita PS z poziomem silnika 18.
+
+- **Obraz pod aktywną warstwą jest zapamiętany.** Gdy malujesz na warstwie, Krita przy każdym kawałku pociągnięcia składała od nowa wszystkie warstwy pod nią. Teraz złożony obraz spod aktywnej warstwy jest trzymany w pamięci (osobno dla każdej grupy i podglądu w zmniejszeniu) i tylko kopiowany — przy wielu warstwach pod spodem malowanie jest wyraźnie lżejsze. Pamięć jest unieważniana, gdy zmieni się coś pod spodem albo przejdziesz na inną warstwę. Można wyłączyć zmienną środowiskową `KRITA_PS_BELOW_CACHE=0`.
+- **Kilka korekcji jedna nad drugą liczy się w jednym przebiegu.** Levels, Curves, Hue/Saturation itd. ułożone jedna na drugiej (bez clippingu i Blend If) czytają piksele raz, przekształcają je po kolei w pamięci (z kryciem, maską i zaznaczeniem każdej z nich) i zapisują raz — zamiast odczytu i zapisu obrazu dla każdej korekcji.
+
+Testy: sonda w prawdziwym oknie Krity (29 sprawdzeń) — pociągnięcia pędzlem na przemian na warstwie nad i pod trzema korekcjami (Invert, Levels z maską na pół obrazu, Invert z kryciem 50%) i na warstwie spodniej dają obraz identyczny piksel w piksel z pełnym przeliczeniem (0 różnic); scalony przebieg był użyty 15 razy.
+
 ## Wersja en31 — Object Selection Tool, Content-Aware Fill, koniec lagu przy dodawaniu warstw (łatka `0024`)
 
 Wymaga Krita PS z poziomem silnika 17.
