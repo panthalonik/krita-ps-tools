@@ -148,7 +148,8 @@ class Probe(object):
                   self.c_move_into_stack, self.c_move_out_of_stack, self.c_group_stack,
                   self.c_filter_on_mask, self.c_levels_on_mask, self.c_layer_to_mask_gray,
                   self.c_adjustment_mask_no_hole, self.c_apply_layer_mask,
-                  self.c_mask_density, self.c_mask_feather]
+                  self.c_mask_density, self.c_mask_feather, self.c_adjustment_white_mask,
+                  self.c_adjustment_one_undo]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -509,6 +510,76 @@ class Probe(object):
         raw = bytes(mask.pixelData(x, 20, 1, 1))[0]
         check("mask_feather", sharp[1] > 250 and 30 < soft[1] < 245 and raw == 0,
               sharp=sharp, feathered=soft, mask_pixel=raw)
+
+
+    def c_adjustment_white_mask(self, view):
+        """a new adjustment layer (ps_tools' Layer > New Adjustment Layer) has a
+        white layer mask, like Photoshop; the adjustment stays the active node"""
+        import importlib
+        try:
+            adjustments = importlib.import_module("ps_tools.adjustments")
+        except Exception:
+            check("adjustment_white_mask", False, error="ps_tools not loaded")
+            return
+        base = self.paint("Base", rgb=(100, 150, 200))
+        yield self.activate(base)
+        node = adjustments.create("curves")
+        yield from self.wait_idle()
+        masks = [c for c in node.childNodes() if c.type() == "transparencymask"] if node else []
+        value = bytes(masks[0].pixelData(5, 5, 1, 1))[0] if masks else None
+        active = self.doc.activeNode()
+        check("adjustment_white_mask", len(masks) == 1 and value == 255 and active is not None
+              and active.type() == "filterlayer" and view.model().rowCount(self.row_of(view, node)) == 0,
+              masks=len(masks), value=value, active=active.type() if active else None)
+        if not masks:
+            return
+
+        # the GPU preview (0018) still takes it; a painted mask rules it out
+        def preview_state():
+            f = node.filter()
+            cfg = f.configuration()
+            cfg.setProperty("curve0", "0,0;0.5,0.%d;1,1;" % (40 + len(states)))
+            f.setConfiguration(cfg)
+            node.setFilter(f)
+            return str(QApplication.instance().property("ps_gpu_preview"))
+        states = []
+        states.append(preview_state())
+        yield from self.wait_idle()
+        yield 2.0                       # the preview session ends (exact render)
+        masks[0].setPixelData(bytes([0] * 100), 0, 0, 10, 10)
+        yield from self.wait_idle()
+        states.append(preview_state())
+        yield from self.wait_idle()
+        white_ok = states[0].startswith("on:") or states[0].endswith("layer: eligible")
+        painted_ok = "has a mask" in states[1]
+        check("gpu_preview_white_mask", white_ok and painted_ok, states=states)
+
+
+    def c_adjustment_one_undo(self, view):
+        """a new adjustment layer made with a selection: the selection is its
+        mask, and one Ctrl+Z takes the whole layer away (Photoshop)"""
+        import importlib
+        from krita import Selection
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.paint("Base", rgb=(100, 150, 200))
+        yield self.activate(base)
+        sel = Selection()
+        sel.select(0, 0, W // 2, H, 255)
+        self.doc.setSelection(sel)
+        yield from self.wait_idle()
+        node = adjustments.create("invert")
+        yield from self.wait_idle()
+        masks = [c for c in node.childNodes() if c.type() == "transparencymask"] if node else []
+        left = bytes(masks[0].pixelData(2, 2, 1, 1))[0] if masks else None
+        right = bytes(masks[0].pixelData(W - 3, 2, 1, 1))[0] if masks else None
+        Krita.instance().action("edit_undo").trigger()
+        yield from self.wait_idle()
+        yield 0.5
+        names = [c.name() for c in self.root.childNodes() if c.type() != "selectionmask"]
+        Krita.instance().action("deselect").trigger()
+        yield from self.wait_idle()
+        check("adjustment_one_undo", len(masks) == 1 and left == 255 and right == 0 and names == ["Base"],
+              masks=len(masks), left=left, right=right, after_undo=names)
 
 
 class LayersProbeExtension(Extension):

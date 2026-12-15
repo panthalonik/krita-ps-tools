@@ -704,20 +704,40 @@ def create(kind, params=None):
     # PS: a new layer made inside a clipping stack (or above a clipped
     # layer) is clipped too - what Krita PS does for its own new layers
     clip_new = core.native_layers() and _clips_as_new(parent, above)
-    parent.addChildNode(node, above)
-    if clip_new:
-        node.setInheritAlpha(True)
-    if "blend" in layer:
-        node.setBlendingMode(layer["blend"])
-    if "opacity" in layer:
-        node.setOpacity(layer["opacity"])
-    remember(doc, node, kind, params)
-    if mask_data is not None:
-        if not core.native_layers():
-            core.ensure_mask_blending(node)
-        mask = doc.createTransparencyMask(core.USER_MASK_NAME)
-        node.addChildNode(mask, None)
-        mask.setPixelData(mask_data, 0, 0, W, H)
+    if core.engine_level() >= 14:
+        # Krita PS (0021): the layer, its blending, clipping and its layer
+        # mask in one undo step, like Photoshop. The mask is white (stores
+        # no pixels, keeps the GPU preview) or the active selection.
+        node.setInheritAlpha(clip_new)
+        if "opacity" in layer:
+            node.setOpacity(layer["opacity"])
+        if mask_data is not None:
+            mask = parent.psAddChildNodeWithMask(node, above, core.USER_MASK_NAME, mask_data,
+                                                 0, 0, W, H, "New Adjustment Layer",
+                                                 layer.get("blend", ""))
+        else:
+            mask = parent.psAddChildNodeWithMask(node, above, core.USER_MASK_NAME, QByteArray(),
+                                                 0, 0, 0, 0, "New Adjustment Layer",
+                                                 layer.get("blend", ""))
+        if mask is None:
+            return None
+        remember(doc, node, kind, params)
+        mask_data = None                # nothing to redraw separately
+    else:
+        parent.addChildNode(node, above)
+        if clip_new:
+            node.setInheritAlpha(True)
+        if "blend" in layer:
+            node.setBlendingMode(layer["blend"])
+        if "opacity" in layer:
+            node.setOpacity(layer["opacity"])
+        remember(doc, node, kind, params)
+        if mask_data is not None:
+            if not core.native_layers():
+                core.ensure_mask_blending(node)
+            mask = doc.createTransparencyMask(core.USER_MASK_NAME)
+            node.addChildNode(mask, None)
+            mask.setPixelData(mask_data, 0, 0, W, H)
     doc.waitForDone()
     doc.setActiveNode(node)
     if core.live_refresh():

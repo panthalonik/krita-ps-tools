@@ -145,6 +145,16 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en28 — nowa warstwa korekcyjna z białą maską, jeden krok Cofnij (łatka `0021`)
+
+Wymaga Krita PS z poziomem silnika 14.
+
+- Nowa warstwa korekcyjna (Layer > New Adjustment Layer wtyczki) od razu ma **maskę warstwy**, jak w Photoshopie. Bez zaznaczenia maska jest biała (nic nie zasłania i nie zajmuje pamięci), przy aktywnym zaznaczeniu jest nim. Można od razu malować po masce albo wkleić do niej obraz.
+- Warstwa, jej tryb mieszania, clipping i maska powstają w **jednym kroku Cofnij** („New Adjustment Layer”). Wcześniej Ctrl+Z cofał najpierw piksele maski, potem samą maskę, a dopiero potem warstwę. Służy do tego nowa funkcja skryptów `Node.psAddChildNodeWithMask(child, above, maskName, pixels, x, y, w, h, undoName, blendingMode)`.
+- Podgląd na karcie graficznej (en23) obejmuje też warstwę z białą, nietkniętą maską, więc nowa korekcja nadal reaguje na suwaki płynnie. Gdy maska ma już coś namalowane, Krita liczy obraz normalnie (dokładnie).
+
+Testy: sonda w prawdziwym oknie Krity (21 sprawdzeń) — biała maska na nowej korekcji, podgląd GPU włączony przy białej masce i wyłączony po namalowaniu czerni, maska z zaznaczenia i jedno Cofnij usuwające całą warstwę.
+
 ## Wersja en27 — Density i Feather maski warstwy (łatka `0020`)
 
 Wymaga Krita PS z poziomem silnika 13.
