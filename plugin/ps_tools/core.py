@@ -276,7 +276,9 @@ def engine_level():
     13 = + Density and Feather of a layer mask (Node.psMaskDensity() /
           psMaskFeather() / setPsMaskDensity() / setPsMaskFeather()),
     14 = + the GPU preview takes adjustment layers with a white layer mask,
-          so new adjustment layers get one (like Photoshop)."""
+          so new adjustment layers get one (like Photoshop), in one undo
+          step (Node.psAddChildNodeWithMask); PSD keeps mask Density /
+          Feather / disabled."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

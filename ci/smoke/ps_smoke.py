@@ -117,6 +117,28 @@ def main(args):
             except Exception as e:
                 res["errors"].append("filter %s: %s" % (fid, e))
 
+        # engine level 14 (patches/0021): a layer mask's Density / Feather and
+        # a disabled layer mask go to the PSD (hidden layers: no effect on
+        # the checks below)
+        if (res.get("engine_level") or 0) >= 14:
+            for lname, density, feather, mask_visible in (("Mask params", 60, 2.5, True),
+                                                           ("Mask disabled", 100, 0.0, False)):
+                ml = doc.createNode(lname, "paintlayer")
+                root.addChildNode(ml, above)
+                solid(ml, 255, 255, 0)
+                mm = doc.createTransparencyMask("Layer Mask")
+                ml.addChildNode(mm, None)
+                half = bytearray(W * H)
+                for y in range(H):
+                    for x in range(W // 2):
+                        half[y * W + x] = 255
+                mm.setPixelData(bytes(half), 0, 0, W, H)
+                mm.setPsMaskDensity(density)
+                mm.setPsMaskFeather(feather)
+                mm.setVisible(mask_visible)
+                ml.setVisible(False)
+                above = ml
+
         doc.refreshProjection()
         doc.waitForDone()
 
@@ -170,6 +192,16 @@ def main(args):
                 info = layers.get(name, {})
                 return (sum(m.startswith("Blend If (") for m in info.get("masks", []))
                         + (1 if info.get("blend_if") else 0))
+            if (res.get("engine_level") or 0) >= 14:
+                got = {}
+                for n in back.rootNode().childNodes():
+                    if n.name() in ("Mask params", "Mask disabled"):
+                        ms = [c for c in n.childNodes() if c.type() == "transparencymask"]
+                        got[n.name()] = ([ms[0].psMaskDensity(), ms[0].psMaskFeather(), ms[0].visible()]
+                                         if ms else None)
+                res["psd_mask_params"] = got
+                res["ok_psd_mask_params"] = (got.get("Mask params") == [60, 2.5, True]
+                                             and got.get("Mask disabled") == [100, 0.0, False])
             res["ok_import"] = (all(layers.get(n, {}).get("filter") == f for n, f in want.items())
                                 and layers.get("Clipped blue", {}).get("clip") is True
                                 and blend_ifs("BlendIf red") >= 1

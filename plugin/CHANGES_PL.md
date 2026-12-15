@@ -153,7 +153,9 @@ Wymaga Krita PS z poziomem silnika 14.
 - Warstwa, jej tryb mieszania, clipping i maska powstają w **jednym kroku Cofnij** („New Adjustment Layer”). Wcześniej Ctrl+Z cofał najpierw piksele maski, potem samą maskę, a dopiero potem warstwę. Służy do tego nowa funkcja skryptów `Node.psAddChildNodeWithMask(child, above, maskName, pixels, x, y, w, h, undoName, blendingMode)`.
 - Podgląd na karcie graficznej (en23) obejmuje też warstwę z białą, nietkniętą maską, więc nowa korekcja nadal reaguje na suwaki płynnie. Gdy maska ma już coś namalowane, Krita liczy obraz normalnie (dokładnie).
 
-Testy: sonda w prawdziwym oknie Krity (21 sprawdzeń) — biała maska na nowej korekcji, podgląd GPU włączony przy białej masce i wyłączony po namalowaniu czerni, maska z zaznaczenia i jedno Cofnij usuwające całą warstwę.
+- **PSD**: Density i Feather maski warstwy oraz maska wyłączona (Disable Layer Mask) są zapisywane i odczytywane jak w Photoshopie (parametry maski w rekordzie warstwy). Wcześniej Krita gubiła je przy zapisie, a wyłączoną maskę zapisywała jako włączoną. Poprawiony też odczyt plików z Photoshopa: Krita szukała parametrów maski pod złym bitem flag.
+
+Testy: sonda w prawdziwym oknie Krity (21 sprawdzeń) — biała maska na nowej korekcji, podgląd GPU włączony przy białej masce i wyłączony po namalowaniu czerni, maska z zaznaczenia i jedno Cofnij usuwające całą warstwę; test dymny: PSD zapisany i otwarty ponownie zachowuje Density 60 %, Feather 2,5 px i wyłączoną maskę, a bajty rekordu maski są takie jak w specyfikacji PSD.
 
 ## Wersja en27 — Density i Feather maski warstwy (łatka `0020`)
 

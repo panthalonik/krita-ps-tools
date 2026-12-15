@@ -91,7 +91,9 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       psMaskFeather() / setPsMaskDensity() / setPsMaskFeather()
 ///  14 = + the graphics card preview (0018) also takes an adjustment layer
 ///       with a white (untouched) layer mask, so new adjustment layers get
-///       one like in Photoshop and keep the smooth preview (0021)
+///       one like in Photoshop and keep the smooth preview; layer + mask in
+///       one undo step (Node.psAddChildNodeWithMask); PSD files keep a
+///       mask's Density, Feather and "disabled" state (0021)
 static const int PS_TOOLS_ENGINE_LEVEL = 14;
 
 namespace {
