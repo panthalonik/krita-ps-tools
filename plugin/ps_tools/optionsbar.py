@@ -460,6 +460,7 @@ class _Slot(object):
     def __init__(self, qwin):
         self.qwin = qwin
         self.strip = None
+        self.strip_action = None
         self.native = None
 
 
@@ -488,19 +489,37 @@ class OptionsBar(object):
         idx = acts.index(act)
         before = acts[idx + 1] if idx + 1 < len(acts) else None
         strip = OptionsStrip()
+        # Krita PS (engine 15): hidden with the brush controls while a tool
+        # with a Photoshop-style options bar (Color Sampler) is active
+        strip.setProperty("psHideWithBrushControls", True)
         if before is not None:
-            tb.insertWidget(before, strip)
+            strip_action = tb.insertWidget(before, strip)
         else:
-            tb.addWidget(strip)
+            strip_action = tb.addWidget(strip)
+        slot.strip_action = strip_action
+        self._follow_tool_bar(slot)
         slot.strip, slot.native = strip, act
         self.apply_native_visibility()
         strip.sync()
         _log("installed in toolbar '%s'" % tb.objectName())
         return True
 
+    def _follow_tool_bar(self, slot):
+        """Krita PS: no brush fields while the active tool shows its own
+        options bar (KisPaintopBox::psUpdateToolOptionsBar hides them too)"""
+        if not self._alive(slot.strip_action):
+            return
+        host = slot.qwin.findChild(QWidget, "psToolOptionsBar")
+        tool_bar = host is not None and not host.isHidden()
+        if slot.strip_action.isVisible() == tool_bar:
+            slot.strip_action.setVisible(not tool_bar)
+
     def apply_native_visibility(self):
         hide = _get("optsHideKritaSlider", "true") == "true"
         for s in self.slots:
+            host = s.qwin.findChild(QWidget, "psToolOptionsBar") if self._alive(s.qwin) else None
+            if host is not None and not host.isHidden():
+                continue                # Krita PS: a tool's own options bar is shown
             if self._alive(s.native) and s.native.isVisible() == hide:
                 s.native.setVisible(not hide)
 
@@ -523,6 +542,8 @@ class OptionsBar(object):
             self.slots = [s for s in self.slots if self._alive(s.qwin)]
             self.apply_native_visibility()
         for s in self.slots:
+            if self._alive(s.qwin):
+                self._follow_tool_bar(s)
             if self._alive(s.strip) and s.strip.isVisible():
                 try:
                     s.strip.sync()

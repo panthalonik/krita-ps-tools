@@ -28,7 +28,9 @@ zachowuje odcienie szarości. Blend If jest właściwością warstwy, z ustawien
 Gray, Red, Green i Blue jednocześnie, jak Blending Options w Photoshopie, a
 maska warstwy ma Density i Feather (panel Properties). Nowa warstwa
 korekcyjna od razu ma białą maskę (albo maskę z zaznaczenia), a jej
-utworzenie to jeden krok Cofnij.
+utworzenie to jeden krok Cofnij. Grupy nie mają miniatury (strzałka, folder,
+maska, nazwa), a warstwy korekcyjne mają ikonkę swojego rodzaju. Pipeta ma
+„Current & Below” i swój pasek opcji na górnym pasku, jak w Photoshopie.
 
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
 Photoshopie. W oficjalnej Kricie wtyczka liczy je sama (z odświeżaniem po

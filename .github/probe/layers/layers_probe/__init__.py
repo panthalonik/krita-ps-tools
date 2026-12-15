@@ -15,7 +15,7 @@ import traceback
 from krita import Extension, Krita
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PyQt5.QtGui import QImage, QMouseEvent
-from PyQt5.QtWidgets import QApplication, QDockWidget, QTreeView
+from PyQt5.QtWidgets import QApplication, QComboBox, QDockWidget, QTreeView, QWidget
 
 W = H = 64
 OUT = os.environ.get("PROBE_OUT", os.path.expanduser("~/layers_probe.json"))
@@ -149,7 +149,8 @@ class Probe(object):
                   self.c_filter_on_mask, self.c_levels_on_mask, self.c_layer_to_mask_gray,
                   self.c_adjustment_mask_no_hole, self.c_apply_layer_mask,
                   self.c_mask_density, self.c_mask_feather, self.c_adjustment_white_mask,
-                  self.c_adjustment_one_undo]
+                  self.c_adjustment_one_undo, self.c_rows_like_photoshop,
+                  self.c_clear_adjustment, self.c_sampler_current_below]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -580,6 +581,145 @@ class Probe(object):
         yield from self.wait_idle()
         check("adjustment_one_undo", len(masks) == 1 and left == 255 and right == 0 and names == ["Base"],
               masks=len(masks), left=left, right=right, after_undo=names)
+
+
+    # ------------------------------------------------- engine 15 (0022)
+    def c_rows_like_photoshop(self, view):
+        """rows like Photoshop: group = folder slot (no thumbnail), adjustment
+        layer = icon of its kind, "Normal" instead of "Copy"; screenshot of
+        the panel next to the results"""
+        import importlib
+        from PyQt5.QtCore import Qt as _Qt
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.paint("Base", rgb=(100, 150, 200))
+        grp = self.doc.createGroupLayer("Group A")
+        self.root.addChildNode(grp, base)
+        self.paint("Inside", rgb=(10, 200, 10), parent=grp)
+        gm = self.doc.createTransparencyMask("Mask")
+        grp.addChildNode(gm, None)
+        yield from self.wait_idle()
+        yield self.activate(grp)
+        adj = adjustments.create("levels")
+        yield from self.wait_idle()
+        yield 0.5
+        model = view.model()
+        rows = {}
+        for r in range(model.rowCount()):
+            idx = model.index(r, 0)
+            rows[idx.data()] = idx
+        adj_idx = rows.get(adj.name() if adj else "")
+        info_role = None
+        if adj_idx is not None:
+            for role in range(_Qt.UserRole, _Qt.UserRole + 99):
+                try:
+                    v = adj_idx.data(role)
+                except Exception:
+                    continue
+                if isinstance(v, dict) and "fill" in v:
+                    info_role = role
+                    break
+        kinds = {}
+        if info_role is not None:
+            for name, idx in rows.items():
+                kinds[name] = idx.data(info_role - 1)
+        info = adj_idx.data(info_role) if (adj_idx is not None and info_role) else None
+        dock = Krita.instance().activeWindow().qwindow().findChild(QDockWidget, "KisLayerBox")
+        combo = dock.findChild(QComboBox, "cmbComposite") if dock else None
+        blend_text = combo.currentText() if combo else None
+        try:
+            view.viewport().grab().save(os.path.join(os.path.dirname(OUT) or ".", "layers_rows.png"))
+        except Exception:
+            pass
+        check("rows_like_photoshop",
+              kinds.get("Group A") == 2 and kinds.get("Base") == 1 and adj is not None
+              and kinds.get(adj.name()) == 3 and (info or {}).get("kind") == "levels"
+              and adj.psAdjustmentKind() == "levels" and blend_text == "Normal"
+              and adj.blendingMode() == "copy",
+              kinds=kinds, info=str(info), blend_text=blend_text,
+              blend=adj.blendingMode() if adj else None)
+
+    def c_clear_adjustment(self, view):
+        """Clear (Edit > Clear) on an adjustment layer does nothing (Krita
+        cleared its built-in selection: the adjustment stopped working)"""
+        import importlib
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.paint("Base", rgb=(100, 150, 200))
+        yield self.activate(base)
+        node = adjustments.create("invert")
+        yield from self.wait_idle()
+        self.doc.refreshProjection()
+        before = pixel(self.doc, 5, 5)
+        yield self.activate(node)
+        act("clear")
+        yield from self.wait_idle()
+        self.doc.refreshProjection()
+        after = pixel(self.doc, 5, 5)
+        check("clear_adjustment", before[:3] == [155, 105, 55] and after == before,
+              before=before, after=after)
+
+    def c_sampler_current_below(self, view):
+        """Color Sampler: Sample "Current & Below" / "All Layers" from its
+        options bar in the tool bar; brush controls hidden meanwhile"""
+        k = Krita.instance()
+        self.paint("Blue", rgb=(0, 0, 255))
+        empty = self.doc.createNode("Empty", "paintlayer")
+        self.root.addChildNode(empty, self.find("Blue"))
+        self.paint("Red", rgb=(255, 0, 0), above=empty)
+        yield from self.wait_idle()
+        yield self.activate(empty)
+        qwin = k.activeWindow().qwindow()
+        k.action("KritaSelected/KisToolColorSampler").trigger()
+        yield 1.0
+        bar = qwin.findChild(QWidget, "psColorSamplerOptionsBar")
+        composite = k.action("composite_actions")
+        try:
+            from PyQt5.QtWidgets import QToolBar
+            tb = qwin.findChild(QToolBar, "BrushesAndStuff")
+            if tb is not None:
+                tb.grab().save(os.path.join(os.path.dirname(OUT) or ".", "toolbar_sampler.png"))
+        except Exception:
+            pass
+        self.doc.refreshProjection()
+        info = {"stack": names(self.root), "image": pixel(self.doc, 32, 32),
+                "bar": bar is not None and bar.isVisible(),
+                "brush_controls_hidden": composite is not None and not composite.isVisible()}
+        canvas = None
+        for w in qwin.findChildren(QWidget):
+            cls = w.metaObject().className()
+            if "Canvas" in cls and w.isVisible() and ("OpenGL" in cls or "QPainter" in cls):
+                if canvas is None or w.width() * w.height() > canvas.width() * canvas.height():
+                    canvas = w
+
+        def sample(source):
+            combos = bar.findChildren(QComboBox) if bar else []
+            src = combos[1] if len(combos) > 1 else None
+            if src is None:
+                return None
+            i = src.findData(source)
+            src.setCurrentIndex(i)
+            src.activated[int].emit(i)
+            c = canvas.rect().center()
+            for t, b in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+                QApplication.sendEvent(canvas, QMouseEvent(t, QPointF(c), Qt.LeftButton, b, Qt.NoModifier))
+            return True
+
+        got = {}
+        for name, source in (("all_layers", 0), ("current_and_below", 2), ("all_layers_again", 0)):
+            if canvas is None or sample(source) is None:
+                break
+            yield from self.wait_idle()
+            yield 0.5
+            comps = k.activeWindow().activeView().foregroundColor().componentsOrdered()
+            got[name] = [int(round(v * 255)) for v in comps[:3]]
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.8
+        info["brush_controls_back"] = composite is not None and composite.isVisible()
+        info.update(got)
+        check("sampler_current_below",
+              info["bar"] and info["brush_controls_hidden"] and info["brush_controls_back"]
+              and got.get("current_and_below") == [0, 0, 255] and got.get("all_layers") == [255, 0, 0]
+              and got.get("all_layers_again") == [255, 0, 0],
+              **info)
 
 
 class LayersProbeExtension(Extension):

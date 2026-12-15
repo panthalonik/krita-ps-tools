@@ -797,6 +797,7 @@ class PSToolsExtension(Extension):
             active = doc.activeNode()        # (not cheap: once per poll)
             masks.maintain(doc, active)
             groupmask.sync(doc, active)
+            adjustments.label_document(doc)
         except Exception:
             self._poll_errors = getattr(self, "_poll_errors", 0) + 1
             if self._poll_errors <= 5:

@@ -113,6 +113,8 @@ def main(args):
                 node = filter_layer(k, doc, name, fid, props)
                 root.addChildNode(node, above)
                 node.setVisible(False)
+                if (res.get("engine_level") or 0) >= 15 and name == "Curves":
+                    node.setPsAdjustmentKind("curves")      # patches/0022, saved in .kra
                 above = node
             except Exception as e:
                 res["errors"].append("filter %s: %s" % (fid, e))
@@ -229,6 +231,10 @@ def main(args):
                     red.setPsBlendIf("Gray 0/0 255/255 | 128/128 255/255; Red 0/0 100/100 | 0/0 255/255")
                     again.refreshProjection()
                     info["two_channels_bright"] = pixel(again, W - 5, 5)
+                if (res.get("engine_level") or 0) >= 15:
+                    curves = next((n for n in again.rootNode().childNodes() if n.name() == "Curves"), None)
+                    res["adjustment_kind_kra"] = curves.psAdjustmentKind() if curves else None
+                    res["ok_adjustment_kind_kra"] = res["adjustment_kind_kra"] == "curves"
                 res["blendif_kra"] = info
                 res["ok_blendif_kra"] = (
                     info["blend_if"] == "Gray 0/0 255/255 | 128/128 255/255"

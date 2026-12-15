@@ -89,4 +89,6 @@ jobs:
           path: |
             C:\probe\layers.json
             C:\probe\krita.err
+            C:\probe\layers_rows.png
+            C:\probe\toolbar_sampler.png
           if-no-files-found: ignore

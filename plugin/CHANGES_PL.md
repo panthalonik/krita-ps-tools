@@ -145,6 +145,22 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en29 — panel warstw jak w Photoshopie, Current & Below w pipecie (łatka `0022`)
+
+Wymaga Krita PS z poziomem silnika 15.
+
+- **Grupa nie ma już miniatury.** Wiersz grupy wygląda jak w Photoshopie: strzałka rozwijania, folder, maska grupy (jeśli jest) i nazwa. Klik w strzałkę rozwija i zwija grupę.
+- **Warstwa korekcyjna ma ikonkę swojego rodzaju** zamiast miniatury z kopią obrazu: Levels, Curves, Brightness/Contrast, Exposure, Hue/Saturation, Color Balance, Black & White, Photo Filter, Invert, Posterize, Threshold, Gradient Map, Color Lookup, Selective Color; Color Fill pokazuje swój kolor. Wtyczka zapisuje rodzaj korekcji w warstwie (zapis w .kra), więc Curves i Brightness/Contrast mają różne ikonki, choć w Kricie to ten sam filtr. Warstwy zrobione wcześniej dostają ikonkę przy otwarciu dokumentu.
+- Przed nazwą warstwy nie ma już ikonki typu warstwy Krity.
+- **Tryb „Normal” zamiast „Copy”** w panelu warstw dla warstwy korekcyjnej. Wybranie Normal zostawia jej działanie bez zmian (tak liczy Photoshop).
+- **Clear na warstwie korekcyjnej lub wypełnienia nic nie robi.** Wcześniej Krita czyściła jej wbudowane zaznaczenie i korekcja przestawała działać — zostawała „kopia obrazka”. Clear na masce takiej warstwy dalej czyści maskę.
+- **Pipeta (Color Sampler): Sample „Current & Below”** — kolor z obrazu bez warstw nad bieżącą, jak w Photoshopie. Liczone tylko dla kilku pikseli pod kursorem, więc bez opóźnienia.
+- **Pasek opcji pipety na górnym pasku**, jak w Photoshopie: Sample Size (Point Sample, 3 by 3 Average … 101 by 101 Average), Sample (Current Layer / Current & Below / All Layers) i Show Sampling Ring. Gdy pipeta jest aktywna, ustawienia pędzla znikają z paska i wracają po wybraniu innego narzędzia. Mechanizm jest ogólny — kolejne narzędzia mogą dostać swój pasek.
+
+Uwaga: z ikonkami zamiast miniatur korekcje nadal liczą pełny obraz w pamięci (silnik Krity). Korekcje bez kopii obrazu to osobny, następny krok.
+
+Testy: sonda w prawdziwym oknie Krity (24 sprawdzenia) — rodzaje wierszy (grupa / warstwa / korekcja), ikonka Levels, „Normal” przy trybie Copy, Clear na korekcji bez zmiany obrazu, pipeta: Current & Below daje kolor spod bieżącej warstwy, All Layers kolor z wierzchu, pasek pędzla znika i wraca; test dymny: rodzaj korekcji zapisany w .kra.
+
 ## Wersja en28 — nowa warstwa korekcyjna z białą maską, jeden krok Cofnij (łatka `0021`)
 
 Wymaga Krita PS z poziomem silnika 14.

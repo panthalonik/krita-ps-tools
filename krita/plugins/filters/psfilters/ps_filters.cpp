@@ -94,7 +94,13 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       one like in Photoshop and keep the smooth preview; layer + mask in
 ///       one undo step (Node.psAddChildNodeWithMask); PSD files keep a
 ///       mask's Density, Feather and "disabled" state (0021)
-static const int PS_TOOLS_ENGINE_LEVEL = 14;
+///  15 = + Layers panel rows like Photoshop: groups with an expand arrow and
+///       a folder (no thumbnail), adjustment / fill layers with an icon of
+///       their kind (Node.setPsAdjustmentKind, saved in .kra), "Normal" for
+///       an adjustment layer's Copy, no type icons; Clear leaves adjustment /
+///       fill layers alone; Color Sampler: "Current & Below" and its options
+///       in the tool bar (KisPaintopBox::psUpdateToolOptionsBar) (0022)
+static const int PS_TOOLS_ENGINE_LEVEL = 15;
 
 namespace {
 void watchCameraRawGpuSetting();

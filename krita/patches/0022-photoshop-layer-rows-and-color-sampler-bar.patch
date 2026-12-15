@@ -1,0 +1,1268 @@
+diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
+index f4999df..94b9836 100644
+--- a/libs/libkis/Node.cpp
++++ b/libs/libkis/Node.cpp
+@@ -661,6 +661,20 @@ void Node::setPsMaskFeather(double feather, bool undoable)
+                       qBound(0.0, feather, 1000.0), kundo2_i18n("Mask Feather"), undoable);
+ }
+ 
++QString Node::psAdjustmentKind() const
++{
++    if (!d->node) return QString();
++    return d->node->nodeProperties().stringProperty(QStringLiteral("ps-adjustment-kind"));
++}
++
++void Node::setPsAdjustmentKind(const QString &kind)
++{
++    // ps_tools patch (0022): a label for the Layers panel (no undo step)
++    if (!d->node || !d->node->inherits("KisSelectionBasedLayer")) return;
++    if (psAdjustmentKind() == kind) return;
++    d->node->setNodeProperty(QStringLiteral("ps-adjustment-kind"), kind);   // notifies the Layers panel
++}
++
+ QString Node::psBlendIf() const
+ {
+     if (!d->node) return QString();
+diff --git a/libs/libkis/Node.h b/libs/libkis/Node.h
+index 5b28537..115d69d 100644
+--- a/libs/libkis/Node.h
++++ b/libs/libkis/Node.h
+@@ -359,6 +359,14 @@ public Q_SLOTS:
+      */
+     QString psBlendIf() const;
+ 
++    /**
++     * @brief psAdjustmentKind (Krita PS) the Photoshop kind of an adjustment
++     * or fill layer ("levels", "curves", "solid_color"...), set by the
++     * ps_tools plugin; the Layers panel draws its icon. Saved in .kra.
++     */
++    QString psAdjustmentKind() const;
++    void setPsAdjustmentKind(const QString &kind);
++
+     /**
+      * @brief setPsBlendIf sets the Blend If of the layer (see psBlendIf()) and
+      * redraws it. With \p undoable the change is one step of Krita's undo
+diff --git a/libs/ui/kis_node_model.cpp b/libs/ui/kis_node_model.cpp
+index 23118d3..993d30b 100644
+--- a/libs/ui/kis_node_model.cpp
++++ b/libs/ui/kis_node_model.cpp
+@@ -35,6 +35,8 @@
+ 
+ #include "kis_dummies_facade_base.h"
+ #include "kis_filter_mask.h"
++#include "filter/kis_filter_configuration.h"
++#include "kis_node_filter_interface.h"
+ #include "kis_node_dummies_graph.h"
+ #include "kis_model_index_converter.h"
+ #include "kis_model_index_converter_show_all.h"
+@@ -572,6 +574,26 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
+     }
+ 
+     switch (role) {
++    case PsRowKindRole: {
++        if (node->inherits("KisGroupLayer")) return 2;
++        if (node->inherits("KisAdjustmentLayer") || node->inherits("KisGeneratorLayer")) return 3;
++        if (node->inherits("KisLayer")) return 1;
++        return 0;
++    }
++    case PsAdjustmentRole: {
++        QVariantMap info;
++        info["kind"] = node->nodeProperties().stringProperty(QStringLiteral("ps-adjustment-kind"));
++        info["fill"] = bool(node->inherits("KisGeneratorLayer"));
++        KisNodeFilterInterface *filterNode = dynamic_cast<KisNodeFilterInterface*>(node.data());
++        KisFilterConfigurationSP config = filterNode ? filterNode->filter() : KisFilterConfigurationSP();
++        if (config) {
++            info["id"] = config->name();
++            if (config->name() == QLatin1String("color") && config->hasProperty("color")) {
++                info["color"] = config->getColor("color").toQColor();
++            }
++        }
++        return info;
++    }
+     case PsClipKindRole: return psLayers::clipKind(node.data());
+     case PsHasLayerMaskRole: return bool(psLayers::layerMask(node.data()));
+     case PsLayerMaskVisibleRole: {
+diff --git a/libs/ui/kis_node_model.h b/libs/ui/kis_node_model.h
+index 4fa258b..2683e5b 100644
+--- a/libs/ui/kis_node_model.h
++++ b/libs/ui/kis_node_model.h
+@@ -145,6 +145,17 @@ public:
+         /// setData(): Create / Release Clipping Mask (Alt+click between rows)
+         PsToggleClipRole,
+ 
++        /// ps_tools patch (0022): how the row is drawn like Photoshop - 0 a
++        /// mask or other node, 1 a layer (thumbnail), 2 a group (folder, no
++        /// thumbnail), 3 an adjustment or fill layer (an icon of its kind)
++        PsRowKindRole,
++
++        /// ps_tools patch (0022): QVariantMap of an adjustment / fill layer:
++        /// "kind" (Photoshop kind set by ps_tools, node property
++        /// "ps-adjustment-kind"), "id" (filter or generator id), "fill"
++        /// (bool), "color" (QColor of a color fill)
++        PsAdjustmentRole,
++
+         /// This is to ensure that we can extend the data role in the future, since it's not possible to add a role after BeginThumbnailRole (due to "Hack")
+         ReservedRole = Qt::UserRole + 99,
+ 
+diff --git a/libs/ui/kis_paintop_box.cc b/libs/ui/kis_paintop_box.cc
+index 043a865..d25e3d4 100644
+--- a/libs/ui/kis_paintop_box.cc
++++ b/libs/ui/kis_paintop_box.cc
+@@ -13,6 +13,8 @@
+ 
+ #include "kis_paintop_box.h"
+ 
++#include <QToolBar>
++
+ #include <QHBoxLayout>
+ #include <QToolButton>
+ #include <QPixmap>
+@@ -349,6 +351,15 @@ KisPaintopBox::KisPaintopBox(KisViewManager *viewManager, QWidget *parent, const
+     QHBoxLayout* baseLayout = new QHBoxLayout(this);
+     m_paintopWidget = new QWidget(this);
+     baseLayout->addWidget(m_paintopWidget);
++
++    // ps_tools patch (0022): Photoshop-style options of the active tool
++    m_psToolBarHost = new QWidget(this);
++    m_psToolBarHost->setObjectName("psToolOptionsBar");
++    QHBoxLayout *psLayout = new QHBoxLayout(m_psToolBarHost);
++    psLayout->setContentsMargins(0, 0, 0, 0);
++    psLayout->setSpacing(0);
++    m_psToolBarHost->setVisible(false);
++    baseLayout->addWidget(m_psToolBarHost);
+     baseLayout->setSpacing(4);
+     baseLayout->setContentsMargins(0, 0, 0, 0);
+ 
+@@ -1278,6 +1289,8 @@ void KisPaintopBox::slotToolChanged(KoCanvasController* canvas)
+     QString  id   = KoToolManager::instance()->activeToolId();
+     KisTool* tool = dynamic_cast<KisTool*>(KoToolManager::instance()->toolById(m_viewManager->canvasBase(), id));
+ 
++    psUpdateToolOptionsBar(KoToolManager::instance()->toolById(m_viewManager->canvasBase(), id));
++
+     setSliderValue("opacity", m_resourceProvider->opacity());
+ 
+     if (tool) {
+@@ -1318,6 +1331,72 @@ void KisPaintopBox::slotToolChanged(KoCanvasController* canvas)
+     }
+ }
+ 
++/**
++ * ps_tools patch (0022): a tool with a Photoshop-style options bar (a
++ * Q_INVOKABLE "QWidget *psOptionsBar(QWidget *parent)", e.g. the Color
++ * Sampler) has it shown here while it is active, in place of the brush
++ * controls (brush buttons, blending mode, sliders, mirroring), like the
++ * options bar of Photoshop that changes with the tool.
++ */
++void KisPaintopBox::psUpdateToolOptionsBar(QObject *tool)
++{
++    QWidget *bar = 0;
++    if (tool && tool->metaObject()->indexOfMethod("psOptionsBar(QWidget*)") >= 0) {
++        QMetaObject::invokeMethod(tool, "psOptionsBar", Qt::DirectConnection,
++                                  Q_RETURN_ARG(QWidget*, bar), Q_ARG(QWidget*, m_psToolBarHost));
++    }
++
++    if (m_psToolBarWidget && m_psToolBarWidget != bar) {
++        m_psToolBarHost->layout()->removeWidget(m_psToolBarWidget);
++        m_psToolBarWidget->hide();
++    }
++    if (bar) {
++        if (bar->parentWidget() != m_psToolBarHost) {
++            bar->setParent(m_psToolBarHost);
++        }
++        if (m_psToolBarHost->layout()->indexOf(bar) < 0) {
++            m_psToolBarHost->layout()->addWidget(bar);
++        }
++        bar->show();
++    }
++    m_psToolBarWidget = bar;
++    m_psToolBarHost->setVisible(bar);
++    m_paintopWidget->setVisible(!bar);
++
++    static const char *const brushActions[] = {
++        "composite_actions", "brushslider1", "brushslider2", "brushslider3",
++        "brushslider4", "brushslider5", "mirror_actions",
++    };
++    if (bar) {
++        if (m_psHiddenActions.isEmpty()) {
++            for (const char *name : brushActions) {
++                QAction *action = m_viewManager->actionCollection()->action(name);
++                if (action && action->isVisible()) {
++                    action->setVisible(false);
++                    m_psHiddenActions << action;
++                }
++            }
++        }
++        // tool bar widgets of the ps_tools plugin that belong to the brush
++        // (dynamic property "psHideWithBrushControls")
++        QWidget *win = window();
++        Q_FOREACH (QToolBar *toolBar, win ? win->findChildren<QToolBar*>() : QList<QToolBar*>()) {
++            Q_FOREACH (QAction *action, toolBar->actions()) {
++                QWidget *w = toolBar->widgetForAction(action);
++                if (w && w->property("psHideWithBrushControls").toBool() && action->isVisible()) {
++                    action->setVisible(false);
++                    m_psHiddenActions << action;
++                }
++            }
++        }
++    } else {
++        Q_FOREACH (QPointer<QAction> action, m_psHiddenActions) {
++            if (action) action->setVisible(true);
++        }
++        m_psHiddenActions.clear();
++    }
++}
++
+ void KisPaintopBox::slotPreviousFavoritePreset()
+ {
+     if (!m_favoriteResourceManager) return;
+diff --git a/libs/ui/kis_paintop_box.h b/libs/ui/kis_paintop_box.h
+index 0017446..7a0ef92 100644
+--- a/libs/ui/kis_paintop_box.h
++++ b/libs/ui/kis_paintop_box.h
+@@ -13,6 +13,8 @@
+ #include <QMap>
+ #include <QWidget>
+ #include <QList>
++#include <QPointer>
++#include <QAction>
+ 
+ #include <KoResource.h>
+ #include <KoID.h>
+@@ -180,9 +182,14 @@ private Q_SLOTS:
+     void updatePresetConfig();
+ 
+ private:
++    void psUpdateToolOptionsBar(QObject *tool);
+     KisCanvasResourceProvider*          m_resourceProvider {0};
+     QHBoxLayout*                        m_layout {0};
+     QWidget*                            m_paintopWidget {0};
++    // ps_tools patch (0022): the active tool's Photoshop-style options bar
++    QWidget*                            m_psToolBarHost {0};
++    QPointer<QWidget>                   m_psToolBarWidget;
++    QList<QPointer<QAction>>            m_psHiddenActions;
+     KisPaintOpConfigWidget*             m_optionWidget {0};
+     KisPopupButton*                     m_toolOptionsPopupButton {0};
+ 
+diff --git a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
+index 5e29b89..abdd23b 100644
+--- a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
++++ b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
+@@ -28,6 +28,13 @@
+ #include "KisReferenceImagesDecoration.h"
+ #include "kis_display_color_converter.h"
+ #include "strokes/kis_color_sampler_stroke_strategy.h"
++#include "kis_group_layer.h"
++#include "kis_layer.h"
++#include "kis_painter.h"
++#include "kis_effect_mask.h"
++#include "kis_projection_leaf.h"
++#include "kis_abstract_projection_plane.h"
++#include "kis_ps_clipping.h"
+ 
+ 
+ namespace {
+@@ -38,6 +45,142 @@ QColor colorWithAlpha(QColor color, int alpha)
+ }
+ }
+ 
++/*********************************************************************/
++/*        Photoshop's "Sample: Current & Below" (ps_tools patch 0022)   */
++/*********************************************************************/
++
++namespace psSampleBelow {
++
++/**
++ * The image as if every layer above \p stop were hidden, only in \p rect
++ * (the few pixels under the sampler). The layers below \p stop and \p stop
++ * itself are drawn with their own projection planes (their projections do
++ * not depend on the layers above), groups that contain \p stop are drawn
++ * again from their children up to \p stop. Clipping stacks work like in
++ * the merger (kis_async_merger.cpp); a Pass Through group adds its layers
++ * straight to its parent's level.
++ */
++struct Level {
++    KisPaintDeviceSP dst;
++    KisNodeSP stackBase;
++    KisPaintDeviceSP below;         // the level's device while a stack is open
++};
++
++void closeStack(Level &l, const QRect &rect)
++{
++    if (!l.stackBase) return;
++    KisPaintDeviceSP stack = l.dst;
++    l.dst = l.below;
++    if (l.stackBase->projectionLeaf()->visible()) {
++        KisPainter gc(l.dst);
++        gc.setCompositeOpId(l.stackBase->compositeOpId());
++        gc.setOpacityU8(OPACITY_OPAQUE_U8);
++        gc.setChannelFlags(l.stackBase->projectionLeaf()->channelFlags());
++        gc.bitBlt(rect.topLeft(), stack, rect);
++    }
++    l.stackBase = 0;
++    l.below = 0;
++}
++
++void beforeLayer(Level &l, KisNodeSP node, const QRect &rect)
++{
++    if (l.stackBase && !psClip::inStackOf(node.data(), l.stackBase)) {
++        closeStack(l, rect);
++    }
++    if (!l.stackBase && psClip::opensStack(node.data())) {
++        l.stackBase = node;
++        l.below = l.dst;
++        l.dst = new KisPaintDevice(l.below->colorSpace());
++    }
++}
++
++bool contains(KisNodeSP group, KisNodeSP node)
++{
++    for (KisNodeSP n = node; n; n = n->parent()) {
++        if (n == group) return true;
++    }
++    return false;
++}
++
++/// draws the children of \p parent into \p l up to \p stop; true if \p stop was met
++bool drawLevel(Level &l, KisNodeSP parent, KisNodeSP stop, const QRect &rect)
++{
++    for (KisNodeSP child = parent->firstChild(); child; child = child->nextSibling()) {
++        if (!child->inherits("KisLayer")) continue;            // masks
++
++        const bool holdsStop = child != stop && contains(child, stop);
++        if (child != stop && !holdsStop && !child->projectionLeaf()->visible()) continue;
++        if ((child == stop || holdsStop) && !child->projectionLeaf()->visible()) {
++            return true;                                        // hidden: nothing of it shows
++        }
++
++        if (holdsStop && psClip::isPassThroughGroup(child.data())) {
++            // its layers belong to this level
++            if (drawLevel(l, child, stop, rect)) return true;
++            continue;
++        }
++
++        beforeLayer(l, child, rect);
++
++        if (holdsStop) {
++            // an isolated group with the stop inside: its content up to the
++            // stop, its masks, then composited like the group
++            Level inner;
++            inner.dst = new KisPaintDevice(l.dst->colorSpace());
++            drawLevel(inner, child, stop, rect);
++            closeStack(inner, rect);
++            KisLayer *group = qobject_cast<KisLayer*>(child.data());
++            if (group) {
++                Q_FOREACH (KisEffectMaskSP mask, group->effectMasks()) {
++                    mask->apply(inner.dst, rect, rect, KisNode::N_FILTHY, KisRenderPassFlags());
++                }
++            }
++            KisPainter gc(l.dst);
++            gc.setCompositeOpId(child->compositeOpId());
++            gc.setOpacityU8(child->opacity());
++            gc.setChannelFlags(child->projectionLeaf()->channelFlags());
++            gc.bitBlt(rect.topLeft(), inner.dst, rect);
++            return true;
++        }
++
++        KisPainter gc(l.dst);
++        child->projectionPlane()->apply(&gc, rect);
++
++        if (child == stop) return true;
++    }
++    return false;
++}
++
++KisPaintDeviceSP render(KisImageSP image, KisNodeSP stop, const QRect &rect)
++{
++    KisNodeSP root = image->root();
++    Level l;
++    l.dst = new KisPaintDevice(image->colorSpace());
++    if (root->original()) {
++        l.dst->setDefaultPixel(root->original()->defaultPixel());
++    }
++    drawLevel(l, root, stop, rect);
++    closeStack(l, rect);
++    return l.dst;
++}
++
++/// a job whose device holds image (level 0) pixels: the point is not
++/// scaled for a lower level of detail
++class Data : public KisColorSamplerStrokeStrategy::Data
++{
++public:
++    Data(KisPaintDeviceSP dev, const QPoint &pt, const KoColor &color)
++        : KisColorSamplerStrokeStrategy::Data(dev, pt, color) {}
++
++    KisStrokeJobData* createLodClone(int levelOfDetail) override {
++        Q_UNUSED(levelOfDetail);
++        return new Data(dev, pt, currentColor);
++    }
++};
++
++} // namespace psSampleBelow
++
++
+ struct KisAsyncColorSamplerHelper::Private
+ {
+     static constexpr qreal PREVIEW_RECT_SIZE = 48.0;
+@@ -50,6 +193,7 @@ struct KisAsyncColorSamplerHelper::Private
+ 
+     int sampleResourceId {0};
+     bool sampleCurrentLayer {true};
++    int sampleRadius {1};           // ps_tools patch (0022)
+     bool updateGlobalColor {true};
+ 
+     bool isActive {false};
+@@ -306,6 +450,7 @@ void KisAsyncColorSamplerHelper::deactivate()
+ 
+ void KisAsyncColorSamplerHelper::startAction(const QPointF &docPoint, int radius, int blend)
+ {
++    m_d->sampleRadius = radius;
+     KisColorSamplerStrokeStrategy *strategy = new KisColorSamplerStrokeStrategy(radius, blend);
+     connect(strategy, &KisColorSamplerStrokeStrategy::sigColorUpdated,
+             this, &KisAsyncColorSamplerHelper::slotColorSamplingFinished);
+@@ -566,6 +711,26 @@ void KisAsyncColorSamplerHelper::slotAddSamplingJob(const QPointF &docPoint)
+         }
+     }
+ 
++    /**
++     * ps_tools patch (0022): Photoshop's "Sample: Current & Below" - the
++     * image without the layers above the current one (a mask: its layer).
++     * Set by the Color Sampler tool as the property "psSampleCurrentAndBelow".
++     */
++    if (m_d->sampleCurrentLayer && property("psSampleCurrentAndBelow").toBool()) {
++        KisNodeSP node = m_d->canvas->imageView()->currentNode();
++        while (node && !node->inherits("KisLayer")) node = node->parent();
++        if (node && node->parent()) {
++            const int r = qMax(1, m_d->sampleRadius);
++            const QRect rect(imagePoint.x() - r, imagePoint.y() - r, 2 * r + 1, 2 * r + 1);
++            KisPaintDeviceSP below = psSampleBelow::render(image, node, rect);
++            const KoColor currentColor =
++                m_d->canvas->resourceManager()->koColorResource(m_d->sampleResourceId);
++            m_d->strokesFacade()->addJob(m_d->strokeId,
++                new psSampleBelow::Data(below, imagePoint, currentColor));
++            return;
++        }
++    }
++
+     KisPaintDeviceSP device = m_d->sampleCurrentLayer ?
+         m_d->canvas->imageView()->currentNode()->colorSampleSourceDevice() :
+         image->projection();
+diff --git a/libs/ui/tool/kis_tool_utils.cpp b/libs/ui/tool/kis_tool_utils.cpp
+index e869212..811f0ac 100644
+--- a/libs/ui/tool/kis_tool_utils.cpp
++++ b/libs/ui/tool/kis_tool_utils.cpp
+@@ -203,10 +203,21 @@ namespace KisToolUtils {
+ 
+         // To prevent deleting same layer multiple times
+         KisLayerUtils::filterMergeableNodes(nodes);
++
++        /**
++         * ps_tools patch (0022): adjustment and fill layers have nothing to
++         * clear, like in Photoshop. Krita would clear their built-in
++         * selection: the adjustment would then do nothing (a copy of the image
++         * below). Their layer masks are cleared when selected explicitly.
++         */
++        const int requested = nodes.size() + masks.size();
++        for (int i = nodes.size() - 1; i >= 0; i--) {
++            if (nodes[i]->inherits("KisSelectionBasedLayer")) nodes.removeAt(i);
++        }
+         nodes.append(masks);
+ 
+         if (nodes.isEmpty()) {
+-            return false;
++            return requested > 0;       // handled: nothing to do
+         }
+ 
+         KisProcessingApplicator applicator(image, 0, KisProcessingApplicator::NONE,
+@@ -219,6 +230,10 @@ namespace KisToolUtils {
+                 if (node->inherits("KisMask") && !masks.contains(node)) {
+                     return;
+                 }
++                // ps_tools patch (0022): see above
++                if (node->inherits("KisSelectionBasedLayer")) {
++                    return;
++                }
+ 
+                 if(node->hasEditablePaintDevice()) {
+                     KUndo2Command *cmd =
+diff --git a/plugins/dockers/layerdocker/LayerBox.cpp b/plugins/dockers/layerdocker/LayerBox.cpp
+index e36c3fe..8492b00 100644
+--- a/plugins/dockers/layerdocker/LayerBox.cpp
++++ b/plugins/dockers/layerdocker/LayerBox.cpp
+@@ -724,6 +724,13 @@ void LayerBox::updateUI()
+                 /// the composite op works in the color space of the parent layer,
+                 /// not the active one.
+                 m_wdgLayerBox->cmbComposite->validate(compositeOp->colorSpace());
++                // ps_tools patch (0022): an adjustment layer's "Copy" is
++                // Photoshop's "Normal" (the adjusted image replaces the one
++                // below, mixed by the opacity)
++                if (activeNode->inherits("KisAdjustmentLayer") && compositeOp->id() == COMPOSITE_COPY) {
++                    const KoCompositeOp *normal = compositeOp->colorSpace()->compositeOp(COMPOSITE_OVER);
++                    if (normal) compositeOp = normal;
++                }
+                 slotSetCompositeOp(compositeOp);
+             } else {
+                 m_wdgLayerBox->cmbComposite->setEnabled(false);
+@@ -901,6 +908,11 @@ void LayerBox::slotCompositeOpChanged(int index)
+     if (!m_canvas) return;
+ 
+     QString compositeOp = m_wdgLayerBox->cmbComposite->selectedCompositeOp().id();
++    // ps_tools patch (0022): "Normal" on an adjustment layer is its "Copy"
++    KisNodeSP activeNode = m_nodeManager->activeNode();
++    if (activeNode && activeNode->inherits("KisAdjustmentLayer") && compositeOp == COMPOSITE_OVER) {
++        compositeOp = COMPOSITE_COPY;
++    }
+     m_nodeManager->nodeCompositeOpChanged(m_nodeManager->activeColorSpace()->compositeOp(compositeOp));
+ }
+ 
+diff --git a/plugins/dockers/layerdocker/NodeDelegate.cpp b/plugins/dockers/layerdocker/NodeDelegate.cpp
+index 89019fe..101527d 100644
+--- a/plugins/dockers/layerdocker/NodeDelegate.cpp
++++ b/plugins/dockers/layerdocker/NodeDelegate.cpp
+@@ -26,6 +26,11 @@
+ #include <QBitmap>
+ #include <QToolTip>
+ #include <QPolygonF>
++#include <QPainterPath>
++#include <QConicalGradient>
++#include <QLinearGradient>
++#include <QVariantMap>
++#include <QtMath>
+ 
+ #include <klocalizedstring.h>
+ #include "kis_node_view_color_scheme.h"
+@@ -140,17 +145,31 @@ void NodeDelegate::paint(QPainter *p, const QStyleOptionViewItem &o, const QMode
+             // ps_tools patch: clipped layers are drawn indented, with the
+             // clipping arrow in front; the layer mask is a second thumbnail
+             const QStyleOptionViewItem content = psContentOption(option, index);
++            // ps_tools patch (0022): a group has its expand arrow and a
++            // folder where layers have their thumbnail, an adjustment / fill
++            // layer an icon of its kind; no type icons before the name
++            const int kind = psRowKind(index);
+             psDrawClipArrow(p, option, index);
+-            drawThumbnail(p, content, index);
++            if (kind == 2) {
++                psDrawGroupSlot(p, content, index);
++            } else if (kind == 3) {
++                psDrawAdjustmentIcon(p, content, index);
++            } else {
++                drawThumbnail(p, content, index);
++            }
+             psDrawLayerMaskThumbnail(p, content, index);
+             psDrawTargetFrame(p, content, index);
+             p->setFont(content.font);
+             drawText(p, content, index); // BUG: Creating group moves things around (RTL-layout alignment)
+             p->setFont(option.font);
+             drawIcons(p, option, index);
+-            drawDecoration(p, content, index);
+-            drawExpandButton(p, content, index);
+-            drawAnimatedDecoration(p, content, index);
++            if (kind == 0) {
++                drawDecoration(p, content, index);
++                drawExpandButton(p, content, index);
++            }
++            if (kind != 2) {
++                drawAnimatedDecoration(p, content, index);
++            }
+ 
+             drawProgressBar(p, option, index);
+         }
+@@ -359,7 +378,8 @@ QRect NodeDelegate::textRect(const QStyleOptionViewItem &option, const QModelInd
+         minbearing = option.fontMetrics.minLeftBearing() + option.fontMetrics.minRightBearing();
+     }
+ 
+-    const QRect decoRect = decorationClickRect(option, index);
++    // ps_tools patch (0022): the name follows the thumbnails (see psTextStartRect)
++    const QRect decoRect = psRowKind(index) ? psTextStartRect(option, index) : decorationClickRect(option, index);
+     const QRect iconRect = iconsRect(option, index);
+ 
+     QRect rc = QRect((option.direction == Qt::RightToLeft) ? iconRect.topRight() : decoRect.topRight(),
+@@ -829,6 +849,20 @@ QRect NodeDelegate::decorationClickRect(const QStyleOptionViewItem &option, cons
+ {
+     KisNodeViewColorScheme scm;
+ 
++    // ps_tools patch (0022): a group's expand arrow is in the left part of
++    // its first slot; layers have no type icon (only the animation mark)
++    const int kind = psRowKind(index);
++    if (kind == 2) {
++        const QRect slot = thumbnailClickRect(option, index);
++        const int w = slot.width() * 2 / 5;
++        return option.direction == Qt::RightToLeft ?
++            QRect(slot.right() - w + 1, slot.top(), w, slot.height()) :
++            QRect(slot.left(), slot.top(), w, slot.height());
++    }
++    if (kind && !index.data(KisNodeModel::IsAnimatedRole).toBool()) {
++        return QRect();
++    }
++
+     QRect rc = scm.relDecorationRect();
+ 
+     // Move to current index
+@@ -1627,6 +1661,298 @@ void NodeDelegate::psDrawLayerMaskThumbnail(QPainter *p, const QStyleOptionViewI
+     }
+ }
+ 
++int NodeDelegate::psRowKind(const QModelIndex &index) const
++{
++    if (!index.isValid() || index.column() != NodeView::DEFAULT_COL) return 0;
++    return index.data(KisNodeModel::PsRowKindRole).toInt();
++}
++
++QRect NodeDelegate::psTextStartRect(const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    // where the name starts: after the thumbnail (or the group's slot) and
++    // the layer mask, and after the animation mark of an animated layer
++    const int kind = psRowKind(index);
++    if (kind != 2 && index.data(KisNodeModel::IsAnimatedRole).toBool()) {
++        return decorationClickRect(option, index);
++    }
++    const int thumbs = index.data(KisNodeModel::PsHasLayerMaskRole).toBool() ? 2 : 1;
++    const int x = option.direction == Qt::RightToLeft ?
++        option.rect.right() - thumbs * d->thumbnailGeometry.width() :
++        option.rect.left() + thumbs * d->thumbnailGeometry.width();
++    return QRect(x, option.rect.top(), 1, d->rowHeight);
++}
++
++void NodeDelegate::psDrawGroupSlot(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    KisNodeViewColorScheme scm;
++    const QRect slot = thumbnailClickRect(option, index);
++    const QRect arrowRect = decorationClickRect(option, index);
++    const bool enabled = option.state & QStyle::State_Enabled;
++
++    // the expand arrow (also for an empty group, like Photoshop)
++    {
++        const QString iconName = option.state & QStyle::State_Open ?
++            "arrow-down" : ((option.direction == Qt::RightToLeft) ? "arrow-left" : "arrow-right");
++        const int size = qMin(arrowRect.width(), scm.decorationSize());
++        const QPixmap pixmap = KisIconUtils::loadIcon(iconName).pixmap(size, enabled ? QIcon::Normal : QIcon::Disabled);
++        const QPoint topLeft(arrowRect.center().x() - size / 2, arrowRect.center().y() - size / 2);
++        p->drawPixmap(topLeft, pixmap);
++    }
++
++    // the folder
++    const QRect rest = option.direction == Qt::RightToLeft ?
++        QRect(slot.left(), slot.top(), slot.width() - arrowRect.width(), slot.height()) :
++        QRect(arrowRect.right() + 1, slot.top(), slot.width() - arrowRect.width(), slot.height());
++    const qreal w = qMin(rest.width() - 4, int(slot.height() * 0.62));
++    const qreal h = w * 0.78;
++    const QRectF body(rest.center().x() - w / 2.0, rest.center().y() - h / 2.0 + 1, w, h);
++
++    QColor line = option.palette.color(QPalette::Active,
++                                       (option.state & QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Text);
++    QColor fill = line;
++    fill.setAlpha(40);
++    if (!enabled) line.setAlpha(90);
++
++    QPainterPath path;
++    const qreal tab = w * 0.42;
++    path.moveTo(body.left(), body.top() + h * 0.18);
++    path.lineTo(body.left(), body.bottom());
++    path.lineTo(body.right(), body.bottom());
++    path.lineTo(body.right(), body.top() + h * 0.18);
++    path.lineTo(body.left() + tab + h * 0.12, body.top() + h * 0.18);
++    path.lineTo(body.left() + tab, body.top());
++    path.lineTo(body.left() + h * 0.1, body.top());
++    path.closeSubpath();
++
++    p->save();
++    p->setRenderHint(QPainter::Antialiasing, true);
++    p->setPen(QPen(line, 1.1));
++    p->setBrush(fill);
++    p->drawPath(path);
++    p->restore();
++}
++
++namespace {
++
++QString psAdjustmentKindOf(const QVariantMap &info)
++{
++    const QString kind = info.value("kind").toString();
++    if (!kind.isEmpty()) return kind;
++    const QString id = info.value("id").toString();
++    if (info.value("fill").toBool()) {
++        if (id == "color") return "solid_color";
++        if (id == "gradient") return "gradient";
++        if (id == "pattern") return "pattern";
++        return "fill";
++    }
++    static const QMap<QString, QString> byFilter = {
++        {"levels", "levels"}, {"perchannel", "curves"}, {"crosschannel", "curves"},
++        {"hsvadjustment", "hue_saturation"}, {"colorbalance", "color_balance"},
++        {"asc-cdl", "color_balance"}, {"desaturate", "black_white"}, {"invert", "invert"},
++        {"posterize", "posterize"}, {"threshold", "threshold"}, {"gradientmap", "gradient_map"},
++        {"pscolorlookup", "color_lookup"}, {"psselectivecolor", "selective_color"},
++        {"brightnesscontrast", "brightness_contrast"}, {"pscameraraw", "camera_raw"},
++        {"unsharp", "clarity"}, {"noise", "grain"},
++    };
++    return byFilter.value(id, QString());
++}
++
++/// Photoshop-like glyph of an adjustment / fill layer in \p r
++void psPaintAdjustmentGlyph(QPainter *p, const QRectF &r, const QString &kind, const QVariantMap &info)
++{
++    const QColor ink(55, 55, 55);
++    const QColor paper(232, 232, 232);
++    const qreal s = r.width();
++    auto P = [&r, s] (qreal x, qreal y) { return QPointF(r.left() + x * s, r.top() + y * s); };
++    auto R = [&r, s] (qreal x, qreal y, qreal w, qreal h) { return QRectF(r.left() + x * s, r.top() + y * s, w * s, h * s); };
++
++    if (kind == "solid_color") {
++        QColor c = info.value("color").value<QColor>();
++        if (!c.isValid()) c = Qt::gray;
++        p->fillRect(r, c);
++        return;
++    }
++
++    p->fillRect(r, paper);
++    p->setPen(QPen(ink, qMax(1.0, s / 16.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++    p->setBrush(Qt::NoBrush);
++
++    if (kind == "levels") {
++        const qreal hs[] = {0.25, 0.45, 0.62, 0.40, 0.55, 0.30, 0.18};
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        for (int i = 0; i < 7; i++) {
++            p->drawRect(R(0.14 + i * 0.105, 0.78 - hs[i], 0.08, hs[i]));
++        }
++        p->drawPolygon(QPolygonF() << P(0.14, 0.92) << P(0.22, 0.84) << P(0.30, 0.92));
++        p->drawPolygon(QPolygonF() << P(0.70, 0.92) << P(0.78, 0.84) << P(0.86, 0.92));
++    } else if (kind == "curves") {
++        QPen thin(ink, qMax(1.0, s / 32.0));
++        p->setPen(thin);
++        p->drawRect(R(0.15, 0.15, 0.70, 0.70));
++        p->drawLine(P(0.50, 0.15), P(0.50, 0.85));
++        p->drawLine(P(0.15, 0.50), P(0.85, 0.50));
++        QPainterPath c;
++        c.moveTo(P(0.15, 0.85));
++        c.cubicTo(P(0.50, 0.85), P(0.50, 0.15), P(0.85, 0.15));
++        p->setPen(QPen(ink, qMax(1.2, s / 12.0)));
++        p->drawPath(c);
++    } else if (kind == "brightness_contrast" || kind == "exposure") {
++        const QRectF c = R(0.30, 0.30, 0.40, 0.40);
++        p->drawEllipse(c);
++        p->setBrush(ink);
++        p->drawPie(c, 90 * 16, 180 * 16);
++        p->setBrush(Qt::NoBrush);
++        for (int i = 0; i < 8; i++) {
++            const qreal a = i * 3.14159265358979 / 4.0;
++            p->drawLine(P(0.5 + 0.29 * qCos(a), 0.5 + 0.29 * qSin(a)), P(0.5 + 0.40 * qCos(a), 0.5 + 0.40 * qSin(a)));
++        }
++        if (kind == "exposure") {
++            p->drawLine(P(0.06, 0.12), P(0.22, 0.12));
++            p->drawLine(P(0.14, 0.04), P(0.14, 0.20));
++        }
++    } else if (kind == "hue_saturation") {
++        QConicalGradient g(r.center(), 90);
++        const QColor hues[] = {Qt::red, Qt::magenta, Qt::blue, Qt::cyan, Qt::green, Qt::yellow, Qt::red};
++        for (int i = 0; i < 7; i++) g.setColorAt(i / 6.0, hues[i]);
++        p->setPen(Qt::NoPen);
++        p->setBrush(g);
++        p->drawEllipse(R(0.14, 0.14, 0.72, 0.72));
++        p->setBrush(paper);
++        p->drawEllipse(R(0.36, 0.36, 0.28, 0.28));
++    } else if (kind == "color_balance") {
++        p->drawLine(P(0.50, 0.20), P(0.50, 0.80));
++        p->drawLine(P(0.32, 0.80), P(0.68, 0.80));
++        p->drawLine(P(0.16, 0.30), P(0.84, 0.30));
++        p->setPen(Qt::NoPen);
++        p->setBrush(QColor(0, 170, 200));
++        p->drawPie(R(0.06, 0.30, 0.24, 0.24), 180 * 16, 180 * 16);
++        p->setBrush(QColor(210, 50, 50));
++        p->drawPie(R(0.70, 0.30, 0.24, 0.24), 180 * 16, 180 * 16);
++    } else if (kind == "black_white") {
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        p->drawPolygon(QPolygonF() << P(0.15, 0.15) << P(0.85, 0.15) << P(0.15, 0.85));
++        p->setPen(QPen(ink, qMax(1.0, s / 16.0)));
++        p->setBrush(Qt::NoBrush);
++        p->drawRect(R(0.15, 0.15, 0.70, 0.70));
++    } else if (kind == "photo_filter") {
++        QColor c = info.value("color").value<QColor>();
++        if (!c.isValid()) c = QColor(236, 138, 0);
++        p->drawRoundedRect(R(0.12, 0.28, 0.76, 0.52), s * 0.06, s * 0.06);
++        p->drawRect(R(0.32, 0.20, 0.20, 0.08));
++        p->setBrush(c);
++        p->drawEllipse(R(0.34, 0.37, 0.32, 0.32));
++    } else if (kind == "invert") {
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        p->drawRect(R(0.15, 0.15, 0.35, 0.70));
++        p->drawPie(R(0.30, 0.30, 0.40, 0.40), -90 * 16, 180 * 16);
++        p->setBrush(paper);
++        p->drawPie(R(0.30, 0.30, 0.40, 0.40), 90 * 16, 180 * 16);
++        p->setPen(QPen(ink, qMax(1.0, s / 16.0)));
++        p->setBrush(Qt::NoBrush);
++        p->drawRect(R(0.15, 0.15, 0.70, 0.70));
++    } else if (kind == "posterize") {
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        QPolygonF steps;
++        steps << P(0.15, 0.85) << P(0.15, 0.68) << P(0.33, 0.68) << P(0.33, 0.50) << P(0.50, 0.50)
++              << P(0.50, 0.33) << P(0.67, 0.33) << P(0.67, 0.15) << P(0.85, 0.15) << P(0.85, 0.85);
++        p->drawPolygon(steps);
++    } else if (kind == "threshold") {
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        p->drawRect(R(0.15, 0.15, 0.35, 0.70));
++        p->setPen(QPen(ink, qMax(1.0, s / 16.0)));
++        p->setBrush(Qt::NoBrush);
++        p->drawRect(R(0.15, 0.15, 0.70, 0.70));
++    } else if (kind == "gradient_map" || kind == "gradient") {
++        QLinearGradient g(P(0.15, 0.5), P(0.85, 0.5));
++        g.setColorAt(0, Qt::black);
++        g.setColorAt(1, Qt::white);
++        if (kind == "gradient_map") {
++            g.setColorAt(0.5, QColor(180, 60, 60));
++        }
++        p->setBrush(g);
++        p->drawRect(kind == "gradient" ? R(0.15, 0.15, 0.70, 0.70) : R(0.12, 0.36, 0.76, 0.28));
++    } else if (kind == "color_lookup") {
++        const QColor cells[] = {QColor(200, 70, 60), QColor(230, 170, 60), QColor(240, 230, 120),
++                                QColor(110, 180, 90), QColor(70, 150, 200), QColor(80, 90, 190),
++                                QColor(150, 90, 170), QColor(90, 90, 90), QColor(200, 200, 200)};
++        p->setPen(Qt::NoPen);
++        for (int i = 0; i < 9; i++) {
++            p->setBrush(cells[i]);
++            p->drawRect(R(0.15 + (i % 3) * 0.24, 0.15 + (i / 3) * 0.24, 0.21, 0.21));
++        }
++    } else if (kind == "selective_color") {
++        p->setPen(Qt::NoPen);
++        p->setCompositionMode(QPainter::CompositionMode_Multiply);
++        p->setBrush(QColor(0, 200, 230));
++        p->drawEllipse(R(0.14, 0.18, 0.44, 0.44));
++        p->setBrush(QColor(235, 0, 140));
++        p->drawEllipse(R(0.42, 0.18, 0.44, 0.44));
++        p->setBrush(QColor(255, 230, 0));
++        p->drawEllipse(R(0.28, 0.42, 0.44, 0.44));
++        p->setCompositionMode(QPainter::CompositionMode_SourceOver);
++    } else if (kind == "pattern") {
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        for (int y = 0; y < 4; y++) {
++            for (int x = 0; x < 4; x++) {
++                if ((x + y) % 2) p->drawRect(R(0.15 + x * 0.175, 0.15 + y * 0.175, 0.175, 0.175));
++            }
++        }
++    } else if (kind == "camera_raw") {
++        p->drawEllipse(R(0.18, 0.18, 0.64, 0.64));
++        for (int i = 0; i < 6; i++) {
++            const qreal a = i * 3.14159265358979 / 3.0;
++            p->drawLine(P(0.5 + 0.32 * qCos(a), 0.5 + 0.32 * qSin(a)),
++                        P(0.5 + 0.12 * qCos(a + 1.2), 0.5 + 0.12 * qSin(a + 1.2)));
++        }
++    } else if (kind == "clarity") {
++        p->drawPolygon(QPolygonF() << P(0.5, 0.15) << P(0.85, 0.80) << P(0.15, 0.80));
++    } else if (kind == "grain") {
++        p->setPen(Qt::NoPen);
++        p->setBrush(ink);
++        const qreal dots[][2] = {{0.2,0.25},{0.45,0.18},{0.7,0.3},{0.3,0.5},{0.58,0.48},{0.8,0.62},
++                                 {0.2,0.75},{0.48,0.72},{0.68,0.82},{0.38,0.32}};
++        for (const auto &d : dots) p->drawEllipse(P(d[0], d[1]), s * 0.04, s * 0.04);
++    } else {
++        // Photoshop's generic adjustment icon: a half black / half white circle
++        const QRectF c = R(0.18, 0.18, 0.64, 0.64);
++        p->setBrush(paper);
++        p->drawEllipse(c);
++        p->setBrush(ink);
++        p->drawPie(c, 90 * 16, 180 * 16);
++    }
++}
++
++} // namespace
++
++void NodeDelegate::psDrawAdjustmentIcon(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    KisNodeViewColorScheme scm;
++    QRect fitRect = kisGrowRect(thumbnailClickRect(option, index), -(scm.thumbnailMargin() + scm.border()));
++    const int side = qMin(fitRect.width(), fitRect.height());
++    const QRect square(fitRect.center().x() - side / 2, fitRect.center().y() - side / 2, side, side);
++
++    const QVariantMap info = index.data(KisNodeModel::PsAdjustmentRole).toMap();
++
++    const qreal oldOpacity = p->opacity();
++    if (!(option.state & QStyle::State_Enabled)) {
++        p->setOpacity(0.35);
++    }
++    p->save();
++    p->setRenderHint(QPainter::Antialiasing, true);
++    p->setClipRect(square);
++    psPaintAdjustmentGlyph(p, QRectF(square), psAdjustmentKindOf(info), info);
++    p->restore();
++    p->setOpacity(oldOpacity);
++
++    KritaUtils::renderExactRect(p, kisGrowRect(square, 1), scm.gridColor(option, d->view));
++}
++
+ void NodeDelegate::psDrawTargetFrame(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
+ {
+     // Photoshop frames whichever of the two thumbnails is being edited
+diff --git a/plugins/dockers/layerdocker/NodeDelegate.h b/plugins/dockers/layerdocker/NodeDelegate.h
+index d1d4e62..cbed52e 100644
+--- a/plugins/dockers/layerdocker/NodeDelegate.h
++++ b/plugins/dockers/layerdocker/NodeDelegate.h
+@@ -93,6 +93,11 @@ private:
+     void psDrawClipArrow(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
+     void psDrawLayerMaskThumbnail(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
+     void psDrawTargetFrame(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    // ps_tools patch (0022): rows laid out like Photoshop
++    int psRowKind(const QModelIndex &index) const;
++    QRect psTextStartRect(const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    void psDrawGroupSlot(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    void psDrawAdjustmentIcon(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
+ 
+ public Q_SLOTS:
+     void slotConfigChanged();
+diff --git a/plugins/extensions/pykrita/sip/krita/Node.sip b/plugins/extensions/pykrita/sip/krita/Node.sip
+index 3498348..6d364cc 100644
+--- a/plugins/extensions/pykrita/sip/krita/Node.sip
++++ b/plugins/extensions/pykrita/sip/krita/Node.sip
+@@ -64,6 +64,8 @@ public Q_SLOTS:
+     void setVisible(bool value);
+     void refresh();
+     QString psBlendIf() const;
++    QString psAdjustmentKind() const;
++    void setPsAdjustmentKind(const QString &kind);
+     void setPsBlendIf(const QString &text, bool undoable = false);
+     int psMaskDensity() const;
+     double psMaskFeather() const;
+diff --git a/plugins/impex/libkra/kis_kra_loader.cpp b/plugins/impex/libkra/kis_kra_loader.cpp
+index a7421f6..4390fbe 100644
+--- a/plugins/impex/libkra/kis_kra_loader.cpp
++++ b/plugins/impex/libkra/kis_kra_loader.cpp
+@@ -1058,6 +1058,11 @@ KisNodeSP KisKraLoader::loadNode(const QDomElement& element, KisImageSP image)
+     if (element.hasAttribute(psBlendIf::propertyName())) {
+         node->setNodeProperty(psBlendIf::propertyName(), element.attribute(psBlendIf::propertyName()));
+     }
++    // ps_tools patch (0022): the Photoshop kind of an adjustment / fill layer
++    if (element.hasAttribute(QStringLiteral("ps-adjustment-kind"))) {
++        node->setNodeProperty(QStringLiteral("ps-adjustment-kind"),
++                              element.attribute(QStringLiteral("ps-adjustment-kind")));
++    }
+     // ps_tools patch (0021): Density / Feather of a layer mask
+     if (element.hasAttribute(QStringLiteral("ps-mask-density"))) {
+         node->setNodeProperty(QStringLiteral("ps-mask-density"),
+diff --git a/plugins/impex/libkra/kis_kra_savexml_visitor.cpp b/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
+index 6175aad..59d36f0 100644
+--- a/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
++++ b/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
+@@ -410,6 +410,11 @@ void KisSaveXmlVisitor::saveLayer(QDomElement & el, const QString & layerType, c
+         if (!blendIf.isEmpty()) {
+             el.setAttribute(psBlendIf::propertyName(), blendIf);
+         }
++        // ps_tools patch (0022): the Photoshop kind of an adjustment / fill layer
++        const QString kind = layer->nodeProperties().stringProperty(QStringLiteral("ps-adjustment-kind"));
++        if (!kind.isEmpty()) {
++            el.setAttribute(QStringLiteral("ps-adjustment-kind"), kind);
++        }
+     }
+ 
+     Q_FOREACH (KisNodeSP node, m_selectedNodes) {
+diff --git a/plugins/tools/basictools/kis_tool_colorsampler.cc b/plugins/tools/basictools/kis_tool_colorsampler.cc
+index 027d827..f063eda 100644
+--- a/plugins/tools/basictools/kis_tool_colorsampler.cc
++++ b/plugins/tools/basictools/kis_tool_colorsampler.cc
+@@ -26,10 +26,33 @@
+ #include <dialogs/kis_dlg_preferences.h>
+ #include <QSignalBlocker>
+ 
++#include <QHBoxLayout>
++#include <QLabel>
++
+ namespace
+ {
+ // GUI ComboBox index constants
+ const int SAMPLE_MERGED = 0;
++const int SAMPLE_CURRENT_AND_BELOW = 2;     // ps_tools patch (0022), added in code
++
++// ps_tools patch (0022): Photoshop's Sample Size -> Krita's sampling radius
++// (radius r averages the pixels within r - 1 of the point)
++struct PsSampleSize { const char *text; int radius; };
++const PsSampleSize PS_SAMPLE_SIZES[] = {
++    {I18N_NOOP("Point Sample"), 1},
++    {I18N_NOOP("3 by 3 Average"), 2},
++    {I18N_NOOP("5 by 5 Average"), 3},
++    {I18N_NOOP("11 by 11 Average"), 6},
++    {I18N_NOOP("31 by 31 Average"), 16},
++    {I18N_NOOP("51 by 51 Average"), 26},
++    {I18N_NOOP("101 by 101 Average"), 51},
++};
++const int PS_SAMPLE_SIZE_COUNT = int(sizeof(PS_SAMPLE_SIZES) / sizeof(PS_SAMPLE_SIZES[0]));
++
++KConfigGroup psConfig()
++{
++    return KSharedConfig::openConfig()->group("KritaPS");
++}
+ }
+ 
+ KisToolColorSampler::KisToolColorSampler(KoCanvasBase *canvas)
+@@ -50,6 +73,7 @@ KisToolColorSampler::~KisToolColorSampler()
+     if (m_isActivated) {
+         m_config->save();
+     }
++    delete m_psBar;     // lives in the tool bar (ps_tools patch 0022)
+ }
+ 
+ void KisToolColorSampler::slotColorPickerRequestedCursor(const QCursor &cursor)
+@@ -129,6 +153,7 @@ void KisToolColorSampler::activate(const QSet<KoShape*> &shapes)
+ 
+     m_isActivated = true;
+     m_config->load();
++    m_sampleCurrentAndBelow = psConfig().readEntry("colorSamplerCurrentAndBelow", false);
+ 
+     updateOptionWidget();
+ 
+@@ -150,6 +175,8 @@ void KisToolColorSampler::beginPrimaryAction(KoPointerEvent *event)
+     bool useOtherColor = canvas()->resourceManager()->boolResource(KoCanvasResource::UsingOtherColor);
+     // if useOtherColor is true, apply to the other color than that configured in the tool options
+     m_helper.activate(!m_config->sampleMerged, m_config->toForegroundColor != useOtherColor);
++    // ps_tools patch (0022): read by KisAsyncColorSamplerHelper
++    m_helper.setProperty("psSampleCurrentAndBelow", sampleSource() == SAMPLE_CURRENT_AND_BELOW);
+     m_helper.startAction(event->point, m_config->radius, m_config->blend);
+     requestUpdateOutline(event->point, event);
+ 
+@@ -309,6 +336,11 @@ QWidget* KisToolColorSampler::createOptionWidget()
+             this,
+             &KisToolColorSampler::slotSetPreviewStyleConfigFromComboBox);
+ 
++    // ps_tools patch (0022): Photoshop's "Current & Below"
++    if (m_optionsWidget->cmbSources->count() == SAMPLE_CURRENT_AND_BELOW) {
++        m_optionsWidget->cmbSources->addItem(i18n("Sample Current & Below"));
++    }
++
+     // Initialize blend KisSliderSpinBox
+     m_optionsWidget->blend->setRange(0,100);
+     KisSpinBoxI18nHelper::setText(m_optionsWidget->blend,
+@@ -326,6 +358,8 @@ QWidget* KisToolColorSampler::createOptionWidget()
+             SLOT(slotChangeBlend(int)));
+     connect(m_optionsWidget->cmbSources, SIGNAL(currentIndexChanged(int)),
+             SLOT(slotSetColorSource(int)));
++    connect(m_optionsWidget->cmbPreviewStyle, QOverload<int>::of(&QComboBox::activated),
++            this, [this] (int) { updatePsOptionsBar(); });
+ 
+     m_tagFilterProxyModel = new KisTagFilterResourceProxyModel(ResourceType::Palettes, this);
+     m_optionsWidget->cmbPalette->setModel(m_tagFilterProxyModel);
+@@ -353,11 +387,12 @@ QWidget* KisToolColorSampler::createOptionWidget()
+ 
+ void KisToolColorSampler::updateOptionWidget()
+ {
++    updatePsOptionsBar();
+     if (!m_optionsWidget) return;
+ 
+     m_optionsWidget->cbNormaliseValues->setChecked(m_config->normaliseValues);
+     m_optionsWidget->cbUpdateCurrentColor->setChecked(m_config->updateColor);
+-    m_optionsWidget->cmbSources->setCurrentIndex(SAMPLE_MERGED + !m_config->sampleMerged);
++    m_optionsWidget->cmbSources->setCurrentIndex(sampleSource());
+     m_optionsWidget->cbPalette->setChecked(m_config->addColorToCurrentPalette);
+     m_optionsWidget->radius->setValue(m_config->radius);
+     m_optionsWidget->blend->setValue(m_config->blend);
+@@ -384,6 +419,7 @@ void KisToolColorSampler::slotSetAddPalette(bool state)
+ void KisToolColorSampler::slotChangeRadius(int value)
+ {
+     m_config->radius = value;
++    updatePsOptionsBar();
+ }
+ 
+ void KisToolColorSampler::slotChangeBlend(int value)
+@@ -393,7 +429,139 @@ void KisToolColorSampler::slotChangeBlend(int value)
+ 
+ void KisToolColorSampler::slotSetColorSource(int value)
+ {
+-    m_config->sampleMerged = value == SAMPLE_MERGED;
++    setSampleSource(value);
++}
++
++/*********************************************************************/
++/*            Photoshop's options bar (ps_tools patch 0022)          */
++/*********************************************************************/
++
++int KisToolColorSampler::sampleSource() const
++{
++    if (m_config->sampleMerged) return SAMPLE_MERGED;
++    return m_sampleCurrentAndBelow ? SAMPLE_CURRENT_AND_BELOW : 1;
++}
++
++void KisToolColorSampler::setSampleSource(int source)
++{
++    m_config->sampleMerged = source == SAMPLE_MERGED;
++    if (source != SAMPLE_MERGED) {
++        m_sampleCurrentAndBelow = source == SAMPLE_CURRENT_AND_BELOW;
++        psConfig().writeEntry("colorSamplerCurrentAndBelow", m_sampleCurrentAndBelow);
++    }
++    if (m_isActivated) {
++        m_config->save();
++    }
++    if (m_optionsWidget && m_optionsWidget->cmbSources->currentIndex() != source) {
++        QSignalBlocker b(m_optionsWidget->cmbSources);
++        m_optionsWidget->cmbSources->setCurrentIndex(source);
++    }
++    updatePsOptionsBar();
++}
++
++QWidget *KisToolColorSampler::psOptionsBar(QWidget *parent)
++{
++    if (m_psBar) return m_psBar;
++
++    m_psBar = new QWidget(parent);
++    m_psBar->setObjectName("psColorSamplerOptionsBar");
++    QHBoxLayout *l = new QHBoxLayout(m_psBar);
++    l->setContentsMargins(4, 0, 4, 0);
++    l->setSpacing(6);
++
++    l->addWidget(new QLabel(i18n("Sample Size:"), m_psBar));
++    m_psSize = new QComboBox(m_psBar);
++    for (int i = 0; i < PS_SAMPLE_SIZE_COUNT; i++) {
++        m_psSize->addItem(i18n(PS_SAMPLE_SIZES[i].text), PS_SAMPLE_SIZES[i].radius);
++    }
++    m_psSize->setToolTip(i18n("Averages the pixels around the sampled point"));
++    l->addWidget(m_psSize);
++
++    l->addSpacing(8);
++    l->addWidget(new QLabel(i18n("Sample:"), m_psBar));
++    m_psSource = new QComboBox(m_psBar);
++    // Photoshop's order; the data is the index of the Tool Options' combo
++    m_psSource->addItem(i18n("Current Layer"), 1);
++    m_psSource->addItem(i18n("Current & Below"), SAMPLE_CURRENT_AND_BELOW);
++    m_psSource->addItem(i18n("All Layers"), SAMPLE_MERGED);
++    l->addWidget(m_psSource);
++
++    l->addSpacing(8);
++    m_psRing = new QCheckBox(i18n("Show Sampling Ring"), m_psBar);
++    l->addWidget(m_psRing);
++
++    connect(m_psSize, QOverload<int>::of(&QComboBox::activated), this, &KisToolColorSampler::slotPsSampleSize);
++    connect(m_psSource, QOverload<int>::of(&QComboBox::activated), this, &KisToolColorSampler::slotPsSampleSource);
++    connect(m_psRing, &QCheckBox::toggled, this, &KisToolColorSampler::slotPsSamplingRing);
++    connect(KisConfigNotifier::instance(), &KisConfigNotifier::sigColorSamplerPreviewStyleChanged,
++            this, [this] () { updatePsOptionsBar(); });
++
++    updatePsOptionsBar();
++    return m_psBar;
++}
++
++void KisToolColorSampler::updatePsOptionsBar()
++{
++    if (!m_psBar) return;
++
++    {
++        QSignalBlocker b(m_psSize);
++        // a radius that is none of Photoshop's sizes gets its own entry
++        while (m_psSize->count() > PS_SAMPLE_SIZE_COUNT) {
++            m_psSize->removeItem(m_psSize->count() - 1);
++        }
++        int index = m_psSize->findData(m_config->radius);
++        if (index < 0) {
++            const int side = 2 * (m_config->radius - 1) + 1;
++            m_psSize->addItem(i18n("%1 by %1 Average (custom)", side), m_config->radius);
++            index = m_psSize->count() - 1;
++        }
++        m_psSize->setCurrentIndex(index);
++    }
++    {
++        QSignalBlocker b(m_psSource);
++        m_psSource->setCurrentIndex(m_psSource->findData(sampleSource()));
++    }
++    {
++        QSignalBlocker b(m_psRing);
++        m_psRing->setChecked(KisConfig(true).colorSamplerPreviewStyle() != KisConfig::ColorSamplerPreviewStyle::None);
++    }
++}
++
++void KisToolColorSampler::slotPsSampleSize(int index)
++{
++    const int radius = m_psSize->itemData(index).toInt();
++    if (radius <= 0) return;
++    m_config->radius = radius;
++    if (m_isActivated) {
++        m_config->save();
++    }
++    if (m_optionsWidget) {
++        QSignalBlocker b(m_optionsWidget->radius);
++        m_optionsWidget->radius->setValue(radius);
++    }
++}
++
++void KisToolColorSampler::slotPsSampleSource(int index)
++{
++    setSampleSource(m_psSource->itemData(index).toInt());
++}
++
++void KisToolColorSampler::slotPsSamplingRing(bool on)
++{
++    KisConfig cfg(false);
++    if (on) {
++        if (cfg.colorSamplerPreviewStyle() == KisConfig::ColorSamplerPreviewStyle::None) {
++            const int last = psConfig().readEntry("colorSamplerLastPreviewStyle",
++                                                  int(KisConfig::ColorSamplerPreviewStyle::Circle));
++            cfg.setColorSamplerPreviewStyle(KisConfig::ColorSamplerPreviewStyle(
++                qBound(int(KisConfig::ColorSamplerPreviewStyle::Circle), last,
++                       int(KisConfig::ColorSamplerPreviewStyle::Count) - 1)));
++        }
++    } else if (cfg.colorSamplerPreviewStyle() != KisConfig::ColorSamplerPreviewStyle::None) {
++        psConfig().writeEntry("colorSamplerLastPreviewStyle", int(cfg.colorSamplerPreviewStyle()));
++        cfg.setColorSamplerPreviewStyle(KisConfig::ColorSamplerPreviewStyle::None);
++    }
+ }
+ 
+ void KisToolColorSampler::slotChangePalette(int)
+diff --git a/plugins/tools/basictools/kis_tool_colorsampler.h b/plugins/tools/basictools/kis_tool_colorsampler.h
+index 371dbf5..396dc20 100644
+--- a/plugins/tools/basictools/kis_tool_colorsampler.h
++++ b/plugins/tools/basictools/kis_tool_colorsampler.h
+@@ -13,6 +13,9 @@
+ #include "KoToolFactoryBase.h"
+ #include "ui_wdgcolorsampler.h"
+ #include "kis_tool.h"
++#include <QPointer>
++#include <QComboBox>
++#include <QCheckBox>
+ #include <kis_icon.h>
+ #include <KoColorSet.h>
+ #include <QPainter>
+@@ -72,6 +75,14 @@ public:
+ 
+     void paint(QPainter &gc, const KoViewConverter &converter) override;
+ 
++    /**
++     * ps_tools patch (0022): Photoshop's options bar for this tool -
++     * Sample Size, Sample (Current Layer / Current & Below / All Layers),
++     * Show Sampling Ring. KisPaintopBox shows it in the tool bar while the
++     * tool is active (found by name, see KisPaintopBox::psUpdateToolOptionsBar).
++     */
++    Q_INVOKABLE QWidget *psOptionsBar(QWidget *parent);
++
+ protected:
+     void activate(const QSet<KoShape*> &) override;
+     void deactivate() override;
+@@ -96,9 +107,17 @@ private Q_SLOTS:
+     void slotSetPreviewStyleComboBoxFromConfig();
+     void slotSetPreviewStyleConfigFromComboBox();
+ 
++    // ps_tools patch (0022)
++    void slotPsSampleSize(int index);
++    void slotPsSampleSource(int index);
++    void slotPsSamplingRing(bool on);
++
+ private:
+     void displaySampledColor(const KoColor &color);
+     void updateOptionWidget();
++    void updatePsOptionsBar();
++    void setSampleSource(int source);       // 0 all layers, 1 current, 2 current & below
++    int sampleSource() const;
+ 
+     // Configuration
+     QScopedPointer<KisToolUtils::ColorSamplerConfig> m_config;
+@@ -114,6 +133,13 @@ private:
+ 
+     ColorSamplerOptionsWidget *m_optionsWidget {0};
+     KisTagFilterResourceProxyModel *m_tagFilterProxyModel {0};
++
++    // ps_tools patch (0022)
++    bool m_sampleCurrentAndBelow {false};
++    QPointer<QWidget> m_psBar;
++    QComboBox *m_psSize {0};
++    QComboBox *m_psSource {0};
++    QCheckBox *m_psRing {0};
+ };
+ 
+ class KisToolColorSamplerFactory : public KoToolFactoryBase

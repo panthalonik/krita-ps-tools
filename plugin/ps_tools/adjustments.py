@@ -248,7 +248,47 @@ def _save_store(doc, store):
                       QByteArray(data))
 
 
+def label(node, kind):
+    """Krita PS (engine 15): the Layers panel draws the icon of the
+    Photoshop kind (node property "ps-adjustment-kind", saved in .kra)."""
+    if core.engine_level() < 15 or not hasattr(node, "setPsAdjustmentKind"):
+        return
+    try:
+        node.setPsAdjustmentKind(kind)
+    except Exception:
+        pass
+
+
+_labelled_docs = set()
+
+
+def label_document(doc):
+    """Once per document: adjustment layers made before engine 15 get the
+    kind remembered in the document's annotation."""
+    if core.engine_level() < 15 or doc is None:
+        return
+    try:
+        key = core.node_key(doc.rootNode())
+    except Exception:
+        return
+    if key in _labelled_docs:
+        return
+    _labelled_docs.add(key)
+    store = _load_store(doc)
+    if not store:
+        return
+
+    def walk(parent):
+        for n in parent.childNodes():
+            entry = store.get(core.node_key(n))
+            if entry and hasattr(n, "psAdjustmentKind") and not n.psAdjustmentKind():
+                label(n, entry.get("kind", ""))
+            walk(n)
+    walk(doc.rootNode())
+
+
 def remember(doc, node, kind, params):
+    label(node, kind)
     store = _load_store(doc)
     store[core.node_key(node)] = {"kind": kind, "params": params}
     _save_store(doc, store)
