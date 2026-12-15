@@ -151,6 +151,7 @@ Wymaga Krita PS z poziomem silnika 16.
 
 - **Warstwa korekcyjna nie trzyma już kopii obrazu.** Dotąd każda korekcja w Kricie przechowywała w pamięci cały obraz spod siebie, już przefiltrowany (przy 6000×4000 ok. 96 MB na warstwę), a z maską — drugą kopię. Teraz korekcja działa jak w Photoshopie: jest liczona w chwili składania obrazu, na pikselach, które są pod nią. Dotyczy korekcji „piksel po pikselu”: Levels, Curves, Brightness/Contrast, Exposure, Hue/Saturation, Color Balance, Black & White, Invert, Posterize, Threshold, Gradient Map, Color Lookup, Selective Color, Camera Raw bez Clarity/Texture. Filtry, które patrzą na sąsiednie piksele (rozmycia, wyostrzanie, Camera Raw z Clarity), dalej trzymają kopię.
 - Maska, zaznaczenie wbudowane, krycie, tryb mieszania, Blend If i clipping działają jak wcześniej.
+- Korekcje kolorów (Levels, Curves, Hue/Saturation…) liczą się na zwykłym buforze pikseli, bez tymczasowych warstw Krity — tworzenie tymczasowych warstw dla każdego kawałka obrazu spowalniało rysowanie i blokowało interfejs.
 - Convert to Paint Layer, Merge Down, zapis do PSD (filtr bez odpowiednika w PS), Save Layer as Image i okno właściwości filtra Krity liczą piksele korekcji na żądanie.
 - **Próbkowanie kolorem z pędzla** (skrót próbkowania, np. Alt w profilu Photoshopa) bierze ustawienie Sample z pipety: Current Layer / Current & Below / All Layers. Sample Size był już wspólny.
 - Do porównań: zmienna środowiskowa `KRITA_PS_INPLACE=0` (albo `inPlaceAdjustmentLayers=false` w grupie `[KritaPS]` pliku kritarc) przywraca stary sposób.

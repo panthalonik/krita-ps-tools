@@ -139,8 +139,12 @@ def process_memory_mb():
                         ("PrivateUsage", ctypes.c_size_t)]
         pmc = PMC()
         pmc.cb = ctypes.sizeof(PMC)
-        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(),
-                                                    ctypes.byref(pmc), pmc.cb):
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        get_info = k32.K32GetProcessMemoryInfo
+        get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+        if get_info(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
             return round(pmc.PrivateUsage / 1048576.0)
     except Exception:
         pass

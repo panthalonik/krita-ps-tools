@@ -31,18 +31,127 @@ index 946d2c6..e819c5c 100644
  
          const QRect applyRect = originalUpdateRect & m_projection->extent();
 diff --git a/libs/image/kis_layer_projection_plane.cpp b/libs/image/kis_layer_projection_plane.cpp
-index 5c8d864..7e262c2 100644
+index 5c8d864..2374adb 100644
 --- a/libs/image/kis_layer_projection_plane.cpp
 +++ b/libs/image/kis_layer_projection_plane.cpp
-@@ -15,6 +15,7 @@
+@@ -15,8 +15,116 @@
  #include "kis_cached_paint_device.h"
  #include "kis_sequential_iterator.h"
  #include "kis_ps_blend_if.h"
 +#include "kis_ps_adjustment_inplace.h"
++#include "kis_global.h"
++#include <KoColorSpaceMaths.h>
++#include <KoColorTransformation.h>
++#include <KoColorSpaceRegistry.h>
++#include "filter/kis_color_transformation_configuration.h"
++#include "filter/kis_color_transformation_filter.h"
++#include "kis_effect_mask.h"
++#include "kis_adjustment_layer.h"
++#include "kis_fixed_paint_device.h"
  
  
++namespace {
++
++/**
++ * ps_tools patch (0023): the fast way of an in-place adjustment layer - no
++ * paint devices at all. The pixels under it are read into a plain buffer,
++ * transformed by the filter's colour transformation (Levels, Curves,
++ * Hue/Saturation...: KisColorTransformationFilter), and composited back
++ * with the layer's blending mode and opacity, weighted by its built-in
++ * selection and its layer masks (one mask buffer; a selection or mask that
++ * is fully white in the rect is skipped). Making temporary paint devices
++ * for every rect costs tile allocations (shared by all threads); this
++ * costs two buffers. Returns false when the layer needs the general way
++ * (other filters, a mask with Density / Feather, per-channel filtering).
++ */
++bool psApplyInPlaceFast(KisPainter *painter, KisAdjustmentLayer *layer, const QRect &rect)
++{
++    KisPaintDeviceSP dst = painter->device();
++    KisFilterConfigurationSP config = layer->filter();
++    if (!dst || !config || rect.isEmpty()) return false;
++
++    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
++    const KisColorTransformationFilter *transformationFilter =
++        dynamic_cast<const KisColorTransformationFilter*>(filter.data());
++    if (!transformationFilter) return false;
++
++    const QBitArray channelFlags = config->channelFlags();
++    if (!channelFlags.isEmpty() && channelFlags.count(true) != channelFlags.size()) return false;
++
++    const QList<KisEffectMaskSP> masks = layer->effectMasks();
++    Q_FOREACH (KisEffectMaskSP mask, masks) {
++        if (!mask->inherits("KisTransparencyMask")) return false;
++        const KoProperties &props = mask->nodeProperties();
++        if (props.intProperty(QStringLiteral("ps-mask-density"), 100) < 100) return false;
++        if (props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0) > 0.0) return false;
++        if (!mask->selection()) return false;
++    }
++
++    const KoColorSpace *cs = dst->colorSpace();
++    KoColorTransformation *transformation = 0;
++    QScopedPointer<KoColorTransformation> owned;
++    KisColorTransformationConfigurationSP cached(dynamic_cast<KisColorTransformationConfiguration*>(
++        const_cast<KisFilterConfiguration*>(config.data())));
++    if (cached) {
++        transformation = cached->colorTransformation(cs, transformationFilter);   // owned by the config
++    } else {
++        owned.reset(transformationFilter->createTransformation(cs, config));
++        transformation = owned.data();
++    }
++    if (!transformation) return false;
++
++    const int n = rect.width() * rect.height();
++
++    // the built-in selection and the masks, multiplied; none if all white
++    QVector<quint8> weight;
++    QVector<quint8> buffer;
++    auto multiply = [&] (KisPaintDeviceSP selectionDevice) {
++        if (!selectionDevice) return;
++        buffer.resize(n);
++        selectionDevice->readBytes(buffer.data(), rect);
++        const quint8 *b = buffer.constData();
++        int i = 0;
++        while (i < n && b[i] == MAX_SELECTED) i++;
++        if (i == n) return;                                   // all white
++        if (weight.isEmpty()) {
++            weight = buffer;
++        } else {
++            quint8 *w = weight.data();
++            for (int j = 0; j < n; j++) w[j] = UINT8_MULT(w[j], b[j]);
++        }
++    };
++    KisSelectionSP internal = layer->fetchComposedInternalSelection(rect);
++    if (internal) multiply(internal->projection());
++    Q_FOREACH (KisEffectMaskSP mask, masks) {
++        multiply(mask->selection()->projection());
++    }
++
++    KisFixedPaintDeviceSP adjusted = new KisFixedPaintDevice(cs);
++    adjusted->setRect(rect);
++    adjusted->lazyGrowBufferWithoutInitialization();
++    dst->readBytes(adjusted->data(), rect);
++    transformation->transform(adjusted->data(), adjusted->data(), n);
++
++    if (weight.isEmpty()) {
++        painter->bltFixed(rect.x(), rect.y(), adjusted, rect.x(), rect.y(), rect.width(), rect.height());
++    } else {
++        KisFixedPaintDeviceSP selection = new KisFixedPaintDevice(KoColorSpaceRegistry::instance()->alpha8());
++        selection->setRect(rect);
++        selection->lazyGrowBufferWithoutInitialization();
++        memcpy(selection->data(), weight.constData(), n);
++        painter->bltFixedWithFixedSelection(rect.x(), rect.y(), adjusted, selection,
++                                            rect.x(), rect.y(), rect.x(), rect.y(),
++                                            rect.width(), rect.height());
++    }
++    return true;
++}
++
++} // namespace
++
  struct KisLayerProjectionPlane::Private
-@@ -36,6 +37,18 @@ KisLayerProjectionPlane::~KisLayerProjectionPlane()
+ {
+     KisLayer *layer;
+@@ -36,6 +144,18 @@ KisLayerProjectionPlane::~KisLayerProjectionPlane()
  
  QRect KisLayerProjectionPlane::recalculate(const QRect& rect, KisNodeSP filthyNode, KisRenderPassFlags flags)
  {
@@ -61,7 +170,7 @@ index 5c8d864..7e262c2 100644
      return m_d->layer->updateProjection(rect, filthyNode, flags);
  }
  
-@@ -46,6 +59,23 @@ void KisLayerProjectionPlane::applyImpl(KisPainter *painter, const QRect &rect,
+@@ -46,6 +166,33 @@ void KisLayerProjectionPlane::applyImpl(KisPainter *painter, const QRect &rect,
  
      QRect needRect = rect;
  
@@ -74,6 +183,16 @@ index 5c8d864..7e262c2 100644
 +    QScopedPointer<KisCachedPaintDevice::Guard> inPlaceScratch;
 +    if (painter->device() && psInPlace::isInPlace(m_d->layer)) {
 +        KisAdjustmentLayer *adjustment = qobject_cast<KisAdjustmentLayer*>(m_d->layer);
++
++        psBlendIf::Settings blendIfSettings;
++        if (thresholdMode == KritaUtils::ThresholdNone && !painter->selection() &&
++            !psBlendIf::findSettings(m_d->layer, blendIfSettings)) {
++
++            painter->setChannelFlags(m_d->layer->projectionLeaf()->channelFlags());
++            painter->setCompositeOpId(m_d->layer->compositeOpId());
++            painter->setOpacityU8(m_d->layer->projectionLeaf()->opacity());
++            if (psApplyInPlaceFast(painter, adjustment, rect)) return;
++        }
 +        KisPaintDeviceSP below = painter->device();
 +        inPlacePixels.reset(new KisCachedPaintDevice::Guard(below, m_d->cachedDevice));
 +        inPlaceScratch.reset(new KisCachedPaintDevice::Guard(below, m_d->cachedDevice));
