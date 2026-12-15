@@ -72,7 +72,15 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       from a script (FilterLayer.setFilter, Node.setOpacity) (0018)
 ///  10 = + Camera Raw on the GPU (Direct3D 11 compute shaders, Windows;
 ///       ps_cameraraw_d3d11.h), the CPU when there is no GPU
-static const int PS_TOOLS_ENGINE_LEVEL = 10;
+///  11 = + the Photoshop Layers panel and layer commands in C++ (0019): the
+///       layer mask is a second thumbnail in its layer's row, clipping is
+///       drawn like Photoshop (arrow, underlined base), Alt+click between
+///       layers / Ctrl+Alt+G = Create / Release Clipping Mask, clipping
+///       follows moved and new layers in the same undo step, Ctrl+G groups
+///       whole clipping stacks; filters and adjustments work on masks (as
+///       grayscale), an image pasted into a mask keeps its gray levels, a
+///       mask on a "Copy" adjustment layer composites as Normal
+static const int PS_TOOLS_ENGINE_LEVEL = 11;
 
 namespace {
 void watchCameraRawGpuSetting();

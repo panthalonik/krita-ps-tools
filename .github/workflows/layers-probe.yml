@@ -1,0 +1,92 @@
+# Checks the Photoshop Layers panel and layer commands of Krita PS (engine
+# level 11, krita/patches/0019) in the real Krita window of a build of this
+# branch: folded layer masks, clicks on the mask thumbnail, Create / Release
+# Clipping Mask with Ctrl+Z, Alt+click between layers, clipping of new and
+# moved layers, Ctrl+G with clipping stacks, filters on masks, a layer turned
+# into a mask, a mask on an adjustment layer (.github/probe/layers).
+name: Layers probe
+
+on:
+  push:
+    branches: ['perf/**']
+    paths:
+      - '.github/probe/layers/**'
+      - '.github/workflows/layers-probe.yml'
+  workflow_run:
+    workflows: ['Build Krita PS for Windows']
+    types: [completed]
+    branches: ['perf/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  layers:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Get the build
+        id: krita
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force C:\probe | Out-Null
+          $run = '${{ github.event.workflow_run.id }}'
+          if (-not $run) {
+            $branch = '${{ github.ref_name }}'
+            $run = gh run list -w 'Build Krita PS for Windows' -b $branch -s success -L 1 --json databaseId -q '.[0].databaseId'
+          }
+          if (-not $run) { Write-Host 'no successful build of this branch yet'; "skip=1" >> $env:GITHUB_OUTPUT; exit 0 }
+          Write-Host "build run: $run"
+          gh run download $run -D C:\probe\art
+          $zip = Get-ChildItem -Recurse C:\probe\art -Filter 'krita-x64-*.zip' | Where-Object { $_.Name -notmatch '-dbg' } | Select-Object -First 1
+          if (-not $zip) { Write-Host 'no package in the build'; "skip=1" >> $env:GITHUB_OUTPUT; exit 0 }
+          7z x $zip.FullName -oC:\probe\k -y | Out-Null
+
+      - name: Run Krita with the probe
+        if: steps.krita.outputs.skip != '1'
+        shell: pwsh
+        run: |
+          $res = Join-Path $env:APPDATA 'krita'
+          $py = Join-Path $res 'pykrita'
+          New-Item -ItemType Directory -Force $py, (Join-Path $res 'actions') | Out-Null
+          Copy-Item -Recurse .github\probe\layers\layers_probe $py
+          Copy-Item .github\probe\layers\layers_probe.desktop $py
+          Copy-Item -Recurse plugin\ps_tools $py
+          Copy-Item plugin\ps_tools.desktop $py
+          Copy-Item plugin\ps_tools.action (Join-Path $res 'actions')
+          Set-Content (Join-Path $env:LOCALAPPDATA 'kritarc') "[python]`nenable_layers_probe=true`nenable_ps_tools=true`n"
+          $exe = Get-ChildItem -Recurse C:\probe\k -Filter 'krita.exe' | Select-Object -First 1
+          $env:PROBE_OUT = 'C:\probe\layers.json'
+          $p = Start-Process $exe.FullName -PassThru -RedirectStandardError C:\probe\krita.err -RedirectStandardOutput C:\probe\krita.out
+          if (-not $p.WaitForExit(900000)) { Write-Host 'Krita did not quit'; $p | Stop-Process -Force }
+          Write-Host '--- stderr (last lines)'
+          Get-Content C:\probe\krita.err -ErrorAction SilentlyContinue | Select-Object -Last 30
+          Write-Host '--- layers.json'
+          Get-Content C:\probe\layers.json -ErrorAction SilentlyContinue
+          if (-not (Test-Path C:\probe\layers.json)) { Write-Host 'FAIL: no results'; exit 1 }
+          $json = Get-Content C:\probe\layers.json -Raw | ConvertFrom-Json
+          $failed = @($json.checks.PSObject.Properties | Where-Object { -not $_.Value.ok } | ForEach-Object { $_.Name })
+          Write-Host "engine level: $($json.engine_level)"
+          Write-Host "checks: $(@($json.checks.PSObject.Properties).Count), failed: $($failed -join ', ')"
+          if ($json.errors.Count -gt 0) { Write-Host "errors: $($json.errors -join "`n")" }
+          if ($failed.Count -gt 0 -or $json.errors.Count -gt 0) { exit 1 }
+
+      - name: Upload results
+        if: always() && steps.krita.outputs.skip != '1'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: layers-probe
+          path: |
+            C:\probe\layers.json
+            C:\probe\krita.err
+          if-no-files-found: ignore

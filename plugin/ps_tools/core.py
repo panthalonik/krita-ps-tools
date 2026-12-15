@@ -265,7 +265,12 @@ def engine_level():
           Document.refreshProjection() needed); Document.isIdle(),
     8 = + setInheritAlpha() redraws; .kra / .psd open and save on all cores,
     9 = + GPU preview of a top adjustment layer while its settings change,
-    10 = + Camera Raw Filter on the GPU (Direct3D 11, Windows)."""
+    10 = + Camera Raw Filter on the GPU (Direct3D 11, Windows),
+    11 = + the Photoshop Layers panel and layer commands in C++: layer mask
+          as a second thumbnail, clipping arrows, Alt+click / Ctrl+Alt+G
+          clipping, clipping of moved / new layers, Ctrl+G with whole
+          clipping stacks, filters on masks, masks on "Copy" adjustment
+          layers (see native_layers())."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
@@ -280,6 +285,14 @@ def native_clipping():
     layer below it, the stack is composited on its own with the base's
     blending mode, and PSD files keep it. No hidden "(clip)" groups."""
     return engine_level() >= 3
+
+
+def native_layers():
+    """Krita PS: the Layers panel looks and behaves like Photoshop's in C++
+    (patches/0019) - the plugin's own docker look, its clipping watcher and
+    its mask fixes are not needed: no polling, every change is one undo
+    step of Krita's own command."""
+    return engine_level() >= 11
 
 
 def native_group_clipping():

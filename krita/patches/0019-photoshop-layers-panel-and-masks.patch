@@ -1,0 +1,1960 @@
+diff --git a/krita/krita.action b/krita/krita.action
+index 7ac62c1..51f8586 100644
+--- a/krita/krita.action
++++ b/krita/krita.action
+@@ -2803,13 +2803,13 @@
+     </Action>
+     <Action name="toggle_layer_inherit_alpha">
+       <icon>transparency-enabled</icon>
+-      <text>Toggle layer alpha &amp;inheritance</text>
++      <text>Create / Release &amp;Clipping Mask</text>
+       <whatsThis/>
+-      <toolTip>Toggle layer alpha inheritance</toolTip>
+-      <iconText>Toggle layer alpha inheritance</iconText>
++      <toolTip>Create / Release Clipping Mask</toolTip>
++      <iconText>Clipping Mask</iconText>
+       <activationFlags>1000</activationFlags>
+       <activationConditions>0</activationConditions>
+-      <shortcut/>
++      <shortcut>Ctrl+Alt+G</shortcut>
+       <isCheckable>false</isCheckable>
+       <statusTip/>
+     </Action>
+@@ -2929,7 +2929,7 @@
+       <iconText>Quick Ungroup</iconText>
+       <activationFlags>100000</activationFlags>
+       <activationConditions>0</activationConditions>
+-      <shortcut>Ctrl+Alt+G</shortcut>
++      <shortcut>Ctrl+Shift+G</shortcut>
+       <isCheckable>false</isCheckable>
+       <statusTip/>
+     </Action>
+@@ -2941,7 +2941,7 @@
+       <iconText>Quick Clipping Group</iconText>
+       <activationFlags>100000</activationFlags>
+       <activationConditions>0</activationConditions>
+-      <shortcut>Ctrl+Shift+G</shortcut>
++      <shortcut/>
+       <isCheckable>false</isCheckable>
+       <statusTip/>
+     </Action>
+diff --git a/libs/image/filter/kis_filter.cc b/libs/image/filter/kis_filter.cc
+index e0caf59..ad86235 100644
+--- a/libs/image/filter/kis_filter.cc
++++ b/libs/image/filter/kis_filter.cc
+@@ -18,6 +18,9 @@
+ #include "kis_types.h"
+ #include <kis_painter.h>
+ #include <KoUpdater.h>
++#include <KoColorSpaceRegistry.h>
++#include <KoColorModelStandardIds.h>
++#include "kis_sequential_iterator.h"
+ 
+ KisFilter::KisFilter(const KoID& _id, const KoID & category, const QString & entry)
+     : KisBaseProcessor(_id, category, entry),
+@@ -38,6 +41,123 @@ void KisFilter::process(KisPaintDeviceSP device,
+     process(device, device, KisSelectionSP(), applyRect, config, progressUpdater);
+ }
+ 
++namespace {
++
++/**
++ * ps_tools patch: masks (transparency, filter and selection masks, the
++ * global selection) are alpha-only devices. Photoshop treats a mask as an
++ * opaque grayscale image, so every filter and adjustment works on it -
++ * Levels, Curves, Invert, Threshold, Brightness/Contrast, blurs... Krita's
++ * colour adjustments have nothing to work on in an alpha-only colour space
++ * (KoAlphaColorSpace returns no transformation), so the mask is filtered
++ * as a grayscale copy: mask value -> gray, fully opaque.
++ */
++const KoColorSpace *grayFor(const KoColorSpace *alphaCs)
++{
++    const KoID depth = alphaCs->colorDepthId();
++    KoColorSpaceRegistry *reg = KoColorSpaceRegistry::instance();
++    if (depth == Integer8BitsColorDepthID) return reg->graya8();
++    if (depth == Integer16BitsColorDepthID) return reg->graya16();
++    const KoColorSpace *cs = reg->colorSpace(GrayAColorModelID.id(), depth.id(), QString());
++    return cs ? cs : reg->graya16();
++}
++
++template <typename T>
++void alphaToGrayT(const quint8 *src, quint8 *dst, int n, T opaque)
++{
++    const T *s = reinterpret_cast<const T *>(src);
++    T *d = reinterpret_cast<T *>(dst);
++    for (int i = 0; i < n; i++) {
++        d[2 * i] = s[i];
++        d[2 * i + 1] = opaque;
++    }
++}
++
++template <typename T>
++void grayToAlphaT(const quint8 *src, quint8 *dst, int n)
++{
++    const T *s = reinterpret_cast<const T *>(src);
++    T *d = reinterpret_cast<T *>(dst);
++    for (int i = 0; i < n; i++) {
++        d[i] = s[2 * i];
++    }
++}
++
++/// Same channel type in the alpha and the gray colour space (8, 16 bit int,
++/// 32 bit float): the values can be copied as they are.
++int sameChannelType(const KoColorSpace *alphaCs, const KoColorSpace *grayCs)
++{
++    if (alphaCs->colorDepthId() != grayCs->colorDepthId()) return 0;
++    const KoID depth = alphaCs->colorDepthId();
++    if (depth == Integer8BitsColorDepthID) return 8;
++    if (depth == Integer16BitsColorDepthID) return 16;
++    if (depth == Float32BitsColorDepthID) return 32;
++    return 0;
++}
++
++void alphaToGray(KisPaintDeviceSP alpha, KisPaintDeviceSP gray, const QRect &rect)
++{
++    const KoColorSpace *acs = alpha->colorSpace();
++    const KoColorSpace *gcs = gray->colorSpace();
++    const int type = sameChannelType(acs, gcs);
++    KisSequentialConstIterator a(alpha, rect);
++    KisSequentialIterator g(gray, rect);
++    QVector<float> channels(2);
++    int n = qMin(a.nConseqPixels(), g.nConseqPixels());
++    while (a.nextPixels(n) && g.nextPixels(n)) {
++        n = qMin(a.nConseqPixels(), g.nConseqPixels());
++        if (type == 8) {
++            alphaToGrayT<quint8>(a.rawDataConst(), g.rawData(), n, 0xFF);
++        } else if (type == 16) {
++            alphaToGrayT<quint16>(a.rawDataConst(), g.rawData(), n, 0xFFFF);
++        } else if (type == 32) {
++            alphaToGrayT<float>(a.rawDataConst(), g.rawData(), n, 1.0f);
++        } else {
++            const quint8 *ap = a.rawDataConst();
++            quint8 *gp = g.rawData();
++            for (int i = 0; i < n; i++) {
++                channels[0] = acs->opacityF(ap);
++                channels[1] = 1.0f;
++                gcs->fromNormalisedChannelsValue(gp, channels);
++                ap += acs->pixelSize();
++                gp += gcs->pixelSize();
++            }
++        }
++    }
++}
++
++void grayToAlpha(KisPaintDeviceSP gray, KisPaintDeviceSP alpha, const QRect &rect)
++{
++    const KoColorSpace *acs = alpha->colorSpace();
++    const KoColorSpace *gcs = gray->colorSpace();
++    const int type = sameChannelType(acs, gcs);
++    KisSequentialConstIterator g(gray, rect);
++    KisSequentialIterator a(alpha, rect);
++    QVector<float> channels(2);
++    int n = qMin(a.nConseqPixels(), g.nConseqPixels());
++    while (g.nextPixels(n) && a.nextPixels(n)) {
++        n = qMin(a.nConseqPixels(), g.nConseqPixels());
++        if (type == 8) {
++            grayToAlphaT<quint8>(g.rawDataConst(), a.rawData(), n);
++        } else if (type == 16) {
++            grayToAlphaT<quint16>(g.rawDataConst(), a.rawData(), n);
++        } else if (type == 32) {
++            grayToAlphaT<float>(g.rawDataConst(), a.rawData(), n);
++        } else {
++            const quint8 *gp = g.rawDataConst();
++            quint8 *ap = a.rawData();
++            for (int i = 0; i < n; i++) {
++                gcs->normalisedChannelsValue(gp, channels);
++                acs->setOpacity(ap, qreal(qBound(0.0f, channels[0], 1.0f)), 1);
++                ap += acs->pixelSize();
++                gp += gcs->pixelSize();
++            }
++        }
++    }
++}
++
++} // namespace
++
+ void KisFilter::process(const KisPaintDeviceSP src,
+                         KisPaintDeviceSP dst,
+                         KisSelectionSP selection,
+@@ -48,6 +168,44 @@ void KisFilter::process(const KisPaintDeviceSP src,
+     KIS_SAFE_ASSERT_RECOVER_NOOP(config->hasLocalResourcesSnapshot());
+ 
+     if (applyRect.isEmpty()) return;
++
++    // ps_tools patch: a mask is filtered as an opaque grayscale image (see above)
++    if (src->colorSpace()->colorModelId() == AlphaColorModelID &&
++        dst->colorSpace()->colorModelId() == AlphaColorModelID) {
++
++        const QRect needRect = neededRect(applyRect, config, src->defaultBounds()->currentLevelOfDetail());
++        const KoColorSpace *grayCs = grayFor(src->colorSpace());
++
++        KisPaintDeviceSP gray = new KisPaintDevice(grayCs);
++        gray->setDefaultBounds(src->defaultBounds());
++        gray->setX(src->x());
++        gray->setY(src->y());
++        // outside the mask's tiles: its default value (black / white)
++        {
++            QVector<float> channels(2);
++            channels[0] = src->colorSpace()->opacityF(src->defaultPixel().data());
++            channels[1] = 1.0f;
++            KoColor defaultPixel(grayCs);
++            grayCs->fromNormalisedChannelsValue(defaultPixel.data(), channels);
++            gray->setDefaultPixel(defaultPixel);
++        }
++        const QRect copyRect = needRect & src->extent();
++        if (!copyRect.isEmpty()) {
++            alphaToGray(src, gray, copyRect);
++        }
++
++        process(gray, gray, KisSelectionSP(), applyRect, config, progressUpdater);
++
++        KisPaintDeviceSP result = selection ? new KisPaintDevice(dst->colorSpace()) : dst;
++        if (selection) {
++            result->setDefaultBounds(dst->defaultBounds());
++        }
++        grayToAlpha(gray, result, applyRect);
++        if (selection) {
++            KisPainter::copyAreaOptimized(applyRect.topLeft(), result, dst, applyRect, selection);
++        }
++        return;
++    }
+     QRect needRect = neededRect(applyRect, config, src->defaultBounds()->currentLevelOfDetail());
+ 
+     KisPaintDeviceSP temporary;
+diff --git a/libs/image/kis_layer_projection_plane.cpp b/libs/image/kis_layer_projection_plane.cpp
+index ed34cc6..5c8d864 100644
+--- a/libs/image/kis_layer_projection_plane.cpp
++++ b/libs/image/kis_layer_projection_plane.cpp
+@@ -46,9 +46,28 @@ void KisLayerProjectionPlane::applyImpl(KisPainter *painter, const QRect &rect,
+ 
+     QRect needRect = rect;
+ 
+-    if (m_d->layer->compositeOpId() != COMPOSITE_COPY &&
+-        m_d->layer->compositeOpId() != COMPOSITE_DESTINATION_IN  &&
+-        m_d->layer->compositeOpId() != COMPOSITE_DESTINATION_ATOP) {
++    /**
++     * ps_tools patch: an adjustment layer composites with "Copy" (its
++     * pixels already are the filtered image below it). A transparency mask
++     * on it makes its pixels transparent, and "Copy" would then punch a hole
++     * through the whole image. Photoshop's mask on an adjustment layer only
++     * limits where the adjustment shows, which is what "Normal" does here.
++     * Only the compositing changes - the layer keeps its blending mode.
++     */
++    QString compositeOpId = m_d->layer->compositeOpId();
++    if (compositeOpId == COMPOSITE_COPY && m_d->layer->inherits("KisAdjustmentLayer")) {
++        for (KisNodeSP child = m_d->layer->firstChild(); child; child = child->nextSibling()) {
++            if (child->visible() && child->inherits("KisTransparencyMask") &&
++                !psBlendIf::isSettingsMask(child.data())) {
++                compositeOpId = COMPOSITE_OVER;
++                break;
++            }
++        }
++    }
++
++    if (compositeOpId != COMPOSITE_COPY &&
++        compositeOpId != COMPOSITE_DESTINATION_IN  &&
++        compositeOpId != COMPOSITE_DESTINATION_ATOP) {
+ 
+         needRect &= device->extent();
+     }
+@@ -87,7 +106,7 @@ void KisLayerProjectionPlane::applyImpl(KisPainter *painter, const QRect &rect,
+     }
+ 
+     painter->setChannelFlags(channelFlags);
+-    painter->setCompositeOpId(m_d->layer->compositeOpId());
++    painter->setCompositeOpId(compositeOpId);
+     painter->setOpacityU8(m_d->layer->projectionLeaf()->opacity());
+     painter->bitBlt(needRect.topLeft(), device, needRect);
+ }
+diff --git a/libs/image/kis_ps_layers.h b/libs/image/kis_ps_layers.h
+new file mode 100644
+index 0000000..906176e
+--- /dev/null
++++ b/libs/image/kis_ps_layers.h
+@@ -0,0 +1,238 @@
++/*
++ *  Photoshop layer habits (ps_tools patch).
++ *
++ *  Shared by the engine, the layer commands (KisNodeManager, KisLayerManager,
++ *  KisNodeJugglerCompressed) and the Layers docker:
++ *
++ *   - the "layer mask" of a layer: Photoshop has one per layer. In Krita PS
++ *     it is the topmost transparency mask of the layer that is not a Blend If
++ *     settings mask. The Layers docker shows it as a second thumbnail in the
++ *     layer's row instead of a row of its own;
++ *   - the place of a layer in a clipping stack (base / clipped);
++ *   - what Photoshop does with clipping when layers are moved or created:
++ *       * a layer dropped inside a clipping stack is clipped,
++ *       * a clipped layer moved out of its stack is released (one moved
++ *         together with its base stays clipped),
++ *       * a new layer made inside a stack, or while a clipped layer is
++ *         active, is clipped too.
++ *     Those changes are commands in the same undo step as the move / the
++ *     new layer.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef KIS_PS_LAYERS_H
++#define KIS_PS_LAYERS_H
++
++#include <QHash>
++#include <QList>
++
++#include <kundo2command.h>
++
++#include "kis_types.h"
++#include "kis_node.h"
++#include "kis_layer.h"
++#include "kis_ps_blend_if.h"
++#include "kis_ps_clipping.h"
++#include "kis_layer_properties_icons.h"
++#include "kis_command_utils.h"
++#include "commands/kis_node_property_list_command.h"
++
++namespace psLayers {
++
++/// Photoshop's layer mask of `layer` (null when it has none).
++inline KisNodeSP layerMask(const KisNode *layer)
++{
++    if (!layer || !layer->inherits("KisLayer")) return KisNodeSP();
++    for (KisNodeSP c = layer->lastChild(); c; c = c->prevSibling()) {
++        if (c->inherits("KisTransparencyMask") && !psBlendIf::isSettingsMask(c.data())) {
++            return c;
++        }
++    }
++    return KisNodeSP();
++}
++
++/// True for the node that is the layer mask of its parent.
++inline bool isLayerMask(const KisNode *node)
++{
++    if (!node || !node->inherits("KisTransparencyMask")) return false;
++    KisNodeSP parent = node->parent();
++    return parent && layerMask(parent.data()).data() == node;
++}
++
++/// Rows the Layers docker does not show: the layer mask (a thumbnail in the
++/// layer's row) and Blend If settings masks (settings, not pixels).
++inline bool isFoldedIntoLayer(const KisNode *node)
++{
++    return isLayerMask(node) || psBlendIf::isSettingsMask(node);
++}
++
++enum ClipKind {
++    NotInStack = 0,
++    StackBase = 1,
++    ClippedLayer = 2
++};
++
++/// Where the layer is in a clipping stack (as the engine composites it).
++inline int clipKind(const KisNode *node)
++{
++    if (!node || !node->inherits("KisLayer") || !node->parent()) return NotInStack;
++    if (psClip::clipFlag(node)) {
++        return psClip::isClipped(node) ? ClippedLayer : NotInStack;
++    }
++    KisNodeSP up = psClip::layerAbove(node);
++    return (up && psClip::clipFlag(up.data())) ? StackBase : NotInStack;
++}
++
++/// [base, clipped...] bottom to top for a member of a stack, else [node].
++inline KisNodeList stackOf(KisNodeSP node)
++{
++    KisNodeList result;
++    if (!node) return result;
++    KisNodeSP base = clipKind(node.data()) == ClippedLayer ? psClip::baseOf(node.data())
++                   : clipKind(node.data()) == StackBase ? node : KisNodeSP();
++    if (!base) {
++        result << node;
++        return result;
++    }
++    result << base;
++    for (KisNodeSP s = psClip::layerAbove(base.data()); s && psClip::clipFlag(s.data());
++         s = psClip::layerAbove(s.data())) {
++        result << s;
++    }
++    return result;
++}
++
++/// The clipped layers from `node` up to the top of its stack (Photoshop's
++/// Release Clipping Mask releases all of them).
++inline KisNodeList clippedFromHereUp(KisNodeSP node)
++{
++    KisNodeList result;
++    for (KisNodeSP s = node; s && psClip::clipFlag(s.data()); s = psClip::layerAbove(s.data())) {
++        result << s;
++    }
++    return result;
++}
++
++/// A command switching the clipping flag of a layer (undoable).
++inline KUndo2Command *clipCommand(KisNodeSP node, bool on)
++{
++    KisBaseNode::PropertyList props = node->sectionModelProperties();
++    KisLayerPropertiesIcons::setNodeProperty(&props, KisLayerPropertiesIcons::inheritAlpha, on);
++    return new KisNodePropertyListCommand(node, props);
++}
++
++/// Should a new layer, inserted into `parent` right above `aboveThis`,
++/// be clipped? (It goes into a stack, or above a clipped layer.)
++inline bool newLayerShouldClip(KisNodeSP parent, KisNodeSP aboveThis)
++{
++    if (!parent) return false;
++    KisNodeSP below = aboveThis;
++    while (below && !below->inherits("KisLayer")) below = below->prevSibling();
++    if (!below) return false;                       // at the bottom: nothing to clip to
++    KisNodeSP up = aboveThis ? aboveThis->nextSibling() : parent->firstChild();
++    while (up && !up->inherits("KisLayer")) up = up->nextSibling();
++    return psClip::clipFlag(below.data()) || (up && psClip::clipFlag(up.data()));
++}
++
++/**
++ * Photoshop's clipping rules for moved layers. snapshot() runs right before
++ * the move, makeCommand() right after it (both inside the stroke of the
++ * move, so they see the real layer stack), and the clipping changes are
++ * part of the move's undo step.
++ */
++struct MoveClipRules
++{
++    struct Place {
++        KisNodeSP parent;
++        KisNodeSP below;
++        KisNodeSP above;
++    };
++
++    explicit MoveClipRules(const KisNodeList &_nodes) : nodes(_nodes) {}
++
++    static Place placeOf(KisNodeSP node)
++    {
++        Place p;
++        p.parent = node->parent();
++        p.below = psClip::layerBelow(node.data());
++        p.above = psClip::layerAbove(node.data());
++        return p;
++    }
++
++    void snapshot()
++    {
++        before.clear();
++        Q_FOREACH (KisNodeSP node, nodes) {
++            if (node && node->parent() && node->inherits("KisLayer")) {
++                before.insert(node.data(), placeOf(node));
++            }
++        }
++    }
++
++    KUndo2Command *makeCommand()
++    {
++        KisCommandUtils::CompositeCommand *result = nullptr;
++        Q_FOREACH (KisNodeSP node, nodes) {
++            auto it = before.constFind(node.data());
++            if (it == before.constEnd() || !node->parent()) continue;
++            const Place old = *it;
++            const Place now = placeOf(node);
++            const bool moved = old.parent != now.parent ||
++                (old.below != now.below && old.above != now.above);
++            if (!moved) continue;
++
++            const bool clipped = psClip::clipFlag(node.data());
++            const KisNodeSP up = now.above;
++            const KisNodeSP dn = now.below;
++            bool change = false;
++            if (!clipped && up && psClip::clipFlag(up.data()) && dn && old.above != up) {
++                change = true;                      // dropped inside a stack
++            } else if (clipped &&
++                       (!dn || !(psClip::clipFlag(dn.data()) || (up && psClip::clipFlag(up.data())))) &&
++                       !(dn && old.below == dn)) {
++                change = true;                      // dragged out of its stack
++            }
++            if (!change) continue;
++            if (!result) result = new KisCommandUtils::CompositeCommand();
++            KUndo2Command *cmd = clipCommand(node, !clipped);
++            cmd->redo();
++            result->addCommand(cmd);
++        }
++        if (result) {
++            // the children were already applied above (the layer stack after
++            // each change decides the next one); undo / redo go through the
++            // composite from now on
++            return new AlreadyDone(result);
++        }
++        return nullptr;
++    }
++
++    /// Wraps a command whose first redo() already happened.
++    class AlreadyDone : public KUndo2Command
++    {
++    public:
++        explicit AlreadyDone(KUndo2Command *cmd) : m_cmd(cmd) {}
++        ~AlreadyDone() override { delete m_cmd; }
++        void redo() override
++        {
++            if (m_first) {
++                m_first = false;
++                return;
++            }
++            m_cmd->redo();
++        }
++        void undo() override { m_cmd->undo(); }
++    private:
++        KUndo2Command *m_cmd;
++        bool m_first = true;
++    };
++
++    KisNodeList nodes;
++    QHash<KisNode *, Place> before;
++};
++
++typedef QSharedPointer<MoveClipRules> MoveClipRulesSP;
++
++} // namespace psLayers
++
++#endif
+diff --git a/libs/pigment/KoColorConversionAlphaTransformation.cpp b/libs/pigment/KoColorConversionAlphaTransformation.cpp
+index 9e8ab7d..6f9096b 100644
+--- a/libs/pigment/KoColorConversionAlphaTransformation.cpp
++++ b/libs/pigment/KoColorConversionAlphaTransformation.cpp
+@@ -33,13 +33,17 @@ public:
+         quint16 data[4];
+         const qint32 pixelSize = dstColorSpace()->pixelSize();
+ 
+-        data[1] = UINT16_MAX / 2;   // a
+-        data[2] = UINT16_MAX / 2;   // b
++        /**
++         * ps_tools patch: a mask value becomes the same gray level
++         * (gamma-encoded RGB, like Photoshop shows a mask), not a Lab
++         * lightness: 128 in a mask is 128,128,128, and back again.
++         */
+         data[3] = UINT16_MAX;       // A
+ 
+         while (nPixels > 0) {
+-            data[0] = KoColorSpaceMaths<alpha_channel_type, quint16>::scaleToA(*srcPtr); // L
+-            dstColorSpace()->fromLabA16((quint8*)data, dst, 1);
++            const quint16 v = KoColorSpaceMaths<alpha_channel_type, quint16>::scaleToA(*srcPtr);
++            data[0] = data[1] = data[2] = v;    // B G R
++            dstColorSpace()->fromRgbA16((quint8*)data, dst, 1);
+ 
+             srcPtr++;
+             dst += pixelSize;
+@@ -181,9 +185,17 @@ public:
+         quint16 data[4];
+         qint32 pixelSize = srcColorSpace()->pixelSize();
+ 
++        /**
++         * ps_tools patch: like Photoshop, an image pasted into a mask (or a
++         * layer turned into a mask) gives the gray level of each pixel -
++         * luma of the gamma-encoded RGB, so a gray of 128 stays 128 in the
++         * mask (Lab lightness made it about 137) - times its alpha.
++         */
+         while (nPixels > 0) {
+-            srcColorSpace()->toLabA16(src, (quint8*)data, 1);
+-            *dstPtr = KoColorSpaceMaths<quint16, alpha_channel_type>::scaleToA(UINT16_MULT(data[0], data[3])); // L * A
++            srcColorSpace()->toRgbA16(src, (quint8*)data, 1);       // B G R A
++            const quint32 luma = (quint32(data[2]) * 19595u + quint32(data[1]) * 38470u +
++                                  quint32(data[0]) * 7471u + 32768u) >> 16;
++            *dstPtr = KoColorSpaceMaths<quint16, alpha_channel_type>::scaleToA(UINT16_MULT(quint16(qMin(luma, 65535u)), data[3]));
+ 
+             src += pixelSize;
+             dstPtr ++;
+diff --git a/libs/ui/kis_layer_manager.cc b/libs/ui/kis_layer_manager.cc
+index 078e686..483a2a7 100644
+--- a/libs/ui/kis_layer_manager.cc
++++ b/libs/ui/kis_layer_manager.cc
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "kis_layer_manager.h"
++#include "kis_ps_layers.h"
+ 
+ #include <QRect>
+ #include <QApplication>
+@@ -632,6 +633,19 @@ void KisLayerManager::adjustLayerPosition(KisNodeSP node, KisNodeSP activeNode,
+     parent = activeNode;
+     above = parent->lastChild();
+ 
++    /**
++     * ps_tools patch: like Photoshop, a new layer made while a group is
++     * selected goes right above the group, not inside it.
++     */
++    if (node->inherits("KisLayer") && activeNode->inherits("KisGroupLayer") &&
++        activeNode->parent() && activeNode->parent()->allowAsChild(node) &&
++        activeNode->parent()->isEditable(false)) {
++
++        above = activeNode;
++        parent = activeNode->parent();
++        return;
++    }
++
+     if (parent->inherits("KisGroupLayer") && parent->collapsed()) {
+         above = parent;
+         parent = parent->parent();
+@@ -677,6 +691,17 @@ void KisLayerManager::addLayerCommon(KisNodeSP activeNode, KisNodeSP layer, bool
+     const bool parentForceUpdate = group && !group->projectionIsValid();
+     updateImage |= parentForceUpdate;
+ 
++    /**
++     * ps_tools patch: like Photoshop, a new layer made inside a clipping
++     * stack (or while a clipped layer is active) is clipped too. The layer
++     * is not in the image yet, so this is part of adding it (one undo step).
++     */
++    if (KisLayer *newLayer = qobject_cast<KisLayer*>(layer.data())) {
++        if (!newLayer->alphaChannelDisabled() && psLayers::newLayerShouldClip(parent, above)) {
++            newLayer->disableAlphaChannel(true);
++        }
++    }
++
+     m_commandsAdapter->addNodeAsync(layer, parent, above, updateImage, updateImage, applicator);
+ }
+ 
+diff --git a/libs/ui/kis_node_filter_proxy_model.cpp b/libs/ui/kis_node_filter_proxy_model.cpp
+index 6e70f78..4812f14 100644
+--- a/libs/ui/kis_node_filter_proxy_model.cpp
++++ b/libs/ui/kis_node_filter_proxy_model.cpp
+@@ -7,6 +7,7 @@
+ #include "kis_node_filter_proxy_model.h"
+ 
+ #include <QSet>
++#include <functional>
+ #include <boost/optional.hpp>
+ 
+ #include "kis_node.h"
+@@ -16,13 +17,15 @@
+ #include "kis_signal_auto_connection.h"
+ 
+ #include "kis_image.h"
++#include "kis_ps_layers.h"
+ 
+ 
+ struct KisNodeFilterProxyModel::Private
+ {
+     Private()
+         : nodeModel(0),
+-          activeNodeCompressor(1000, KisSignalCompressor::FIRST_INACTIVE)
++          activeNodeCompressor(1000, KisSignalCompressor::FIRST_INACTIVE),
++          foldedCompressor(50, KisSignalCompressor::POSTPONE)
+     {}
+ 
+     KisNodeModel *nodeModel;
+@@ -34,6 +37,12 @@ struct KisNodeFilterProxyModel::Private
+     bool isUpdatingFilter = false;
+     KisSignalAutoConnectionsStore modelConnections;
+ 
++    // ps_tools patch: rows folded into their layer's row (layer masks,
++    // Blend If settings masks) at the last check
++    KisSignalCompressor foldedCompressor;
++    QSet<KisNode*> folded;
++    QSet<KisNode*> collectFolded() const;
++
+     bool checkIndexAllowedRecursively(QModelIndex srcIndex);
+ };
+ 
+@@ -42,6 +51,7 @@ KisNodeFilterProxyModel::KisNodeFilterProxyModel(QObject *parent)
+       m_d(new Private)
+ {
+     connect(&m_d->activeNodeCompressor, SIGNAL(timeout()), SLOT(slotUpdateCurrentNodeFilter()), Qt::QueuedConnection);
++    connect(&m_d->foldedCompressor, SIGNAL(timeout()), SLOT(slotCheckFoldedRows()), Qt::QueuedConnection);
+ }
+ 
+ KisNodeFilterProxyModel::~KisNodeFilterProxyModel()
+@@ -54,8 +64,57 @@ void KisNodeFilterProxyModel::setNodeModel(KisNodeModel *model)
+     m_d->modelConnections.addConnection(model, SIGNAL(sigBeforeBeginRemoveRows(const QModelIndex &, int, int)),
+                                         this, SLOT(slotBeforeBeginRemoveRows(const QModelIndex &, int, int)));
+ 
++    // ps_tools patch: which mask is "the" layer mask can change when masks
++    // are added, removed, moved or renamed
++    m_d->modelConnections.addConnection(model, SIGNAL(rowsInserted(QModelIndex,int,int)),
++                                        this, SLOT(slotScheduleFoldedCheck()));
++    m_d->modelConnections.addConnection(model, SIGNAL(rowsRemoved(QModelIndex,int,int)),
++                                        this, SLOT(slotScheduleFoldedCheck()));
++    m_d->modelConnections.addConnection(model, SIGNAL(rowsMoved(QModelIndex,int,int,QModelIndex,int)),
++                                        this, SLOT(slotScheduleFoldedCheck()));
++    m_d->modelConnections.addConnection(model, SIGNAL(modelReset()),
++                                        this, SLOT(slotScheduleFoldedCheck()));
++    m_d->modelConnections.addConnection(model, SIGNAL(dataChanged(QModelIndex,QModelIndex,QVector<int>)),
++                                        this, SLOT(slotScheduleFoldedCheck()));
++
+     m_d->nodeModel = model;
+     setSourceModel(model);
++    m_d->folded.clear();
++}
++
++QSet<KisNode*> KisNodeFilterProxyModel::Private::collectFolded() const
++{
++    QSet<KisNode*> result;
++    if (!nodeModel || !nodeModel->hasDummiesFacade()) return result;
++
++    std::function<void(KisNodeSP)> walk = [&](KisNodeSP node) {
++        for (KisNodeSP c = node->firstChild(); c; c = c->nextSibling()) {
++            if (psLayers::isFoldedIntoLayer(c.data())) result.insert(c.data());
++            walk(c);
++        }
++    };
++    const int rows = nodeModel->rowCount(QModelIndex());
++    for (int r = 0; r < rows; r++) {
++        KisNodeSP node = nodeModel->nodeFromIndex(nodeModel->index(r, 0, QModelIndex()));
++        if (node) walk(node);
++    }
++    return result;
++}
++
++void KisNodeFilterProxyModel::slotScheduleFoldedCheck()
++{
++    m_d->foldedCompressor.start();
++}
++
++void KisNodeFilterProxyModel::slotCheckFoldedRows()
++{
++    const QSet<KisNode*> folded = m_d->collectFolded();
++    if (folded == m_d->folded) return;
++    m_d->folded = folded;
++
++    m_d->isUpdatingFilter = true;
++    invalidateFilter();
++    m_d->isUpdatingFilter = false;
+ }
+ 
+ bool KisNodeFilterProxyModel::setData(const QModelIndex &index, const QVariant &value, int role)
+@@ -108,6 +167,12 @@ bool KisNodeFilterProxyModel::filterAcceptsRow(int source_row, const QModelIndex
+ 
+     KisNodeSP node = m_d->nodeModel->nodeFromIndex(index);
+ 
++    // ps_tools patch: the layer mask is a thumbnail in its layer's row,
++    // Blend If settings masks are no rows at all
++    if (node && psLayers::isFoldedIntoLayer(node.data())) {
++        return false;
++    }
++
+     return !node ||
+         (m_d->acceptedColorLabels.isEmpty() && !m_d->activeTextFilter) ||
+         m_d->checkIndexAllowedRecursively(index);
+@@ -125,6 +190,11 @@ QModelIndex KisNodeFilterProxyModel::indexFromNode(KisNodeSP node) const
+ {
+     KIS_ASSERT_RECOVER(m_d->nodeModel) { return QModelIndex(); }
+ 
++    // ps_tools patch: a folded mask is shown in its layer's row
++    if (node && node->parent() && psLayers::isFoldedIntoLayer(node.data())) {
++        node = node->parent();
++    }
++
+     QModelIndex srcIndex = m_d->nodeModel->indexFromNode(node);
+     return mapFromSource(srcIndex);
+ }
+diff --git a/libs/ui/kis_node_filter_proxy_model.h b/libs/ui/kis_node_filter_proxy_model.h
+index 087f96a..74ecb64 100644
+--- a/libs/ui/kis_node_filter_proxy_model.h
++++ b/libs/ui/kis_node_filter_proxy_model.h
+@@ -46,6 +46,8 @@ public Q_SLOTS:
+ private Q_SLOTS:
+     void slotUpdateCurrentNodeFilter();
+     void slotBeforeBeginRemoveRows(const QModelIndex &parent, int start, int end);
++    void slotScheduleFoldedCheck();
++    void slotCheckFoldedRows();
+ 
+ private:
+     struct Private;
+diff --git a/libs/ui/kis_node_juggler_compressed.cpp b/libs/ui/kis_node_juggler_compressed.cpp
+index b4aede4..99014e2 100644
+--- a/libs/ui/kis_node_juggler_compressed.cpp
++++ b/libs/ui/kis_node_juggler_compressed.cpp
+@@ -14,6 +14,7 @@
+ #include "kis_global.h"
+ #include "kis_image.h"
+ #include "kis_processing_applicator.h"
++#include "kis_ps_layers.h"
+ #include "commands/kis_image_layer_move_command.h"
+ #include "commands/kis_image_layer_add_command.h"
+ #include "kis_signal_compressor.h"
+@@ -742,15 +743,43 @@ bool KisNodeJugglerCompressed::canMergeAction(const KUndo2MagicString &actionNam
+     return actionName == m_d->actionName;
+ }
+ 
++/**
++ * ps_tools patch: Photoshop clipping rules for moved layers (see
++ * kis_ps_layers.h) - the layer stack is looked at right before and right
++ * after the move, inside the stroke, and the clipping changes join the
++ * move's undo step.
++ */
++void KisNodeJugglerCompressed::applyMoveWithClipRules(KUndo2Command *move, const KisNodeList &nodes)
++{
++    psLayers::MoveClipRulesSP rules(new psLayers::MoveClipRules(nodes));
++
++    m_d->applicator->applyCommand(
++        new KisCommandUtils::LambdaCommand(
++            [rules] () {
++                rules->snapshot();
++                return nullptr;
++            }),
++        KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++
++    m_d->applicator->applyCommand(move, KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++
++    m_d->applicator->applyCommand(
++        new KisCommandUtils::LambdaCommand(
++            [rules] () {
++                return rules->makeCommand();
++            }),
++        KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++}
++
+ void KisNodeJugglerCompressed::lowerNode(const KisNodeList &nodes)
+ {
+     KisNodeSP activeNode = m_d->nodeManager ? m_d->nodeManager->activeNode() : 0;
+ 
+-    m_d->applicator->applyCommand(
++    applyMoveWithClipRules(
+         new LowerRaiseLayer(m_d->updateData,
+                             m_d->image,
+                             nodes, activeNode, true),
+-                KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++        nodes);
+ 
+ }
+ 
+@@ -758,11 +787,11 @@ void KisNodeJugglerCompressed::raiseNode(const KisNodeList &nodes)
+ {
+     KisNodeSP activeNode = m_d->nodeManager ? m_d->nodeManager->activeNode() : 0;
+ 
+-    m_d->applicator->applyCommand(
++    applyMoveWithClipRules(
+         new LowerRaiseLayer(m_d->updateData,
+                             m_d->image,
+                             nodes, activeNode, false),
+-                KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++        nodes);
+ }
+ 
+ void KisNodeJugglerCompressed::removeNode(const KisNodeList &nodes)
+@@ -808,14 +837,14 @@ void KisNodeJugglerCompressed::moveNode(const KisNodeList &nodes, KisNodeSP dstP
+ {
+     KisNodeSP activeNode = m_d->nodeManager ? m_d->nodeManager->activeNode() : 0;
+ 
+-    m_d->applicator->applyCommand(
++    applyMoveWithClipRules(
+         new DuplicateLayers(m_d->updateData,
+                             m_d->image,
+                             nodes,
+                             dstParent, dstAbove,
+                             activeNode,
+                             DuplicateLayers::MOVE),
+-                KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++        nodes);
+ }
+ 
+ void KisNodeJugglerCompressed::addNode(const KisNodeList &nodes, KisNodeSP dstParent, KisNodeSP dstAbove)
+diff --git a/libs/ui/kis_node_juggler_compressed.h b/libs/ui/kis_node_juggler_compressed.h
+index 81ac301..4858323 100644
+--- a/libs/ui/kis_node_juggler_compressed.h
++++ b/libs/ui/kis_node_juggler_compressed.h
+@@ -54,6 +54,7 @@ Q_SIGNALS:
+ 
+ private:
+     void cleanup();
++    void applyMoveWithClipRules(KUndo2Command *move, const KisNodeList &nodes);
+ 
+ private:
+     struct Private;
+diff --git a/libs/ui/kis_node_manager.cpp b/libs/ui/kis_node_manager.cpp
+index adfec85..570d9d8 100644
+--- a/libs/ui/kis_node_manager.cpp
++++ b/libs/ui/kis_node_manager.cpp
+@@ -81,6 +81,9 @@
+ #include <libs/image/kis_layer_properties_icons.h>
+ #include <libs/image/commands/kis_node_property_list_command.h>
+ #include <KisSynchronizedConnection.h>
++#include "kis_ps_layers.h"
++#include "KisNodeRefreshStrokeStrategy.h"
++#include "kis_transparency_mask.h"
+ 
+ struct KisNodeManager::Private {
+     Private(KisNodeManager *_q, KisViewManager *v)
+@@ -1544,22 +1547,82 @@ void KisNodeManager::toggleAlphaLock()
+ 
+ void KisNodeManager::toggleInheritAlpha()
+ {
+-    KisNodeList nodes = this->selectedNodes();
++    /**
++     * ps_tools patch: Photoshop's Create / Release Clipping Mask
++     * (Ctrl+Alt+G). With a layer mask targeted it acts on its layer.
++     */
+     KisNodeSP active = activeNode();
+-    if (nodes.isEmpty() || !active) return;
++    if (active && active->inherits("KisMask")) {
++        active = active->parent();
++    }
++    if (!active || !active->inherits("KisLayer") || !active->parent()) return;
+ 
+-    auto layer = qobject_cast<KisLayer*>(active.data());
+-    if (!layer) {
+-        return;
++    KisNodeList nodes;
++    Q_FOREACH (KisNodeSP node, selectedNodes()) {
++        if (node->inherits("KisMask")) node = node->parent();
++        if (node && node->inherits("KisLayer") && node->parent() && !nodes.contains(node)) {
++            nodes << node;
++        }
+     }
++    // a selection that does not hold the active layer (e.g. it was made
++    // active from a script) is not what the user means
++    if (!nodes.contains(active)) nodes = KisNodeList() << active;
+ 
+-    bool isAlphaDisabled = layer->alphaChannelDisabled();
+-    for (auto &node : nodes) {
+-        auto layer = qobject_cast<KisLayer*>(node.data());
+-        if (layer) {
+-            KisLayerPropertiesIcons::setNodePropertyAutoUndo(node, KisLayerPropertiesIcons::inheritAlpha, !isAlphaDisabled, m_d->view->image());
++    psToggleClipping(active, nodes);
++}
++
++void KisNodeManager::psToggleClipping(KisNodeSP layer, KisNodeList nodes)
++{
++    if (!layer || !layer->inherits("KisLayer") || !layer->parent() || !m_d->view) return;
++    KisImageSP image = m_d->view->image();
++    if (!image) return;
++    if (!nodes.contains(layer)) nodes << layer;
++    nodes = KisLayerUtils::sortMergeableNodes(image->root(), nodes);
++
++    const bool release = psClip::clipFlag(layer.data());
++    KisNodeList changed;
++
++    if (release) {
++        // Photoshop releases the layer and every clipped layer above it
++        Q_FOREACH (KisNodeSP node, nodes) {
++            if (!psClip::clipFlag(node.data())) continue;
++            Q_FOREACH (KisNodeSP n, psLayers::clippedFromHereUp(node)) {
++                if (!changed.contains(n)) changed << n;
++            }
++        }
++    } else {
++        if (!psClip::layerBelow(layer.data())) {
++            m_d->view->showFloatingMessage(
++                i18n("There is no layer below this one to clip it to."), QIcon());
++            return;
++        }
++        Q_FOREACH (KisNodeSP node, nodes) {
++            if (!psClip::clipFlag(node.data()) && psClip::layerBelow(node.data())) {
++                changed << node;
++            }
+         }
+     }
++    if (changed.isEmpty()) return;
++
++    KisCommandUtils::CompositeCommand *cmd = new KisCommandUtils::CompositeCommand();
++    cmd->setText(release ? kundo2_i18n("Release Clipping Mask") : kundo2_i18n("Create Clipping Mask"));
++    Q_FOREACH (KisNodeSP node, changed) {
++        cmd->addCommand(psLayers::clipCommand(node, !release));
++    }
++
++    // a refresh stroke (patches/0016): Instant Preview, whole frames, no
++    // blocking of the GUI; one undo step for all the layers
++    if (!KisNodeRefreshStrokeStrategy::requestCommand(image, changed.first(), cmd, true)) {
++        image->undoAdapter()->addCommand(cmd);
++    }
++}
++
++void KisNodeManager::psActivateLayerMask(KisNodeSP layer)
++{
++    KisNodeSP mask = psLayers::layerMask(layer.data());
++    if (mask) {
++        slotNonUiActivatedNode(mask);
++    }
+ }
+ 
+ void KisNodeManager::colorOverlayMaskProperties(KisNodeSP node)
+@@ -1662,6 +1725,24 @@ bool KisNodeManager::createQuickGroupImpl(KisNodeJugglerCompressed *juggler,
+     nodes2 = KisLayerUtils::sortMergeableNodes(image->root(), selectedNodes());
+     KisLayerUtils::filterMergeableNodes(nodes2);
+ 
++    /**
++     * ps_tools patch: like Photoshop, grouping a layer of a clipping stack
++     * groups the whole stack (base and clipped layers), so the stack does
++     * not fall apart.
++     */
++    {
++        KisNodeList widened;
++        Q_FOREACH (KisNodeSP node, nodes2) {
++            Q_FOREACH (KisNodeSP member, psLayers::stackOf(node)) {
++                if (!widened.contains(member)) widened << member;
++            }
++        }
++        if (widened.size() != nodes2.size()) {
++            nodes2 = KisLayerUtils::sortMergeableNodes(image->root(), widened);
++            KisLayerUtils::filterMergeableNodes(nodes2);
++        }
++    }
++
+     if (nodes2.size() == 0) return false;
+ 
+     if (KisLayerUtils::checkIsChildOf(active, nodes2)) {
+diff --git a/libs/ui/kis_node_manager.h b/libs/ui/kis_node_manager.h
+index a2fe8b6..1be276b 100644
+--- a/libs/ui/kis_node_manager.h
++++ b/libs/ui/kis_node_manager.h
+@@ -234,6 +234,11 @@ public Q_SLOTS:
+     void toggleVisibility();
+     void toggleAlphaLock();
+     void toggleInheritAlpha();
++    /// ps_tools patch: Photoshop's Create / Release Clipping Mask on
++    /// \p layer (and the other layers of \p nodes), one undo step
++    void psToggleClipping(KisNodeSP layer, KisNodeList nodes = KisNodeList());
++    /// ps_tools patch: makes the layer mask of \p layer the active node
++    void psActivateLayerMask(KisNodeSP layer);
+ 
+     /** Open a dialog to change layer's fast color overlay mask properties. */
+     void colorOverlayMaskProperties(KisNodeSP node);
+diff --git a/libs/ui/kis_node_model.cpp b/libs/ui/kis_node_model.cpp
+index 4b5cb99..23118d3 100644
+--- a/libs/ui/kis_node_model.cpp
++++ b/libs/ui/kis_node_model.cpp
+@@ -5,6 +5,7 @@
+  *  SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "kis_node_model.h"
++#include "kis_ps_layers.h"
+ 
+ #include <iostream>
+ 
+@@ -233,6 +234,14 @@ void KisNodeModel::slotLayerThumbnailUpdated(KisNodeSP node)
+     if (!index.isValid()) return;
+ 
+     Q_EMIT dataChanged(index, index);
++
++    // ps_tools patch: a layer mask is drawn in its layer's row
++    if (psLayers::isLayerMask(node.data())) {
++        QModelIndex parentIndex = indexFromNode(node->parent());
++        if (parentIndex.isValid()) {
++            Q_EMIT dataChanged(parentIndex, parentIndex);
++        }
++    }
+ }
+ 
+ KisModelIndexConverterBase * KisNodeModel::indexConverter() const
+@@ -440,6 +449,24 @@ void KisNodeModel::processUpdateQueue()
+     Q_FOREACH (KisNodeDummy *dummy, m_d->updateQueue) {
+         QModelIndex index = m_d->indexConverter->indexFromDummy(dummy);
+         addChangedIndex(index, &indexes);
++
++        /**
++         * ps_tools patch: the row of a layer shows its mask, and its place
++         * in a clipping stack depends on its neighbours - repaint the
++         * layer's row for a changed mask, and the neighbours of a changed
++         * layer (e.g. clipping switched on).
++         */
++        KisNodeSP node = dummy->node();
++        if (!index.isValid() || !node || !node->parent()) continue;
++        if (psLayers::isFoldedIntoLayer(node.data())) {
++            if (index.parent().isValid()) indexes.insert(index.parent());
++        } else if (node->inherits("KisLayer")) {
++            const QModelIndex parent = index.parent();
++            const int rows = rowCount(parent);
++            for (int r = qMax(0, index.row() - 1); r <= qMin(rows - 1, index.row() + 1); r++) {
++                indexes.insert(this->index(r, 0, parent));
++            }
++        }
+     }
+ 
+     Q_FOREACH (const QModelIndex &index, indexes) {
+@@ -533,7 +560,29 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
+ 
+     KisNodeSP node = nodeFromIndex(index);
+ 
++    // ps_tools patch: the thumbnail of the layer mask (second thumbnail)
++    if (role >= PsBeginLayerMaskThumbnailRole) {
++        KisNodeSP mask = psLayers::layerMask(node.data());
++        if (!mask || !belongsToIsolatedGroup(mask) || !mask->graphListener()) return QVariant();
++        const int maxSize = role - PsBeginLayerMaskThumbnailRole;
++        if (maxSize == m_d->thumbnalCache.maxSize()) {
++            return m_d->thumbnalCache.thumbnail(mask);
++        }
++        return mask->createPreferredThumbnail(maxSize, maxSize, Qt::KeepAspectRatio);
++    }
++
+     switch (role) {
++    case PsClipKindRole: return psLayers::clipKind(node.data());
++    case PsHasLayerMaskRole: return bool(psLayers::layerMask(node.data()));
++    case PsLayerMaskVisibleRole: {
++        KisNodeSP mask = psLayers::layerMask(node.data());
++        return mask && mask->visible();
++    }
++    case PsLayerMaskActiveRole: {
++        KisNodeSP mask = psLayers::layerMask(node.data());
++        return mask && m_d->activeNodeIndex.isValid() &&
++            m_d->activeNodeIndex == indexFromNode(mask);
++    }
+     case Qt::DisplayRole: return node->name();
+     case Qt::DecorationRole: return node->icon();
+     case Qt::EditRole: return node->name();
+@@ -546,7 +595,7 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
+         if (shownDropReason(node) != KisProjectionLeaf::NodeAvailable) {
+             baseFont.setStrikeOut(true);
+         }
+-        if (m_d->activeNodeIndex == index) {
++        if (m_d->activeNodeIndex == index || data(index, PsLayerMaskActiveRole).toBool()) {
+             baseFont.setBold(true);
+         }
+         return baseFont;
+@@ -558,7 +607,9 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
+         return proxy ? proxy->percentage() : -1;
+     }
+     case KisNodeModel::ActiveRole: {
+-        return m_d->activeNodeIndex == index;
++        // ps_tools patch: the row of a layer whose mask is active is the
++        // current row too (the mask has no row of its own)
++        return m_d->activeNodeIndex == index || data(index, PsLayerMaskActiveRole).toBool();
+     }
+     case KisNodeModel::ShouldGrayOutRole: {
+         return !node->visible(true);
+@@ -697,6 +748,59 @@ bool KisNodeModel::setData(const QModelIndex &index, const QVariant &value, int
+         return true;
+     }
+ 
++    // ps_tools patch: the Photoshop Layers panel (see kis_ps_layers.h)
++    if (role >= PsLayerMaskActivateRole && role <= PsToggleClipRole) {
++        if (!m_d->dummiesFacade || !index.isValid() || !m_d->nodeManager) return false;
++
++        KisNodeSP node = nodeFromIndex(index);
++        if (!node) return false;
++        KisNodeSP mask = psLayers::layerMask(node.data());
++        const QModelIndex row0 = index.siblingAtColumn(0);
++
++        auto activate = [&](KisNodeSP target) {
++            m_d->activeNodeIndex = indexFromNode(target);
++            if (m_d->nodeSelectionAdapter) {
++                m_d->nodeSelectionAdapter->setActiveNode(target);
++            }
++            // the operations of the Layers docker (delete, duplicate...) act
++            // on the selected nodes: the mask while it is being edited
++            m_d->nodeManager->slotSetSelectedNodes(KisNodeList() << target);
++            Q_EMIT dataChanged(row0, index.siblingAtColumn(m_d->dummyColumns));
++        };
++
++        switch (role) {
++        case PsLayerMaskActivateRole:
++            if (!mask) return false;
++            activate(mask);
++            return true;
++        case PsActivateLayerRole:
++            activate(node);
++            return true;
++        case PsLayerMaskViewRole:
++            if (!mask) return false;
++            activate(mask);
++            Q_EMIT toggleIsolateActiveNode();
++            return true;
++        case PsLayerMaskToggleRole: {
++            if (!mask) return false;
++            KisBaseNode::PropertyList props = mask->sectionModelProperties();
++            KisLayerPropertiesIcons::setNodeProperty(&props, KisLayerPropertiesIcons::visible, !mask->visible());
++            m_d->nodeManager->trySetNodeProperties(mask, m_d->image, props);
++            Q_EMIT dataChanged(row0, index.siblingAtColumn(m_d->dummyColumns));
++            return true;
++        }
++        case PsLayerMaskSelectOpaqueRole:
++            if (!mask || !m_d->selectionActionsAdapter) return false;
++            m_d->selectionActionsAdapter->selectOpaqueOnNode(mask, SelectionAction(value.toInt()));
++            return true;
++        case PsToggleClipRole:
++            m_d->nodeManager->psToggleClipping(node);
++            return true;
++        default:
++            return false;
++        }
++    }
++
+     if (role == KisNodeModel::ActiveRole || role == KisNodeModel::AlternateActiveRole) {
+         QModelIndex parentIndex;
+         if (!index.isValid() && m_d->parentOfRemovedNode && m_d->dummiesFacade && m_d->indexConverter) {
+@@ -723,6 +827,24 @@ bool KisNodeModel::setData(const QModelIndex &index, const QVariant &value, int
+             return true;
+         }
+ 
++        /**
++         * ps_tools patch: like Photoshop, selecting the row of a layer whose
++         * mask is being edited keeps editing the mask (a click on the layer
++         * thumbnail switches to the layer, see PsActivateLayerRole).
++         */
++        if (role == KisNodeModel::ActiveRole && value.toBool() && activatedNode &&
++            m_d->nodeSelectionAdapter) {
++
++            KisNodeSP mask = psLayers::layerMask(activatedNode.data());
++            if (mask && m_d->nodeSelectionAdapter->activeNode() == mask) {
++                m_d->activeNodeIndex = indexFromNode(mask);
++                if (index.isValid()) {
++                    Q_EMIT dataChanged(index.siblingAtColumn(0), index.siblingAtColumn(m_d->dummyColumns));
++                }
++                return true;
++            }
++        }
++
+         m_d->activeNodeIndex = newActiveNode;
+ 
+         if (m_d->nodeSelectionAdapter) {
+@@ -790,6 +912,15 @@ bool KisNodeModel::setData(const QModelIndex &index, const QVariant &value, int
+     return result;
+ }
+ 
++QMimeData *KisNodeModel::psLayerMaskMimeData(const QModelIndex &index, bool forceCopy) const
++{
++    if (!m_d->dummiesFacade || !index.isValid()) return nullptr;
++    KisNodeSP node = nodeFromIndex(index);
++    KisNodeSP mask = psLayers::layerMask(node.data());
++    if (!mask) return nullptr;
++    return new KisMimeData(KisNodeList() << mask, m_d->image, forceCopy);
++}
++
+ Qt::DropActions KisNodeModel::supportedDragActions() const
+ {
+     return Qt::CopyAction | Qt::MoveAction;
+diff --git a/libs/ui/kis_node_model.h b/libs/ui/kis_node_model.h
+index e918b6c..4fa258b 100644
+--- a/libs/ui/kis_node_model.h
++++ b/libs/ui/kis_node_model.h
+@@ -110,6 +110,41 @@ public:
+         // shows that mask's properties dialog.
+         LayerColorOverlayPropertiesRole,
+ 
++        // ps_tools patch (Photoshop Layers panel, see kis_ps_layers.h):
++
++        /// psLayers::ClipKind of the layer: 0 none, 1 base of a clipping
++        /// stack, 2 clipped
++        PsClipKindRole,
++
++        /// The layer has a layer mask (shown as a second thumbnail)
++        PsHasLayerMaskRole,
++
++        /// The layer mask is enabled (visible)
++        PsLayerMaskVisibleRole,
++
++        /// The layer mask (not the layer) is the active node
++        PsLayerMaskActiveRole,
++
++        /// setData(): make the layer mask the active node
++        PsLayerMaskActivateRole,
++
++        /// setData(): enable / disable the layer mask (Shift+click)
++        PsLayerMaskToggleRole,
++
++        /// setData(): show the layer mask alone on the canvas (Alt+click)
++        PsLayerMaskViewRole,
++
++        /// setData(): selection from the layer mask (Ctrl+click), the
++        /// SelectionAction as int
++        PsLayerMaskSelectOpaqueRole,
++
++        /// setData(): make the layer itself the active node (a click on its
++        /// thumbnail while its mask is active)
++        PsActivateLayerRole,
++
++        /// setData(): Create / Release Clipping Mask (Alt+click between rows)
++        PsToggleClipRole,
++
+         /// This is to ensure that we can extend the data role in the future, since it's not possible to add a role after BeginThumbnailRole (due to "Hack")
+         ReservedRole = Qt::UserRole + 99,
+ 
+@@ -136,6 +171,14 @@ public: // from QAbstractItemModel
+     KisNodeSP nodeFromIndex(const QModelIndex &index) const;
+     QModelIndex indexFromNode(KisNodeSP node) const;
+ 
++    /// ps_tools patch: for roles from this value on, data() returns a
++    /// thumbnail of the layer's mask, at most (role - value) pixels big
++    static const int PsBeginLayerMaskThumbnailRole = Qt::UserRole + 100000;
++
++    /// ps_tools patch: drag data for the layer mask of the layer at \p index
++    /// (dragging the mask thumbnail onto another layer moves / copies it)
++    QMimeData *psLayerMaskMimeData(const QModelIndex &index, bool forceCopy) const;
++
+     bool showGlobalSelection() const;
+     void setPreferredThumnalSize(int preferredSize) const;
+ 
+diff --git a/plugins/dockers/layerdocker/LayerBox.cpp b/plugins/dockers/layerdocker/LayerBox.cpp
+index 0d4c566..94311ef 100644
+--- a/plugins/dockers/layerdocker/LayerBox.cpp
++++ b/plugins/dockers/layerdocker/LayerBox.cpp
+@@ -11,6 +11,8 @@
+  */
+ 
+ #include "LayerBox.h"
++#include "kis_ps_layers.h"
++#include "kis_layer_properties_icons.h"
+ 
+ #include <QApplication>
+ #include <QToolButton>
+@@ -1061,6 +1063,11 @@ void LayerBox::selectionChanged(const QModelIndexList &selection)
+         return;
+     }
+ 
++    // ps_tools patch: a layer mask has no row of its own - while it is being
++    // edited, its layer's row stands for the mask (see kis_ps_layers.h)
++    const KisNodeSP activeNode = m_nodeManager->activeNode();
++    const bool maskActive = activeNode && psLayers::isLayerMask(activeNode.data());
++
+     QList<KisNodeSP> selectedNodes;
+     Q_FOREACH (const QModelIndex &idx, selection) {
+         // Precaution because node manager doesn't like duplicates in that list.
+@@ -1068,7 +1075,11 @@ void LayerBox::selectionChanged(const QModelIndexList &selection)
+         if (idx.column() != 0) {
+             continue;
+         }
+-        selectedNodes << m_filteringModel->nodeFromIndex(idx);
++        KisNodeSP node = m_filteringModel->nodeFromIndex(idx);
++        if (maskActive && node && activeNode->parent() == node) {
++            node = activeNode;
++        }
++        selectedNodes << node;
+     }
+ 
+     m_nodeManager->slotSetSelectedNodes(selectedNodes);
+@@ -1217,6 +1228,39 @@ void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
+ 
+         menu.addAction(m_colorSelectorAction);
+ 
++        /**
++         * ps_tools patch: Photoshop's entries for clipping and the layer
++         * mask (which has no row of its own in Krita PS)
++         */
++        {
++            menu.addSeparator();
++            KisNodeSP layer = activeNode;
++            if (layer && layer->inherits("KisMask")) layer = layer->parent();
++            if (layer && layer->inherits("KisLayer")) {
++                addActionToMenu(&menu, "toggle_layer_inherit_alpha");
++
++                KisNodeSP mask = psLayers::layerMask(layer.data());
++                KisNodeManager *nodeManager = m_nodeManager;
++                KisImageSP image = m_image;
++                if (mask) {
++                    QAction *toggle = menu.addAction(mask->visible() ? i18n("Disable Layer Mask")
++                                                                     : i18n("Enable Layer Mask"));
++                    connect(toggle, &QAction::triggered, this, [nodeManager, image, mask] () {
++                        KisBaseNode::PropertyList props = mask->sectionModelProperties();
++                        KisLayerPropertiesIcons::setNodeProperty(&props, KisLayerPropertiesIcons::visible, !mask->visible());
++                        nodeManager->trySetNodeProperties(mask, image, props);
++                    });
++                    QAction *remove = menu.addAction(i18n("Delete Layer Mask"));
++                    connect(remove, &QAction::triggered, this, [nodeManager, layer, mask] () {
++                        nodeManager->slotNonUiActivatedNode(layer);
++                        nodeManager->removeSingleNode(mask);
++                    });
++                } else {
++                    addActionToMenu(&menu, "add_new_transparency_mask");
++                }
++            }
++        }
++
+         menu.addSeparator();
+ 
+         addActionToMenu(&menu, "cut_layer_clipboard");
+diff --git a/plugins/dockers/layerdocker/NodeDelegate.cpp b/plugins/dockers/layerdocker/NodeDelegate.cpp
+index b338c6e..89019fe 100644
+--- a/plugins/dockers/layerdocker/NodeDelegate.cpp
++++ b/plugins/dockers/layerdocker/NodeDelegate.cpp
+@@ -25,6 +25,7 @@
+ #include <QStyleOptionViewItem>
+ #include <QBitmap>
+ #include <QToolTip>
++#include <QPolygonF>
+ 
+ #include <klocalizedstring.h>
+ #include "kis_node_view_color_scheme.h"
+@@ -135,12 +136,21 @@ void NodeDelegate::paint(QPainter *p, const QStyleOptionViewItem &o, const QMode
+         } else {
+             p->setFont(option.font);
+             drawColorLabel(p, option, index);
+-            drawThumbnail(p, option, index);
+-            drawText(p, option, index); // BUG: Creating group moves things around (RTL-layout alignment)
++
++            // ps_tools patch: clipped layers are drawn indented, with the
++            // clipping arrow in front; the layer mask is a second thumbnail
++            const QStyleOptionViewItem content = psContentOption(option, index);
++            psDrawClipArrow(p, option, index);
++            drawThumbnail(p, content, index);
++            psDrawLayerMaskThumbnail(p, content, index);
++            psDrawTargetFrame(p, content, index);
++            p->setFont(content.font);
++            drawText(p, content, index); // BUG: Creating group moves things around (RTL-layout alignment)
++            p->setFont(option.font);
+             drawIcons(p, option, index);
+-            drawDecoration(p, option, index);
+-            drawExpandButton(p, option, index);
+-            drawAnimatedDecoration(p, option, index);
++            drawDecoration(p, content, index);
++            drawExpandButton(p, content, index);
++            drawAnimatedDecoration(p, content, index);
+ 
+             drawProgressBar(p, option, index);
+         }
+@@ -817,7 +827,6 @@ QRect NodeDelegate::visibilityClickRect(const QStyleOptionViewItem &option, cons
+ 
+ QRect NodeDelegate::decorationClickRect(const QStyleOptionViewItem &option, const QModelIndex &index) const
+ {
+-    Q_UNUSED(index);
+     KisNodeViewColorScheme scm;
+ 
+     QRect rc = scm.relDecorationRect();
+@@ -826,10 +835,12 @@ QRect NodeDelegate::decorationClickRect(const QStyleOptionViewItem &option, cons
+     rc.moveTop(option.rect.topLeft().y());
+     rc.setHeight(d->rowHeight);
+     // Move to correct location.
++    // ps_tools patch: after the layer mask thumbnail, when there is one
++    const int thumbs = index.isValid() && index.data(KisNodeModel::PsHasLayerMaskRole).toBool() ? 2 : 1;
+     if (option.direction == Qt::RightToLeft) {
+-        rc.moveRight(option.rect.right() - d->thumbnailGeometry.width());
++        rc.moveRight(option.rect.right() - thumbs * d->thumbnailGeometry.width());
+     } else {
+-        rc.moveLeft(option.rect.left() + d->thumbnailGeometry.width());
++        rc.moveLeft(option.rect.left() + thumbs * d->thumbnailGeometry.width());
+     }
+ 
+     return rc;
+@@ -1041,6 +1052,10 @@ bool NodeDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, const Q
+     if (event->type() == QEvent::MouseButtonRelease &&index.flags() & Qt::ItemIsEnabled)  {
+         //For some reason qt5 doesn't give us which button was released, From my testing i couldn't get a release event on rmb, so we assume that it's lmb
+         QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(event);
++        // ps_tools patch: clicks on the layer mask thumbnail are handled on press
++        if (psHitLayerMaskThumbnail(option, index, mouseEvent->pos())) {
++            return true;
++        }
+         auto clickedProperty = d->propForMousePos(index, mouseEvent->pos(), option);
+         if (!clickedProperty && mouseEvent->modifiers() == Qt::ControlModifier) {
+             changeSelectionAndCurrentIndex(index);
+@@ -1080,11 +1095,17 @@ bool NodeDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, const Q
+             }
+         }
+ 
+-        const QRect thumbnailRect = thumbnailClickRect(option, index);
++        // ps_tools patch: the row content may be indented (clipping) and
++        // have a second thumbnail (the layer mask)
++        const QStyleOptionViewItem content = psContentOption(option, index);
++
++        const QRect thumbnailRect = thumbnailClickRect(content, index);
+         const bool thumbnailClicked = thumbnailRect.isValid() &&
+             thumbnailRect.contains(mouseEvent->pos());
+ 
+-        const QRect decorationRect = decorationClickRect(option, index);
++        const bool maskThumbnailClicked = psHitLayerMaskThumbnail(option, index, mouseEvent->pos());
++
++        const QRect decorationRect = decorationClickRect(content, index);
+         const bool decorationClicked = decorationRect.isValid() &&
+             decorationRect.contains(mouseEvent->pos());
+ 
+@@ -1094,6 +1115,30 @@ bool NodeDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, const Q
+             filterRect.isValid() &&
+             filterRect.contains(mouseEvent->pos());
+ 
++        if (leftButton && maskThumbnailClicked) {
++            // ps_tools patch: Photoshop's clicks on the layer mask thumbnail
++            const Qt::KeyboardModifiers mods = mouseEvent->modifiers();
++            if (mods & Qt::ControlModifier) {
++                SelectionAction action = SELECTION_REPLACE;
++                if (mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
++                    action = SELECTION_ADD;
++                } else if (mods == (Qt::ControlModifier | Qt::AltModifier)) {
++                    action = SELECTION_SUBTRACT;
++                } else if (mods == (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier)) {
++                    action = SELECTION_INTERSECT;
++                }
++                model->setData(index, QVariant(int(action)), KisNodeModel::PsLayerMaskSelectOpaqueRole);
++            } else if (mods & Qt::ShiftModifier) {
++                model->setData(index, true, KisNodeModel::PsLayerMaskToggleRole);
++            } else if (mods & Qt::AltModifier) {
++                model->setData(index, true, KisNodeModel::PsLayerMaskViewRole);
++            } else if (event->type() == QEvent::MouseButtonPress) {
++                d->view->setCurrentIndex(index);
++                model->setData(index, true, KisNodeModel::PsLayerMaskActivateRole);
++            }
++            return true;
++        }
++
+         if (leftButton) {
+             if (decorationClicked) {
+                 bool isExpandable = model->hasChildren(index);
+@@ -1125,6 +1170,11 @@ bool NodeDelegate::editorEvent(QEvent *event, QAbstractItemModel *model, const Q
+                     model->setData(index, QVariant(int(action)), KisNodeModel::SelectOpaqueRole);
+                 } else {
+                     d->view->setCurrentIndex(index);
++                    // ps_tools patch: a click on the layer thumbnail edits
++                    // the layer (not its mask)
++                    if (index.data(KisNodeModel::PsLayerMaskActiveRole).toBool()) {
++                        model->setData(index, true, KisNodeModel::PsActivateLayerRole);
++                    }
+                 }
+                 return hasCorrectModifier; //If not here then the item is !expanded when reaching return false;
+ 
+@@ -1445,3 +1495,156 @@ QRect NodeDelegate::filterColorClickRect(const QStyleOptionViewItem &option, con
+ 
+     return rc;
+ }
++
++
++/*********************************************************************/
++/*         Photoshop look of the Layers panel (ps_tools patch)       */
++/*********************************************************************/
++
++int NodeDelegate::psClipGutter(const QModelIndex &index) const
++{
++    if (!index.isValid() || index.column() != NodeView::DEFAULT_COL) return 0;
++    if (index.data(KisNodeModel::PsClipKindRole).toInt() != 2) return 0;
++    return qMax(12, d->thumbnailGeometry.height() * 2 / 3);
++}
++
++QStyleOptionViewItem NodeDelegate::psContentOption(const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    QStyleOptionViewItem content = option;
++    const int gutter = psClipGutter(index);
++    if (gutter) {
++        if (option.direction == Qt::RightToLeft) {
++            content.rect.adjust(0, 0, -gutter, 0);
++        } else {
++            content.rect.adjust(gutter, 0, 0, 0);
++        }
++    }
++    // Photoshop underlines the name of the base layer of a clipping stack
++    if (index.isValid() && index.data(KisNodeModel::PsClipKindRole).toInt() == 1) {
++        content.font.setUnderline(true);
++        content.fontMetrics = QFontMetrics(content.font);
++    }
++    return content;
++}
++
++QRect NodeDelegate::psLayerMaskThumbnailRect(const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    if (!index.isValid() || index.column() != NodeView::DEFAULT_COL ||
++        !index.data(KisNodeModel::PsHasLayerMaskRole).toBool()) {
++        return QRect();
++    }
++    QRect rc = thumbnailClickRect(option, index);
++    if (option.direction == Qt::RightToLeft) {
++        rc.translate(-rc.width(), 0);
++    } else {
++        rc.translate(rc.width(), 0);
++    }
++    return rc;
++}
++
++bool NodeDelegate::psHitLayerMaskThumbnail(const QStyleOptionViewItem &option, const QModelIndex &index, const QPoint &pos) const
++{
++    const QRect rc = psLayerMaskThumbnailRect(psContentOption(option, index), index);
++    return rc.isValid() && rc.contains(pos);
++}
++
++void NodeDelegate::psDrawClipArrow(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    const int gutter = psClipGutter(index);
++    if (!gutter) return;
++
++    QColor color = option.palette.color(QPalette::Active, QPalette::Text);
++    color.setAlpha(200);
++
++    const QRectF area = option.direction == Qt::RightToLeft ?
++        QRectF(option.rect.right() - gutter, option.rect.top(), gutter, d->rowHeight) :
++        QRectF(option.rect.left(), option.rect.top(), gutter, d->rowHeight);
++
++    // a short line bending down into an arrow, like Photoshop's
++    const qreal dir = option.direction == Qt::RightToLeft ? -1.0 : 1.0;
++    const qreal x0 = area.center().x() - dir * area.width() * 0.22;
++    const qreal x1 = area.center().x() + dir * area.width() * 0.18;
++    const qreal y0 = area.top() + area.height() * 0.30;
++    const qreal y1 = area.top() + area.height() * 0.70;
++
++    p->save();
++    p->setRenderHint(QPainter::Antialiasing, true);
++    p->setPen(QPen(color, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++    p->drawLine(QPointF(x0, y0), QPointF(x1, y0));
++    p->drawLine(QPointF(x1, y0), QPointF(x1, y1));
++    p->setPen(Qt::NoPen);
++    p->setBrush(color);
++    const QPointF tip(x1, y1 + 1.0);
++    p->drawPolygon(QPolygonF() << QPointF(x1 - 3.0, y1 - 3.0) << QPointF(x1 + 3.0, y1 - 3.0) << tip);
++    p->restore();
++}
++
++void NodeDelegate::psDrawLayerMaskThumbnail(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    const QRect slot = psLayerMaskThumbnailRect(option, index);
++    if (!slot.isValid()) return;
++
++    KisNodeViewColorScheme scm;
++    const qreal devicePixelRatio = p->device()->devicePixelRatioF();
++    const int thumbSizeHighRes = d->thumbnailSize * devicePixelRatio;
++
++    QImage img = index.data(KisNodeModel::PsBeginLayerMaskThumbnailRole + thumbSizeHighRes).value<QImage>();
++    img.setDevicePixelRatio(devicePixelRatio);
++
++    const QRect fitRect = kisGrowRect(slot, -(scm.thumbnailMargin() + scm.border()));
++    const bool maskVisible = index.data(KisNodeModel::PsLayerMaskVisibleRole).toBool();
++
++    const qreal oldOpacity = p->opacity();
++    if (!(option.state & QStyle::State_Enabled) || !maskVisible) {
++        p->setOpacity(0.35);
++    }
++
++    QRect imageRect;
++    if (!img.isNull()) {
++        QPoint offset((fitRect.width() - img.width() / devicePixelRatio) / 2,
++                      (fitRect.height() - img.height() / devicePixelRatio) / 2);
++        offset += fitRect.topLeft();
++        imageRect = QRect(offset, img.size() / devicePixelRatio);
++        p->fillRect(imageRect, Qt::white);
++        p->drawImage(offset, img);
++    } else {
++        imageRect = fitRect;
++        p->fillRect(imageRect, Qt::white);
++    }
++    p->setOpacity(oldOpacity);
++
++    KritaUtils::renderExactRect(p, kisGrowRect(imageRect, 1), scm.gridColor(option, d->view));
++
++    if (!maskVisible) {
++        // Photoshop: a disabled mask is crossed out in red
++        p->save();
++        p->setRenderHint(QPainter::Antialiasing, true);
++        p->setPen(QPen(QColor(220, 40, 40), 2));
++        const QRectF r = QRectF(imageRect).adjusted(2, 2, -2, -2);
++        p->drawLine(r.topLeft(), r.bottomRight());
++        p->drawLine(r.topRight(), r.bottomLeft());
++        p->restore();
++    }
++}
++
++void NodeDelegate::psDrawTargetFrame(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const
++{
++    // Photoshop frames whichever of the two thumbnails is being edited
++    if (!index.isValid() || !index.data(KisNodeModel::PsHasLayerMaskRole).toBool()) return;
++    if (!index.data(KisNodeModel::ActiveRole).toBool()) return;
++
++    const bool maskActive = index.data(KisNodeModel::PsLayerMaskActiveRole).toBool();
++    QRect rc = maskActive ? psLayerMaskThumbnailRect(option, index) : thumbnailClickRect(option, index);
++    if (!rc.isValid()) return;
++    rc = rc.adjusted(1, 1, -2, -2);
++
++    const QColor color = (option.state & QStyle::State_Selected) ?
++        option.palette.color(QPalette::Active, QPalette::HighlightedText) :
++        option.palette.color(QPalette::Active, QPalette::Text);
++
++    p->save();
++    p->setPen(QPen(color, 1));
++    p->setBrush(Qt::NoBrush);
++    p->drawRect(rc);
++    p->restore();
++}
+diff --git a/plugins/dockers/layerdocker/NodeDelegate.h b/plugins/dockers/layerdocker/NodeDelegate.h
+index 746f264..d1d4e62 100644
+--- a/plugins/dockers/layerdocker/NodeDelegate.h
++++ b/plugins/dockers/layerdocker/NodeDelegate.h
+@@ -38,6 +38,9 @@ public:
+ 
+     void toggleSolo(const QModelIndex &index);
+ 
++    /// ps_tools patch: is \p pos on the layer mask thumbnail of the row?
++    bool psHitLayerMaskThumbnail(const QStyleOptionViewItem &option, const QModelIndex &index, const QPoint &pos) const;
++
+     void slotUpdateIcon();
+ 
+ Q_SIGNALS:
+@@ -83,6 +86,14 @@ private:
+     // The area taken by the color preview rect for some types of filter masks.
+     QRect filterColorClickRect(const QStyleOptionViewItem &option, const QModelIndex &index) const;
+ 
++    // ps_tools patch: the Photoshop look of the Layers panel
++    int psClipGutter(const QModelIndex &index) const;
++    QStyleOptionViewItem psContentOption(const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    QRect psLayerMaskThumbnailRect(const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    void psDrawClipArrow(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    void psDrawLayerMaskThumbnail(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
++    void psDrawTargetFrame(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const;
++
+ public Q_SLOTS:
+     void slotConfigChanged();
+ private Q_SLOTS:
+diff --git a/plugins/dockers/layerdocker/NodeView.cpp b/plugins/dockers/layerdocker/NodeView.cpp
+index db80a5b..8a77a68 100644
+--- a/plugins/dockers/layerdocker/NodeView.cpp
++++ b/plugins/dockers/layerdocker/NodeView.cpp
+@@ -32,6 +32,11 @@
+ #include <QScroller>
+ 
+ #include "kis_node_view_color_scheme.h"
++#include "kis_mimedata.h"
++#include "kis_ps_layers.h"
++#include <QAbstractProxyModel>
++#include <QBitmap>
++#include <QPainterPath>
+ 
+ #if (QT_VERSION >= QT_VERSION_CHECK(6, 0, 0))
+ #define QT6_SHIFT_SELECTION_WORKAROUND
+@@ -74,8 +79,69 @@ public:
+     bool shiftClickFix;
+ #endif
+     bool ignoreDataChanged = false;
++
++    // ps_tools patch (Photoshop Layers panel)
++    QPersistentModelIndex psMaskPressIndex;     // press on a layer mask thumbnail
++    QPoint psMaskPressPos;
++    bool psSwallowRelease = false;
++    bool psClipCursor = false;
++    bool psMaskDrag = false;                    // dragging layer masks only
++    QPair<QModelIndex, QModelIndex> psClipBoundary(NodeView *view, const QPoint &pos) const;
+ };
+ 
++namespace {
++const int PS_CLIP_EDGE = 4;
++
++QCursor psClipCursor()
++{
++    QPixmap pm(26, 26);
++    pm.fill(Qt::transparent);
++    QPainter p(&pm);
++    p.setRenderHint(QPainter::Antialiasing, true);
++    QPainterPath path;
++    path.moveTo(5, 2);
++    path.lineTo(5, 13);
++    path.lineTo(15, 13);
++    const QColor colors[2] = {QColor(0, 0, 0), QColor(255, 255, 255)};
++    const qreal widths[2] = {4.0, 2.0};
++    for (int i = 0; i < 2; i++) {
++        p.setPen(QPen(colors[i], widths[i], Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++        p.setBrush(Qt::NoBrush);
++        p.drawPath(path);
++        p.drawLine(QPointF(15, 13), QPointF(11, 9));
++        p.drawLine(QPointF(15, 13), QPointF(11, 17));
++        p.drawRect(13, 18, 10, 6);
++    }
++    p.end();
++    return QCursor(pm, 5, 13);
++}
++}
++
++/// The rows above and below the line between two rows under \p pos (Alt+click
++/// there = Photoshop's Create / Release Clipping Mask), or invalid indexes.
++QPair<QModelIndex, QModelIndex> NodeView::Private::psClipBoundary(NodeView *view, const QPoint &pos) const
++{
++    const QModelIndex idx = view->indexAt(pos);
++    if (!idx.isValid()) return {};
++    const QRect rect = view->visualRect(idx);
++    QModelIndex upper, lower;
++    if (pos.y() - rect.top() <= PS_CLIP_EDGE) {
++        upper = view->indexAbove(idx);
++        lower = idx;
++    } else if (rect.bottom() - pos.y() <= PS_CLIP_EDGE) {
++        upper = idx;
++        lower = view->indexBelow(idx);
++    } else {
++        return {};
++    }
++    if (!upper.isValid() || !lower.isValid()) return {};
++    upper = upper.siblingAtColumn(0);
++    lower = lower.siblingAtColumn(0);
++    // only between two layers of the same group
++    if (upper.parent() != lower.parent()) return {};
++    return qMakePair(upper, lower);
++}
++
+ 
+ NodeView::NodeView(QWidget *parent)
+     : QTreeView(parent)
+@@ -213,18 +279,47 @@ bool NodeView::viewportEvent(QEvent *e)
+         case QEvent::MouseButtonPress: {
+             DRAG_WHILE_DRAG_WORKAROUND_STOP();
+ 
+-            const QPoint pos = static_cast<QMouseEvent*>(e)->pos();
++            QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(e);
++            const QPoint pos = mouseEvent->pos();
+             d->lastPos = pos;
++            d->psMaskPressIndex = QPersistentModelIndex();
++
++            // ps_tools patch: Alt+click on the line between two layers =
++            // Photoshop's Create / Release Clipping Mask (on the upper one)
++            if (mouseEvent->button() == Qt::LeftButton &&
++                (mouseEvent->modifiers() & Qt::AltModifier) &&
++                !(mouseEvent->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
++
++                const QPair<QModelIndex, QModelIndex> boundary = d->psClipBoundary(this, pos);
++                if (boundary.first.isValid()) {
++                    model()->setData(boundary.first, true, KisNodeModel::PsToggleClipRole);
++                    d->psSwallowRelease = true;
++                    return true;
++                }
++            }
+ 
+             if (!indexAt(pos).isValid()) {
+                 return QTreeView::viewportEvent(e);
+             }
+             QModelIndex index = model()->buddy(indexAt(pos));
++
++            // ps_tools patch: dragging the layer mask thumbnail moves the mask
++            if (mouseEvent->button() == Qt::LeftButton &&
++                d->delegate.psHitLayerMaskThumbnail(optionForIndex(index), index, pos)) {
++                d->psMaskPressIndex = index;
++                d->psMaskPressPos = pos;
++            }
++
+             if (d->delegate.editorEvent(e, model(), optionForIndex(index), index)) {
+                 return true;
+             }
+         } break;
+         case QEvent::MouseButtonRelease: {
++            d->psMaskPressIndex = QPersistentModelIndex();
++            if (d->psSwallowRelease) {
++                d->psSwallowRelease = false;
++                return true;
++            }
+             const QPoint pos = static_cast<QMouseEvent*>(e)->pos();
+             QModelIndex index = model()->buddy(indexAt(pos));
+             if (!indexAt(pos).isValid()) {
+@@ -251,7 +346,39 @@ bool NodeView::viewportEvent(QEvent *e)
+             }
+ #endif
+ 
+-            const QPoint pos = static_cast<QMouseEvent*>(e)->pos();
++            QMouseEvent *mouseEvent = static_cast<QMouseEvent*>(e);
++            const QPoint pos = mouseEvent->pos();
++
++            // ps_tools patch: the clipping cursor over the line between two
++            // layers while Alt is held, like Photoshop
++            {
++                const bool clip = mouseEvent->buttons() == Qt::NoButton &&
++                    (mouseEvent->modifiers() & Qt::AltModifier) &&
++                    d->psClipBoundary(this, pos).first.isValid();
++                if (clip != d->psClipCursor) {
++                    d->psClipCursor = clip;
++                    if (clip) {
++                        static const QCursor cursor = psClipCursor();
++                        viewport()->setCursor(cursor);
++                    } else {
++                        viewport()->unsetCursor();
++                    }
++                }
++            }
++
++            // ps_tools patch: drag of the layer mask thumbnail
++            if (d->psMaskPressIndex.isValid() && (mouseEvent->buttons() & Qt::LeftButton)) {
++                if ((pos - d->psMaskPressPos).manhattanLength() > qApp->startDragDistance()) {
++                    const QModelIndex index = d->psMaskPressIndex;
++                    d->psMaskPressIndex = QPersistentModelIndex();
++                    psStartLayerMaskDrag(index, mouseEvent->modifiers() & Qt::AltModifier);
++                }
++                return true;
++            }
++            if (d->psSwallowRelease && mouseEvent->buttons() != Qt::NoButton) {
++                return true;
++            }
++
+             QModelIndex hovered = indexAt(pos);
+             if (hovered != d->hovered) {
+                 if (d->hovered.isValid()) {
+@@ -299,9 +426,40 @@ void NodeView::contextMenuEvent(QContextMenuEvent *e)
+     QModelIndex i = indexAt(e->pos());
+     if (model())
+         i = model()->buddy(i);
++    // ps_tools patch: a right click on the layer mask thumbnail is about the mask
++    if (model() && i.isValid() && d->delegate.psHitLayerMaskThumbnail(optionForIndex(i), i, e->pos())) {
++        model()->setData(i, true, KisNodeModel::PsLayerMaskActivateRole);
++    }
+     showContextMenu(e->globalPos(), i);
+ }
+ 
++void NodeView::psStartLayerMaskDrag(const QModelIndex &index, bool copy)
++{
++    QAbstractItemModel *m = model();
++    QModelIndex srcIndex = index;
++    KisNodeModel *nodeModel = qobject_cast<KisNodeModel*>(m);
++    if (!nodeModel) {
++        if (QAbstractProxyModel *proxy = qobject_cast<QAbstractProxyModel*>(m)) {
++            nodeModel = qobject_cast<KisNodeModel*>(proxy->sourceModel());
++            srcIndex = proxy->mapToSource(index);
++        }
++    }
++    if (!nodeModel) return;
++
++    QMimeData *data = nodeModel->psLayerMaskMimeData(srcIndex, copy);
++    if (!data) return;
++
++    QDrag *drag = new QDrag(this);
++    drag->setMimeData(data);
++    const QImage thumb = index.data(KisNodeModel::PsBeginLayerMaskThumbnailRole + 48).value<QImage>();
++    if (!thumb.isNull()) {
++        drag->setPixmap(QPixmap::fromImage(thumb));
++    }
++    DRAG_WHILE_DRAG_WORKAROUND_START();
++    drag->exec(Qt::MoveAction | Qt::CopyAction, copy ? Qt::CopyAction : Qt::MoveAction);
++    DRAG_WHILE_DRAG_WORKAROUND_STOP();
++}
++
+ void NodeView::showContextMenu(const QPoint &globalPos, const QModelIndex &index)
+ {
+     Q_EMIT contextMenuRequested(globalPos, index);
+@@ -471,6 +629,13 @@ void NodeView::drawBranches(QPainter *painter, const QRect &rect,
+ 
+ void NodeView::dropEvent(QDropEvent *ev)
+ {
++    if (!psMaskDropAllowed(ev)) {
++        ev->ignore();
++        d->psMaskDrag = false;
++        DRAG_WHILE_DRAG_WORKAROUND_STOP();
++        return;
++    }
++    d->psMaskDrag = false;
+     QTreeView::dropEvent(ev);
+     DRAG_WHILE_DRAG_WORKAROUND_STOP();
+ }
+@@ -505,13 +670,46 @@ void NodeView::dragEnterEvent(QDragEnterEvent *ev)
+         static_cast<void*>(const_cast<QMimeData*>(ev->mimeData())));
+     model()->setData(QModelIndex(), data, KisNodeModel::DropEnabled);
+ 
++    // ps_tools patch: are only layer masks dragged?
++    d->psMaskDrag = false;
++    if (const KisMimeData *mime = qobject_cast<const KisMimeData*>(ev->mimeData())) {
++        const QList<KisNodeSP> nodes = mime->nodes();
++        d->psMaskDrag = !nodes.isEmpty();
++        Q_FOREACH (KisNodeSP node, nodes) {
++            if (!node || !node->inherits("KisMask")) {
++                d->psMaskDrag = false;
++                break;
++            }
++        }
++    }
++
+     QTreeView::dragEnterEvent(ev);
+ }
+ 
++bool NodeView::psMaskDropAllowed(QDropEvent *ev) const
++{
++    /**
++     * ps_tools patch: like Photoshop, a mask can only be dropped ON a layer
++     * (it becomes that layer's mask) that has no layer mask yet - never
++     * between rows, where Krita would make it a mask of the enclosing group
++     * shown as a row of its own.
++     */
++    if (!d->psMaskDrag) return true;
++    if (dropIndicatorPosition() != QAbstractItemView::OnItem) return false;
++    const QModelIndex target = indexAt(ev->pos());
++    if (!target.isValid()) return false;
++    // one layer mask per layer, like Photoshop
++    return !target.data(KisNodeModel::PsHasLayerMaskRole).toBool();
++}
++
+ void NodeView::dragMoveEvent(QDragMoveEvent *ev)
+ {
+     DRAG_WHILE_DRAG_WORKAROUND_START();
+     QTreeView::dragMoveEvent(ev);
++    if (ev->isAccepted() && !psMaskDropAllowed(ev)) {
++        ev->ignore();
++        viewport()->update();
++    }
+ }
+ 
+ void NodeView::dragLeaveEvent(QDragLeaveEvent *e)
+diff --git a/plugins/dockers/layerdocker/NodeView.h b/plugins/dockers/layerdocker/NodeView.h
+index 145206f..7e14729 100644
+--- a/plugins/dockers/layerdocker/NodeView.h
++++ b/plugins/dockers/layerdocker/NodeView.h
+@@ -128,6 +128,10 @@ private Q_SLOTS:
+     void slotActionToggled(bool on, const QPersistentModelIndex &index, int property);
+ 
+ private:
++    // ps_tools patch (Photoshop Layers panel)
++    void psStartLayerMaskDrag(const QModelIndex &index, bool copy);
++    bool psMaskDropAllowed(QDropEvent *ev) const;
++
+ 
+     /**
+      * Permit to know if a slide is dragging

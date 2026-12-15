@@ -269,6 +269,10 @@ class LayerViewHook(QObject):
             return False
         if obj is not self.vp:
             return False
+        if core.native_layers() and t != QEvent.MouseButtonDblClick and not self._swallow_release:
+            # Krita PS: Alt+click clipping, the clipping cursor and the mask
+            # view are part of the Layers panel itself (C++)
+            return False
         if t == QEvent.MouseMove and self._swallow_release and ev.buttons() != Qt.NoButton:
             return True                     # our click: no drag of the selected item
         if t == QEvent.MouseMove:
@@ -280,7 +284,8 @@ class LayerViewHook(QObject):
             self._set_clip_cursor(False)
             return False
         if (t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
-                and ev.button() == Qt.LeftButton and ev.modifiers() & Qt.AltModifier):
+                and ev.button() == Qt.LeftButton and ev.modifiers() & Qt.AltModifier
+                and not core.native_layers()):
             doc = Krita.instance().activeDocument()
             if doc is None:
                 return False
@@ -484,12 +489,14 @@ class PSToolsExtension(Extension):
         a.setChecked(autorefresh.enabled())
         a.toggled.connect(autorefresh.set_enabled)
         acts["ps_tools_auto_refresh"] = a
-        a = window.createAction("ps_tools_ps_layers",
-                                u"Photoshop-style Layers docker look", "tools/scripts")
-        a.setCheckable(True)
-        a.setChecked(pslayers.enabled())
-        a.toggled.connect(pslayers.set_enabled)
-        acts["ps_tools_ps_layers"] = a
+        if not core.native_layers():
+            # Krita PS draws the Layers panel like Photoshop itself
+            a = window.createAction("ps_tools_ps_layers",
+                                    u"Photoshop-style Layers docker look", "tools/scripts")
+            a.setCheckable(True)
+            a.setChecked(pslayers.enabled())
+            a.toggled.connect(pslayers.set_enabled)
+            acts["ps_tools_ps_layers"] = a
         a = window.createAction("ps_tools_shift_axis_lock",
                                 u"Shift + drag: brush strokes along X / Y", "tools/scripts")
         a.setCheckable(True)
@@ -542,10 +549,13 @@ class PSToolsExtension(Extension):
         view.viewport().installEventFilter(hook)
         self.hooks.append(hook)
         log("layers docker hooked")
-        try:
-            pslayers.install(view, self)
-        except Exception:
-            log("ps layers error: " + traceback.format_exc())
+        if core.native_layers():
+            log("Krita PS: Photoshop Layers panel in C++ (engine level %d)" % core.engine_level())
+        else:
+            try:
+                pslayers.install(view, self)
+            except Exception:
+                log("ps layers error: " + traceback.format_exc())
         try:
             strip = side_strip.install(qwin)
             if strip is not None and strip not in self.strips:
@@ -631,10 +641,15 @@ class PSToolsExtension(Extension):
 
     def _take_shortcuts(self):
         """Ctrl+Alt+G = clipping mask (like PS), taken from Krita's Quick
-        Ungroup; Ctrl+G = our Quick Group that keeps clipping stacks whole."""
-        self._take_shortcut("ps_tools_clip", "Ctrl+Alt+G", "quick_ungroup")
-        self._take_shortcut("ps_tools_group", "Ctrl+G", "create_quick_group",
-                            must_take=True)
+        Ungroup; Ctrl+G = our Quick Group that keeps clipping stacks whole.
+        Krita PS has both as its own shortcuts (C++ commands): the plugin's
+        actions then must not hold them, or neither would fire."""
+        if core.native_layers():
+            self._give_back_shortcuts()
+        else:
+            self._take_shortcut("ps_tools_clip", "Ctrl+Alt+G", "quick_ungroup")
+            self._take_shortcut("ps_tools_group", "Ctrl+G", "create_quick_group",
+                                must_take=True)
         self._camera_raw_shortcut()
         self._menu_ticks = getattr(self, "_menu_ticks", 0) + 1
         if self._menu_ticks % 10 == 1:          # main menu: now and then
@@ -648,12 +663,22 @@ class PSToolsExtension(Extension):
             except Exception:
                 log("menu error: " + traceback.format_exc())
 
+    def _give_back_shortcuts(self):
+        if getattr(self, "_given_back", False):
+            return
+        from PyQt5.QtGui import QKeySequence
+        for mine_name, keys in (("ps_tools_clip", "Ctrl+Alt+G"), ("ps_tools_group", "Ctrl+G")):
+            mine = self._my_action(mine_name)
+            if mine is not None and mine.shortcut() == QKeySequence(keys):
+                mine.setShortcut(QKeySequence())
+        self._given_back = True
+
     def swap_group_action(self, menu, deep=True, depth=0):
         """Puts our "Group Layers" in place of Krita's Quick Group in a menu
         (and its submenus), so grouping from a menu keeps clipping stacks
         together as well."""
         mine = self._my_action("ps_tools_group")
-        if mine is None or menu is None:
+        if mine is None or menu is None or core.native_layers():
             return
         for a in list(menu.actions()):
             if a.objectName() == "create_quick_group":
@@ -814,7 +839,8 @@ class PSToolsExtension(Extension):
         a = QAction(u"Blend If…", menu)
         a.triggered.connect(_safe(open_blend_if))
         new.append(a)
-        if core.is_layer(node) and node.parentNode() is not None:
+        native = core.native_layers()       # Krita PS has these entries itself
+        if core.is_layer(node) and node.parentNode() is not None and not native:
             if clip.is_clipped(node):
                 a = QAction(u"Release Clipping Mask", menu)
                 new.append(a)
@@ -834,7 +860,7 @@ class PSToolsExtension(Extension):
             a = QAction(u"Edit Contents", menu)
             a.triggered.connect(_safe(smart_edit))
             new.append(a)
-        if masks.layer_mask(node) is not None:
+        if masks.layer_mask(node) is not None and not native:
             a = QAction(u"Remove Transparency Mask", menu)
             a.triggered.connect(_safe(masks.remove_mask))
             new.append(a)

@@ -360,9 +360,25 @@ def _release_fallback(doc, layer):
     _refresh(doc, layer)
 
 
+def _krita_action(name):
+    a = Krita.instance().action(name)
+    if a is None:
+        return False
+    a.trigger()
+    return True
+
+
 def toggle(doc, layer):
     if layer is None or not core.is_layer(layer) or layer.parentNode() is None:
         raise ClipError(u"Select a layer.")
+    if core.native_layers():
+        # Krita PS: Photoshop's Create / Release Clipping Mask is Krita's own
+        # command (C++, one undo step)
+        if not layer.inheritAlpha() and sibling_below(layer) is None:
+            raise ClipError(u"There is no layer below this one to clip it to.")
+        doc.setActiveNode(layer)
+        if _krita_action("toggle_layer_inherit_alpha"):
+            return
     if core.native_clipping():
         return native_toggle(doc, layer)
     if is_clipped(layer):
@@ -401,6 +417,8 @@ def widen_to_stacks(nodes):
 
 def group_selected():
     """Quick Group that keeps clipping stacks together (one undo step)."""
+    if core.native_layers() and _krita_action("create_quick_group"):
+        return                       # Krita PS: Ctrl+G does it in C++
     k = Krita.instance()
     doc = k.activeDocument()
     if doc is None:
@@ -890,6 +908,10 @@ def native_sync(doc):
             doc.refreshProjection()
             _nat_dirty[0] = True
             return True
+    if core.native_layers():
+        # Krita PS: the Photoshop habits below are part of Krita's own layer
+        # commands (moving, new layers) - nothing to watch
+        return False
     _nat_ticks[0] += 1
     if not _nat_dirty[0] and _nat_ticks[0] % NATIVE_FULL_EVERY:
         return False

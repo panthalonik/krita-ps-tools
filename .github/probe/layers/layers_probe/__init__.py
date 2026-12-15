@@ -1,0 +1,440 @@
+# -*- coding: utf-8 -*-
+"""CI only: checks the Photoshop Layers panel and layer commands of Krita PS
+(engine level 11, krita/patches/0019) in the real Krita window, then quits.
+Results: $PROBE_OUT (JSON), printed and judged by
+.github/workflows/layers-probe.yml.
+
+Every check builds its own small layer stack in one document and drives
+Krita the way a user does: Krita's actions (the menu entries / shortcuts),
+Ctrl+Z, and mouse clicks sent to the Layers docker."""
+import json
+import os
+import time
+import traceback
+
+from krita import Extension, Krita
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+from PyQt5.QtGui import QImage, QMouseEvent
+from PyQt5.QtWidgets import QApplication, QDockWidget, QTreeView
+
+W = H = 64
+OUT = os.environ.get("PROBE_OUT", os.path.expanduser("~/layers_probe.json"))
+RES = {"errors": [], "checks": {}, "engine_level": None}
+pc = time.perf_counter
+
+
+def save():
+    with open(OUT, "w") as f:
+        json.dump(RES, f, indent=1)
+
+
+def check(name, ok, **info):
+    info["ok"] = bool(ok)
+    RES["checks"][name] = info
+    save()
+
+
+def act(name):
+    a = Krita.instance().action(name)
+    if a is None:
+        raise RuntimeError("no action " + name)
+    a.trigger()
+
+
+def solid(node, r, g, b, a=255):
+    node.setPixelData(bytes((b, g, r, a)) * (W * H), 0, 0, W, H)
+
+
+def pixel(doc, x, y):
+    b, g, r, a = bytes(doc.pixelData(x, y, 1, 1))[:4]
+    return [r, g, b, a]
+
+
+def names(parent):
+    """child names, bottom to top"""
+    return [c.name() for c in parent.childNodes()]
+
+
+class Probe(object):
+    def __init__(self):
+        self.steps = self.script()
+
+    def go(self, *_):
+        try:
+            wait = next(self.steps)
+        except StopIteration:
+            return self.finish()
+        except Exception:
+            RES["errors"].append(traceback.format_exc())
+            return self.finish()
+        QTimer.singleShot(int(wait * 1000), self.go)
+
+    def finish(self):
+        save()
+        os._exit(0)
+
+    # ------------------------------------------------------------ helpers
+    def wait_idle(self, timeout=20):
+        t_end = pc() + timeout
+        while pc() < t_end:
+            yield 0.05
+            if self.doc.isIdle() if hasattr(self.doc, "isIdle") else True:
+                yield 0.15
+                return
+
+    def fresh(self):
+        """removes every layer: each check starts from an empty document"""
+        for c in list(self.root.childNodes()):
+            c.remove()
+        yield from self.wait_idle()
+
+    def paint(self, name, rgb=(128, 128, 128), above=None, parent=None):
+        n = self.doc.createNode(name, "paintlayer")
+        (parent or self.root).addChildNode(n, above)
+        solid(n, *rgb)
+        return n
+
+    def activate(self, node):
+        self.doc.setActiveNode(node)
+        return 0.3
+
+    def find(self, name, node=None):
+        node = node or self.root
+        for c in node.childNodes():
+            if c.name() == name:
+                return c
+            r = self.find(name, c)
+            if r is not None:
+                return r
+        return None
+
+    def layers_view(self):
+        qwin = Krita.instance().activeWindow().qwindow()
+        dock = qwin.findChild(QDockWidget, "KisLayerBox")
+        return dock.findChild(QTreeView, "listLayers") if dock else None
+
+    def row_of(self, view, node):
+        """the docker row (index) of a top-level node, found by name"""
+        model = view.model()
+        for r in range(model.rowCount()):
+            idx = model.index(r, 0)
+            if idx.data() == node.name():
+                return idx
+        return None
+
+    def click(self, view, pos, mods=Qt.NoModifier):
+        vp = view.viewport()
+        for t in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            ev = QMouseEvent(t, QPointF(pos), Qt.LeftButton,
+                             Qt.LeftButton if t == QEvent.MouseButtonPress else Qt.NoButton, mods)
+            QApplication.sendEvent(vp, ev)
+
+    # ------------------------------------------------------------- checks
+    def script(self):
+        k = Krita.instance()
+        yield 1.0
+        RES["engine_level"] = QApplication.instance().property("ps_tools_engine")
+        self.doc = doc = k.createDocument(W, H, "layers probe", "RGBA", "U8", "", 72.0)
+        win = k.activeWindow()
+        win.addView(doc)
+        yield 3.0
+        self.root = doc.rootNode()
+        view = self.layers_view()
+        RES["layers_view"] = view is not None
+
+        checks = [self.c_mask_folded, self.c_mask_thumbnail_clicks, self.c_delete_active_mask,
+                  self.c_clip_undo, self.c_release_above, self.c_alt_click_boundary,
+                  self.c_new_layer_in_stack, self.c_new_layer_above_group,
+                  self.c_move_into_stack, self.c_move_out_of_stack, self.c_group_stack,
+                  self.c_filter_on_mask, self.c_levels_on_mask, self.c_layer_to_mask_gray,
+                  self.c_adjustment_mask_no_hole]
+        for c in checks:
+            try:
+                yield from self.fresh()
+                yield from c(view)
+            except Exception:
+                check(c.__name__[2:], False, error=traceback.format_exc())
+        doc.setModified(False)
+
+    def c_mask_folded(self, view):
+        """a layer mask is a thumbnail in its layer's row, not a row"""
+        a = self.paint("A")
+        yield self.activate(a)
+        act("add_new_transparency_mask")
+        yield from self.wait_idle()
+        masks = [c for c in a.childNodes() if c.type() == "transparencymask"]
+        idx = self.row_of(view, a)
+        rows = view.model().rowCount(idx) if idx is not None else -1
+        active = self.doc.activeNode()
+        check("mask_folded", len(masks) == 1 and rows == 0 and idx is not None
+              and active is not None and active.type() == "transparencymask"
+              and view.currentIndex().data() == "A",
+              masks=len(masks), rows_under_layer=rows,
+              active=active.type() if active else None,
+              current_row=view.currentIndex().data())
+
+    def c_mask_thumbnail_clicks(self, view):
+        """click on the mask thumbnail edits the mask, on the layer
+        thumbnail the layer; clicking the row keeps editing the mask"""
+        a = self.paint("A")
+        yield self.activate(a)
+        act("add_new_transparency_mask")
+        yield from self.wait_idle()
+        yield self.activate(a)
+        idx = self.row_of(view, a)
+        rect = view.visualRect(idx)
+        h = rect.height()
+        self.click(view, QPoint(rect.left() + int(h * 1.5), rect.center().y()))
+        yield 0.5
+        on_mask = self.doc.activeNode().type()
+        self.click(view, QPoint(rect.right() - 60, rect.center().y()))     # the name
+        yield 0.5
+        after_row = self.doc.activeNode().type()
+        self.click(view, QPoint(rect.left() + h // 2, rect.center().y()))
+        yield 0.5
+        on_layer = self.doc.activeNode().type()
+        self.click(view, QPoint(rect.left() + int(h * 1.5), rect.center().y()), Qt.ShiftModifier)
+        yield from self.wait_idle()
+        mask = [c for c in a.childNodes() if c.type() == "transparencymask"][0]
+        disabled = not mask.visible()
+        check("mask_thumbnail_clicks",
+              on_mask == "transparencymask" and after_row == "transparencymask"
+              and on_layer == "paintlayer" and disabled,
+              mask_click=on_mask, row_click=after_row, layer_click=on_layer,
+              shift_click_disables=disabled)
+
+    def c_delete_active_mask(self, view):
+        """Delete with the mask being edited removes the mask, not the layer"""
+        a = self.paint("A")
+        yield self.activate(a)
+        act("add_new_transparency_mask")
+        yield from self.wait_idle()
+        act("remove_layer")
+        yield from self.wait_idle()
+        kids = [c.type() for c in a.childNodes()] if self.find("A") else None
+        check("delete_active_mask", kids == [], layer_kids=kids)
+
+    def c_clip_undo(self, view):
+        """Ctrl+Alt+G clips, Ctrl+Z undoes it in one step"""
+        base = self.paint("Base")
+        a = self.paint("A", above=base)
+        yield self.activate(a)
+        act("toggle_layer_inherit_alpha")
+        yield from self.wait_idle()
+        on = a.inheritAlpha()
+        act("edit_undo")
+        yield from self.wait_idle()
+        undone = a.inheritAlpha()
+        act("edit_redo")
+        yield from self.wait_idle()
+        check("clip_undo", on and not undone and a.inheritAlpha(),
+              clipped=on, after_undo=undone, after_redo=a.inheritAlpha())
+
+    def c_release_above(self, view):
+        """Release Clipping Mask releases the layer and the clipped ones above"""
+        base = self.paint("Base")
+        a = self.paint("A", above=base)
+        b = self.paint("B", above=a)
+        a.setInheritAlpha(True)
+        b.setInheritAlpha(True)
+        yield from self.wait_idle()
+        yield self.activate(a)
+        act("toggle_layer_inherit_alpha")
+        yield from self.wait_idle()
+        released = (a.inheritAlpha(), b.inheritAlpha())
+        act("edit_undo")
+        yield from self.wait_idle()
+        check("release_above", released == (False, False) and a.inheritAlpha() and b.inheritAlpha(),
+              released=released, after_undo=(a.inheritAlpha(), b.inheritAlpha()))
+
+    def c_alt_click_boundary(self, view):
+        """Alt+click on the line between two layers clips the upper one"""
+        base = self.paint("Base")
+        a = self.paint("A", above=base)
+        yield from self.wait_idle()
+        ia, ib = self.row_of(view, a), self.row_of(view, base)
+        ra, rb = view.visualRect(ia), view.visualRect(ib)
+        y = (ra.bottom() + rb.top()) // 2
+        self.click(view, QPoint(ra.center().x(), y), Qt.AltModifier)
+        yield from self.wait_idle()
+        check("alt_click_boundary", a.inheritAlpha() and not base.inheritAlpha(),
+              upper_clipped=a.inheritAlpha(), rows=[ra.top(), ra.bottom(), rb.top(), rb.bottom()])
+
+    def c_new_layer_in_stack(self, view):
+        """a new layer made while a clipped layer is active is clipped"""
+        base = self.paint("Base")
+        a = self.paint("A", above=base)
+        a.setInheritAlpha(True)
+        yield from self.wait_idle()
+        yield self.activate(a)
+        act("add_new_paint_layer")
+        yield from self.wait_idle()
+        new = self.doc.activeNode()
+        order = names(self.root)
+        check("new_layer_in_stack", new is not None and new.name() not in ("A", "Base")
+              and new.inheritAlpha() and order.index(new.name()) == order.index("A") + 1,
+              new=new.name() if new else None, clipped=new.inheritAlpha() if new else None,
+              order=order)
+
+    def c_new_layer_above_group(self, view):
+        """a new layer made while a group is active goes above the group"""
+        self.paint("Bottom")
+        g = self.doc.createGroupLayer("G")
+        self.root.addChildNode(g, None)
+        self.paint("Inside", parent=g)
+        g.setCollapsed(False)
+        yield from self.wait_idle()
+        yield self.activate(g)
+        act("add_new_paint_layer")
+        yield from self.wait_idle()
+        new = self.doc.activeNode()
+        parent = new.parentNode() if new else None
+        order = names(self.root)
+        check("new_layer_above_group", new is not None and parent is not None
+              and parent.uniqueId() == self.root.uniqueId()
+              and order.index(new.name()) == order.index("G") + 1,
+              order=order, inside=names(g))
+
+    def c_move_into_stack(self, view):
+        """a layer moved up between a base and its clipped layer is clipped,
+        one Ctrl+Z puts it back unclipped"""
+        p = self.paint("P")
+        base = self.paint("Base", above=p)
+        c = self.paint("C", above=base)
+        c.setInheritAlpha(True)
+        yield from self.wait_idle()
+        yield self.activate(p)
+        act("move_layer_up")
+        yield from self.wait_idle()
+        yield 1.0
+        moved = names(self.root)
+        clipped = p.inheritAlpha()
+        act("edit_undo")
+        yield from self.wait_idle()
+        check("move_into_stack", moved == ["Base", "P", "C"] and clipped
+              and names(self.root) == ["P", "Base", "C"] and not p.inheritAlpha(),
+              after_move=moved, clipped=clipped, after_undo=names(self.root),
+              clipped_after_undo=p.inheritAlpha())
+
+    def c_move_out_of_stack(self, view):
+        """a clipped layer moved above the stack is released"""
+        base = self.paint("Base")
+        c = self.paint("C", above=base)
+        self.paint("T", above=c)
+        c.setInheritAlpha(True)
+        yield from self.wait_idle()
+        yield self.activate(c)
+        act("move_layer_up")
+        yield from self.wait_idle()
+        yield 1.0
+        check("move_out_of_stack", names(self.root) == ["Base", "T", "C"] and not c.inheritAlpha(),
+              order=names(self.root), clipped=c.inheritAlpha())
+
+    def c_group_stack(self, view):
+        """Ctrl+G on a clipped layer groups the whole stack"""
+        self.paint("Under")
+        base = self.paint("Base", above=self.find("Under"))
+        c = self.paint("C", above=base)
+        c.setInheritAlpha(True)
+        yield from self.wait_idle()
+        yield self.activate(c)
+        act("create_quick_group")
+        yield from self.wait_idle()
+        yield 1.0
+        group = c.parentNode()
+        inside = names(group) if group is not None else None
+        check("group_stack", group is not None and group.type() == "grouplayer"
+              and inside == ["Base", "C"] and c.inheritAlpha(),
+              top=names(self.root), inside=inside, clipped=c.inheritAlpha())
+
+    def _mask_with(self, value):
+        a = self.paint("A")
+        mask = self.doc.createTransparencyMask("Mask")
+        a.addChildNode(mask, None)
+        mask.setPixelData(bytes([value]) * (W * H), 0, 0, W, H)
+        return a, mask
+
+    def c_filter_on_mask(self, view):
+        """Invert works on a mask (as on a grayscale image)"""
+        a, mask = self._mask_with(64)
+        yield from self.wait_idle()
+        Krita.instance().filter("invert").apply(mask, 0, 0, W, H)
+        yield from self.wait_idle()
+        v = bytes(mask.pixelData(5, 5, 1, 1))[0]
+        check("filter_on_mask", abs(v - 191) <= 1, value=v, expected=191)
+
+    def c_levels_on_mask(self, view):
+        """Levels (a colour adjustment) works on a mask"""
+        a, mask = self._mask_with(100)
+        yield from self.wait_idle()
+        f = Krita.instance().filter("levels")
+        cfg = f.configuration()
+        props = cfg.properties()
+        # black point 0 -> 50 / 255 of the input: 100 -> about 61
+        if "blackvalue" in props:
+            cfg.setProperty("blackvalue", 50)
+        else:
+            cfg.setProperty("lightness", "0.196078;1;1;0;1")
+        f.setConfiguration(cfg)
+        f.apply(mask, 0, 0, W, H)
+        yield from self.wait_idle()
+        v = bytes(mask.pixelData(5, 5, 1, 1))[0]
+        check("levels_on_mask", v < 95, value=v, before=100, props=sorted(props.keys())[:12])
+
+    def c_layer_to_mask_gray(self, view):
+        """a gray layer turned into a mask keeps its gray level (128 -> 128)"""
+        self.paint("Under", rgb=(255, 255, 255))
+        g = self.paint("Gray", rgb=(128, 128, 128), above=self.find("Under"))
+        yield from self.wait_idle()
+        yield self.activate(g)
+        act("convert_to_transparency_mask")
+        yield from self.wait_idle()
+        found = []
+
+        def walk(n):
+            for c in n.childNodes():
+                if c.type() == "transparencymask":
+                    found.append(c)
+                walk(c)
+        walk(self.root)
+        v = bytes(found[0].pixelData(5, 5, 1, 1))[0] if found else None
+        check("layer_to_mask_gray", v is not None and abs(v - 128) <= 1, value=v, masks=len(found))
+
+    def c_adjustment_mask_no_hole(self, view):
+        """a mask on an adjustment layer ("Copy") only limits the adjustment"""
+        from krita import Selection
+        bg = self.paint("Bg", rgb=(200, 30, 30))
+        f = Krita.instance().filter("invert")
+        sel = Selection()
+        sel.select(0, 0, W, H, 255)
+        adj = self.doc.createFilterLayer("Invert", f, sel)
+        self.root.addChildNode(adj, bg)
+        mode = adj.blendingMode()
+        mask = self.doc.createTransparencyMask("Mask")
+        adj.addChildNode(mask, None)
+        data = bytearray(W * H)
+        for y in range(H):
+            for x in range(W // 2, W):
+                data[y * W + x] = 255
+        mask.setPixelData(bytes(data), 0, 0, W, H)
+        yield from self.wait_idle()
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        left, right = pixel(self.doc, 5, 5), pixel(self.doc, W - 5, 5)
+        check("adjustment_mask_no_hole",
+              left[3] == 255 and abs(left[0] - 200) <= 2 and right[3] == 255 and abs(right[0] - 55) <= 2,
+              left=left, right=right, blending=mode)
+
+
+class LayersProbeExtension(Extension):
+    def setup(self):
+        self.probe = Probe()
+        Krita.instance().notifier().windowCreated.connect(
+            lambda: QTimer.singleShot(8000, self.probe.go))
+        QTimer.singleShot(600000, lambda: (RES["errors"].append("timeout"), save(), os._exit(1)))
+
+    def createActions(self, window):
+        pass
+
+
+Krita.instance().addExtension(LayersProbeExtension(Krita.instance()))

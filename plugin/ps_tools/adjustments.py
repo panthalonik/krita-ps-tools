@@ -701,14 +701,20 @@ def create(kind, params=None):
         node = doc.createFillLayer(name, kid, _info(props), sel)
     if node is None:
         return None
+    # PS: a new layer made inside a clipping stack (or above a clipped
+    # layer) is clipped too - what Krita PS does for its own new layers
+    clip_new = core.native_layers() and _clips_as_new(parent, above)
     parent.addChildNode(node, above)
+    if clip_new:
+        node.setInheritAlpha(True)
     if "blend" in layer:
         node.setBlendingMode(layer["blend"])
     if "opacity" in layer:
         node.setOpacity(layer["opacity"])
     remember(doc, node, kind, params)
     if mask_data is not None:
-        core.ensure_mask_blending(node)
+        if not core.native_layers():
+            core.ensure_mask_blending(node)
         mask = doc.createTransparencyMask(core.USER_MASK_NAME)
         node.addChildNode(mask, None)
         mask.setPixelData(mask_data, 0, 0, W, H)
@@ -722,6 +728,19 @@ def create(kind, params=None):
     else:
         doc.refreshProjection()
     return node
+
+
+def _clips_as_new(parent, above):
+    """Krita PS rule for a new layer about to be put right above `above` in
+    `parent` (see kis_ps_layers.h, newLayerShouldClip)."""
+    if above is None or not core.is_layer(above):
+        return False
+    sibs = [c for c in parent.childNodes() if core.is_layer(c)]
+    i = next((k for k, n in enumerate(sibs) if n.uniqueId() == above.uniqueId()), None)
+    if i is None:
+        return False
+    up = sibs[i + 1] if i + 1 < len(sibs) else None     # will be above the new layer
+    return bool(above.inheritAlpha() or (up is not None and up.inheritAlpha()))
 
 
 def input_histogram(doc, layer, size=256):

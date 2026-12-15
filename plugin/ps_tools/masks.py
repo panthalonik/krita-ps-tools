@@ -132,7 +132,8 @@ def add_mask(hide_all=False):
     if before is None:
         return
     layer = before.parentNode() if core.is_mask(before) else before
-    core.ensure_mask_blending(layer)          # before the mask exists: no hole
+    if not core.native_layers():
+        core.ensure_mask_blending(layer)      # before the mask exists: no hole
     k.action("add_new_transparency_mask").trigger()
     doc.waitForDone()
     node = doc.activeNode()
@@ -224,6 +225,12 @@ def maintain(doc, active=None):
                 changed = True
         except Exception:
             pass
+    if core.native_layers():
+        # Krita PS: a mask on a "Copy" adjustment layer is composited right
+        # by the engine - nothing to switch
+        if changed:
+            doc.refreshProjection()
+        return changed
     _ticks[0] += 1
     if first or _ticks[0] % FULL_SCAN_EVERY == 0:
         for layer in core.iter_layers(doc.rootNode()):
