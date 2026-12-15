@@ -794,7 +794,9 @@ class PSToolsExtension(Extension):
                     iso.trigger()              # selected something else -> leave mask view
                     self.mask_view = None
             clip.sync(doc)
-            active = doc.activeNode()        # (not cheap: once per poll)
+            # (not cheap: once per poll, and only where something uses it -
+            # with Krita PS's native layers nothing below needs it)
+            active = None if core.native_layers() else doc.activeNode()
             masks.maintain(doc, active)
             groupmask.sync(doc, active)
             adjustments.label_document(doc)

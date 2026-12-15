@@ -324,6 +324,22 @@ class PSField(QWidget):
 
 
 # ---------------------------------------------------------- the strip
+_HOSTS = {}
+
+
+def tool_bar_host(qwin):
+    """Krita PS's options-bar host of a main window (KisPaintopBox), found
+    once - a search through the whole window costs ~20 ms"""
+    key = id(qwin)
+    host = _HOSTS.get(key)
+    if host is not None and not sip.isdeleted(host):
+        return host
+    host = qwin.findChild(QWidget, "psToolOptionsBar")
+    if host is not None:
+        _HOSTS[key] = host
+    return host
+
+
 class OptionsStrip(QWidget):
     def __init__(self, parent=None):
         super(OptionsStrip, self).__init__(parent)
@@ -509,7 +525,7 @@ class OptionsBar(object):
         options bar (KisPaintopBox::psUpdateToolOptionsBar hides them too)"""
         if not self._alive(slot.strip_action):
             return
-        host = slot.qwin.findChild(QWidget, "psToolOptionsBar")
+        host = tool_bar_host(slot.qwin)
         tool_bar = host is not None and not host.isHidden()
         if slot.strip_action.isVisible() == tool_bar:
             slot.strip_action.setVisible(not tool_bar)
@@ -517,7 +533,7 @@ class OptionsBar(object):
     def apply_native_visibility(self):
         hide = _get("optsHideKritaSlider", "true") == "true"
         for s in self.slots:
-            host = s.qwin.findChild(QWidget, "psToolOptionsBar") if self._alive(s.qwin) else None
+            host = tool_bar_host(s.qwin) if self._alive(s.qwin) else None
             if host is not None and not host.isHidden():
                 continue                # Krita PS: a tool's own options bar is shown
             if self._alive(s.native) and s.native.isVisible() == hide:
