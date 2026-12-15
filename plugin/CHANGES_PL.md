@@ -145,7 +145,18 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
-## Wersja en26 — Blend If jako właściwość warstwy, wszystkie kanały naraz (łatka `0020`)
+## Wersja en27 — Density i Feather maski warstwy (łatka `0020`)
+
+Wymaga Krita PS z poziomem silnika 13.
+
+- **Density** (0–100 %) i **Feather** (piksele) maski warstwy, jak w panelu Properties Photoshopa. Działają na żywo podczas rysowania warstwy, a piksele maski się nie zmieniają: Density zamienia czerń maski w szarość (przy 50 % warstwa jest widoczna w połowie), Feather rozmywa krawędź maski.
+- Panel **Properties** wtyczki pokazuje oba suwaki, gdy edytowana jest maska warstwy (klik w miniaturę maski). Zmiany widać od razu; po chwili bez ruchu suwaka zapisują się jako **jeden krok Cofnij**.
+- Zapis w .kra (atrybuty maski `ps-mask-density`, `ps-mask-feather`). Skrypty: `Node.psMaskDensity()`, `psMaskFeather()`, `setPsMaskDensity(v, undoable=False)`, `setPsMaskFeather(v, undoable=False)`.
+- PSD: Density i Feather nie są jeszcze zapisywane w pliku PSD (maska trafia tam bez nich).
+
+Testy: sonda w prawdziwym oknie Krity (18 sprawdzeń) — Density 50 % (piksel w połowie, Cofnij/Ponów, zapis i odczyt .kra) i Feather (miękka krawędź, maska bez zmian).
+
+## Wersja en26 — Blend If jako właściwość warstwy, wszystkie kanały naraz (łatka `0020`, poziom 12)
 
 Wymaga Krita PS z poziomem silnika 12.
 

@@ -1,3 +1,118 @@
+diff --git a/libs/image/kis_mask.cc b/libs/image/kis_mask.cc
+index 2afe6a7..5a765e0 100644
+--- a/libs/image/kis_mask.cc
++++ b/libs/image/kis_mask.cc
+@@ -33,6 +33,11 @@
+ #include "kis_raster_keyframe_channel.h"
+ #include "KisSafeNodeProjectionStore.h"
+ #include "kis_ps_blend_if.h"
++#include "kis_gaussian_kernel.h"
++#include "kis_sequential_iterator.h"
++#include "KisImageResolutionProxy.h"
++#include <QtMath>
++#include <QBitArray>
+ #include "kis_group_layer.h"
+ 
+ 
+@@ -288,6 +293,51 @@ bool KisMask::paintsOutsideSelection() const
+     return false;
+ }
+ 
++namespace {
++/**
++ * ps_tools patch (0021): Photoshop's Density and Feather of a layer mask -
++ * node properties "ps-mask-density" (0..100 %) and "ps-mask-feather"
++ * (pixels) of a transparency mask.
++ */
++bool psMaskEffects(const KisMask *mask, int &density, qreal &feather)
++{
++    if (!mask->inherits("KisTransparencyMask")) return false;
++    density = qBound(0, mask->nodeProperties().intProperty(QStringLiteral("ps-mask-density"), 100), 100);
++    feather = qBound(0.0, mask->nodeProperties().doubleProperty(QStringLiteral("ps-mask-feather"), 0.0), 1000.0);
++    return density < 100 || feather > 0.0;
++}
++
++KisSelectionSP psMaskWithEffects(KisSelectionSP selection, const QRect &rect, int density, qreal feather)
++{
++    KisPixelSelectionSP src = selection->pixelSelection();
++    KisSelectionSP result = new KisSelection(src, KritaUtils::CopySnapshot,
++                                             src->defaultBounds(), selection->resolutionProxy());
++    KisPixelSelectionSP dst = result->pixelSelection();
++
++    const int lod = src->defaultBounds()->currentLevelOfDetail();
++    const qreal radius = feather / qreal(1 << qMax(0, lod));
++    if (radius > 0.0) {
++        // Photoshop's Feather: a Gaussian blur of the mask
++        KisGaussianKernel::applyGaussian(dst, rect, radius, radius, QBitArray(), nullptr);
++    }
++    if (density < 100) {
++        // Photoshop's Density: black becomes (100 - density)% gray
++        const int keep = density * 255 / 100;
++        quint8 lut[256];
++        for (int v = 0; v < 256; v++) {
++            lut[v] = quint8(255 - ((255 - v) * keep + 127) / 255);
++        }
++        KisSequentialIterator it(dst, rect);
++        while (it.nextPixel()) {
++            quint8 *p = it.rawData();
++            *p = lut[*p];
++        }
++    }
++    return result;
++}
++
++} // namespace
++
+ void KisMask::apply(KisPaintDeviceSP projection, const QRect &applyRect, const QRect &needRect, PositionToFilthy maskPos, KisRenderPassFlags flags) const
+ {
+     // ps_tools patch: a "Blend If (...)" mask only carries the settings of
+@@ -333,6 +383,14 @@ void KisMask::apply(KisPaintDeviceSP projection, const QRect &applyRect, const Q
+                 m_d->safeProjection->releaseDevice();
+             }
+ 
++            // ps_tools patch (0021): Photoshop's Density and Feather of a
++            // layer mask - applied to a copy of the mask, live
++            int density = 100;
++            qreal feather = 0.0;
++            if (psMaskEffects(this, density, feather)) {
++                effectiveSelection = psMaskWithEffects(effectiveSelection, applyRect, density, feather);
++            }
++
+             mergeInMaskInternal(projection, effectiveSelection, applyRect, needRect, maskPos, flags);
+         }
+ 
+@@ -379,6 +437,15 @@ QRect KisMask::needRect(const QRect &rect,  PositionToFilthy pos) const
+     if (psBlendIf::isSettingsMask(this)) {
+         return resultRect;
+     }
++    // ps_tools patch (0021): with Density or Feather the mask reaches beyond
++    // its own pixels (a lower density shows the layer everywhere)
++    {
++        int density = 100;
++        qreal feather = 0.0;
++        if (psMaskEffects(this, density, feather)) {
++            return resultRect;
++        }
++    }
+     if (m_d->selection) {
+         QRect selectionExtent = m_d->selection->selectedRect();
+ 
+@@ -397,6 +464,15 @@ QRect KisMask::needRect(const QRect &rect,  PositionToFilthy pos) const
+ 
+ QRect KisMask::changeRect(const QRect &rect, PositionToFilthy pos) const
+ {
++    // ps_tools patch (0021): a feathered mask spreads a change of its own
++    // pixels over the blur radius
++    int density = 100;
++    qreal feather = 0.0;
++    if (pos == N_FILTHY && psMaskEffects(this, density, feather) && feather > 0.0) {
++        const int lod = m_d->selection ? m_d->selection->pixelSelection()->defaultBounds()->currentLevelOfDetail() : 0;
++        const int margin = qCeil(3.0 * feather / qreal(1 << qMax(0, lod))) + 1;
++        return rect.adjusted(-margin, -margin, margin, margin);
++    }
+     return KisMask::needRect(rect, pos);
+ }
+ 
 diff --git a/libs/image/kis_ps_blend_if.h b/libs/image/kis_ps_blend_if.h
 index 8bb1c36..5b8f89a 100644
 --- a/libs/image/kis_ps_blend_if.h
@@ -302,7 +417,7 @@ index 8bb1c36..5b8f89a 100644
          bool changes = false;
          for (int i = 0; i < n && !changes; i++) changes = factor[i] < 1.0f;
 diff --git a/libs/image/kis_ps_layers.h b/libs/image/kis_ps_layers.h
-index 906176e..c9f30ec 100644
+index 906176e..31b86d3 100644
 --- a/libs/image/kis_ps_layers.h
 +++ b/libs/image/kis_ps_layers.h
 @@ -25,6 +25,10 @@
@@ -324,7 +439,7 @@ index 906176e..c9f30ec 100644
  #include "kis_layer_properties_icons.h"
  #include "kis_command_utils.h"
  #include "commands/kis_node_property_list_command.h"
-@@ -233,6 +238,75 @@ struct MoveClipRules
+@@ -233,6 +238,119 @@ struct MoveClipRules
  
  typedef QSharedPointer<MoveClipRules> MoveClipRulesSP;
  
@@ -370,6 +485,50 @@ index 906176e..c9f30ec 100644
 +};
 +
 +/**
++ * patches/0021: Density / Feather of a layer mask (node properties, see
++ * KisMask::apply). Sets the property and redraws the layer the mask is on
++ * (a lower density or a feather reach beyond the mask's own pixels).
++ */
++inline void setMaskPropertyNoRedraw(KisNodeSP mask, const QString &name, const QVariant &value)
++{
++    if (!mask) return;
++    mask->setNodeProperty(name, value);
++}
++
++inline KisNodeSP maskRedrawTarget(KisNodeSP mask)
++{
++    return mask && mask->parent() ? mask->parent() : mask;
++}
++
++/// Undoable change of a node property that changes how the node looks.
++class NodePropertyCommand : public KUndo2Command
++{
++public:
++    NodePropertyCommand(KisNodeSP node, const QString &name, const QVariant &value,
++                        const KUndo2MagicString &text, KUndo2Command *parent = nullptr)
++        : KUndo2Command(text, parent),
++          m_node(node),
++          m_name(name),
++          m_old(node->nodeProperties().property(name)),
++          m_new(value)
++    {
++    }
++    void redo() override { apply(m_new); }
++    void undo() override { apply(m_old); }
++private:
++    void apply(const QVariant &value)
++    {
++        m_node->setNodeProperty(m_name, value);
++        KisNodeSP target = maskRedrawTarget(m_node);
++        if (target) target->setDirty();
++    }
++    KisNodeSP m_node;
++    QString m_name;
++    QVariant m_old;
++    QVariant m_new;
++};
++
++/**
 + * Documents made before patches/0020 keep Blend If in the name of a
 + * "Blend If (...)" transparency mask. Turns every visible such mask into
 + * the layer's property (when the layer has none yet) and returns the masks
@@ -401,7 +560,7 @@ index 906176e..c9f30ec 100644
  
  #endif
 diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
-index 7e1dd37..3ad3a10 100644
+index 7e1dd37..1b1456b 100644
 --- a/libs/libkis/Node.cpp
 +++ b/libs/libkis/Node.cpp
 @@ -48,6 +48,8 @@
@@ -413,10 +572,57 @@ index 7e1dd37..3ad3a10 100644
  #include <KisNodeRefreshStrokeStrategy.h>
  #include <opengl/KisGpuAdjustmentPreview.h>
  #include "Channel.h"
-@@ -574,6 +576,36 @@ void Node::refresh()
+@@ -574,6 +576,83 @@ void Node::refresh()
      KisNodeRefreshStrokeStrategy::requestRefresh(d->image.toStrongRef(), d->node);
  }
  
++int Node::psMaskDensity() const
++{
++    if (!d->node) return 100;
++    return d->node->nodeProperties().intProperty(QStringLiteral("ps-mask-density"), 100);
++}
++
++double Node::psMaskFeather() const
++{
++    if (!d->node) return 0.0;
++    return d->node->nodeProperties().doubleProperty(QStringLiteral("ps-mask-feather"), 0.0);
++}
++
++namespace {
++void setPsMaskProperty(KisNodeSP node, KisImageSP image, const QString &name, const QVariant &value,
++                       const KUndo2MagicString &text, bool undoable)
++{
++    if (!node || !node->inherits("KisTransparencyMask")) return;
++    if (undoable && image) {
++        KUndo2Command *cmd = new psLayers::NodePropertyCommand(node, name, value, text);
++        if (!KisNodeRefreshStrokeStrategy::requestCommand(image, psLayers::maskRedrawTarget(node), cmd, true)) {
++            image->undoAdapter()->addCommand(cmd);
++        }
++        return;
++    }
++    if (node->nodeProperties().property(name) == value) return;
++    psLayers::setMaskPropertyNoRedraw(node, name, value);
++    KisNodeSP target = psLayers::maskRedrawTarget(node);
++    if (image) {
++        KisNodeRefreshStrokeStrategy::requestRefresh(image, target);
++    } else {
++        target->setDirty();
++    }
++}
++}
++
++void Node::setPsMaskDensity(int density, bool undoable)
++{
++    setPsMaskProperty(d->node, d->image.toStrongRef(), QStringLiteral("ps-mask-density"),
++                      qBound(0, density, 100), kundo2_i18n("Mask Density"), undoable);
++}
++
++void Node::setPsMaskFeather(double feather, bool undoable)
++{
++    setPsMaskProperty(d->node, d->image.toStrongRef(), QStringLiteral("ps-mask-feather"),
++                      qBound(0.0, feather, 1000.0), kundo2_i18n("Mask Feather"), undoable);
++}
++
 +QString Node::psBlendIf() const
 +{
 +    if (!d->node) return QString();
@@ -451,10 +657,10 @@ index 7e1dd37..3ad3a10 100644
  QByteArray Node::pixelData(int x, int y, int w, int h) const
  {
 diff --git a/libs/libkis/Node.h b/libs/libkis/Node.h
-index 8f7da6d..ea19e12 100644
+index 8f7da6d..5fbb7c1 100644
 --- a/libs/libkis/Node.h
 +++ b/libs/libkis/Node.h
-@@ -334,6 +334,23 @@ public Q_SLOTS:
+@@ -334,6 +334,45 @@ public Q_SLOTS:
       */
      void refresh();
  
@@ -474,6 +680,28 @@ index 8f7da6d..ea19e12 100644
 +     * An empty text removes Blend If.
 +     */
 +    void setPsBlendIf(const QString &text, bool undoable = false);
++
++    /**
++     * @brief psMaskDensity Photoshop's Density of a layer mask (a
++     * transparency mask), 0..100 % (Krita PS, patches/0021): at 100 the mask
++     * works fully, at 0 not at all - black in the mask becomes (100 - density)
++     * % gray.
++     */
++    int psMaskDensity() const;
++
++    /**
++     * @brief psMaskFeather Photoshop's Feather of a layer mask, in pixels: the
++     * mask is blurred while the layer is drawn (its pixels do not change).
++     */
++    double psMaskFeather() const;
++
++    /// Sets the Density (0..100) of a transparency mask and redraws its
++    /// layer; with \p undoable as one step of Krita's undo history.
++    void setPsMaskDensity(int density, bool undoable = false);
++
++    /// Sets the Feather (pixels, 0..1000) of a transparency mask and redraws
++    /// its layer; with \p undoable as one step of Krita's undo history.
++    void setPsMaskFeather(double feather, bool undoable = false);
 +
      /**
       * @brief pixelData reads the given rectangle from the Node's paintable pixels, if those
@@ -535,20 +763,24 @@ index 283ded0..e0232d4 100644
  
  KisNodeSP findOnlyTransparencyMask(KisNodeSP node, FlattenedNode::Type type)
 diff --git a/plugins/extensions/pykrita/sip/krita/Node.sip b/plugins/extensions/pykrita/sip/krita/Node.sip
-index e759439..f673705 100644
+index e759439..3656d18 100644
 --- a/plugins/extensions/pykrita/sip/krita/Node.sip
 +++ b/plugins/extensions/pykrita/sip/krita/Node.sip
-@@ -62,6 +62,8 @@ public Q_SLOTS:
+@@ -62,6 +62,12 @@ public Q_SLOTS:
      bool hasKeyframeAtTime(int frameNumber);
      void setVisible(bool value);
      void refresh();
 +    QString psBlendIf() const;
 +    void setPsBlendIf(const QString &text, bool undoable = false);
++    int psMaskDensity() const;
++    double psMaskFeather() const;
++    void setPsMaskDensity(int density, bool undoable = false);
++    void setPsMaskFeather(double feather, bool undoable = false);
      QByteArray pixelData(int x, int y, int w, int h) const;
      QByteArray pixelDataAtTime(int x, int y, int w, int h, int time) const;
      QByteArray projectionPixelData(int x, int y, int w, int h) const;
 diff --git a/plugins/impex/libkra/kis_kra_loader.cpp b/plugins/impex/libkra/kis_kra_loader.cpp
-index c540338..bb8c0b7 100644
+index c540338..a7421f6 100644
 --- a/plugins/impex/libkra/kis_kra_loader.cpp
 +++ b/plugins/impex/libkra/kis_kra_loader.cpp
 @@ -5,6 +5,7 @@
@@ -575,7 +807,7 @@ index c540338..bb8c0b7 100644
      if (!visitor.warningMessages().isEmpty()) {
          m_d->warningMessages.append(visitor.warningMessages());
      }
-@@ -1044,6 +1054,11 @@ KisNodeSP KisKraLoader::loadNode(const QDomElement& element, KisImageSP image)
+@@ -1044,6 +1054,20 @@ KisNodeSP KisKraLoader::loadNode(const QDomElement& element, KisImageSP image)
          }
      }
  
@@ -583,12 +815,21 @@ index c540338..bb8c0b7 100644
 +    if (element.hasAttribute(psBlendIf::propertyName())) {
 +        node->setNodeProperty(psBlendIf::propertyName(), element.attribute(psBlendIf::propertyName()));
 +    }
++    // ps_tools patch (0021): Density / Feather of a layer mask
++    if (element.hasAttribute(QStringLiteral("ps-mask-density"))) {
++        node->setNodeProperty(QStringLiteral("ps-mask-density"),
++                              qBound(0, element.attribute(QStringLiteral("ps-mask-density")).toInt(), 100));
++    }
++    if (element.hasAttribute(QStringLiteral("ps-mask-feather"))) {
++        node->setNodeProperty(QStringLiteral("ps-mask-feather"),
++                              qBound(0.0, KisDomUtils::toDouble(element.attribute(QStringLiteral("ps-mask-feather"))), 1000.0));
++    }
 +
      if (node->inherits("KisGroupLayer")) {
          if (element.hasAttribute(PASS_THROUGH_MODE)) {
              bool value = element.attribute(PASS_THROUGH_MODE, "0") != "0";
 diff --git a/plugins/impex/libkra/kis_kra_savexml_visitor.cpp b/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
-index ff9de80..09ef2f8 100644
+index ff9de80..6175aad 100644
 --- a/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
 +++ b/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
 @@ -6,6 +6,7 @@
@@ -614,6 +855,27 @@ index ff9de80..09ef2f8 100644
      Q_FOREACH (KisNodeSP node, m_selectedNodes) {
          if (node.data() == layer) {
              el.setAttribute("selected", "true");
+@@ -435,6 +444,20 @@ void KisSaveXmlVisitor::saveMask(QDomElement & el, const QString & maskType, con
+     el.setAttribute(COLOR_LABEL, mask->colorLabelIndex());
+     el.setAttribute(VISIBLE_IN_TIMELINE, mask->isPinnedToTimeline());
+ 
++    // ps_tools patch (0021): Density / Feather of a layer mask
++    if (maskType == TRANSPARENCY_MASK) {
++        const KoProperties &props = mask->nodeProperties();
++        if (props.contains(QStringLiteral("ps-mask-density")) &&
++            props.intProperty(QStringLiteral("ps-mask-density"), 100) != 100) {
++            el.setAttribute(QStringLiteral("ps-mask-density"), props.intProperty(QStringLiteral("ps-mask-density"), 100));
++        }
++        if (props.contains(QStringLiteral("ps-mask-feather")) &&
++            props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0) > 0.0) {
++            el.setAttribute(QStringLiteral("ps-mask-feather"),
++                            KisDomUtils::toString(props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0)));
++        }
++    }
++
+     if (maskType == SELECTION_MASK) {
+         el.setAttribute(ACTIVE, mask->nodeProperties().boolProperty("active"));
+     } else if (maskType == COLORIZE_MASK) {
 diff --git a/plugins/impex/psd/psd_loader.cpp b/plugins/impex/psd/psd_loader.cpp
 index 9aa33a2..93154f7 100644
 --- a/plugins/impex/psd/psd_loader.cpp

@@ -147,7 +147,8 @@ class Probe(object):
                   self.c_new_layer_in_stack, self.c_new_layer_above_group,
                   self.c_move_into_stack, self.c_move_out_of_stack, self.c_group_stack,
                   self.c_filter_on_mask, self.c_levels_on_mask, self.c_layer_to_mask_gray,
-                  self.c_adjustment_mask_no_hole, self.c_apply_layer_mask]
+                  self.c_adjustment_mask_no_hole, self.c_apply_layer_mask,
+                  self.c_mask_density, self.c_mask_feather]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -446,6 +447,68 @@ class Probe(object):
         right = bytes(a.pixelData(W - 5, 5, 1, 1))[3]
         check("apply_layer_mask", kids == [] and left == 0 and right == 255,
               kids=kids, left_alpha=left, right_alpha=right)
+
+
+    def _red_over_white(self, mask_bytes):
+        self.paint("White", rgb=(255, 255, 255))
+        red = self.paint("Red", rgb=(255, 0, 0), above=self.find("White"))
+        mask = self.doc.createTransparencyMask("Mask")
+        red.addChildNode(mask, None)
+        mask.setPixelData(bytes(mask_bytes), 0, 0, W, H)
+        return red, mask
+
+    def c_mask_density(self, view):
+        """Density 50 %: a black mask shows the layer at half; one undo step;
+        kept in .kra"""
+        if not hasattr(Krita.instance().activeDocument().rootNode(), "psMaskDensity"):
+            check("mask_density", False, error="no Node.psMaskDensity (engine level < 13)")
+            return
+        red, mask = self._red_over_white(b"\x00" * (W * H))
+        yield from self.wait_idle()
+        hidden = pixel(self.doc, 5, 5)
+        mask.setPsMaskDensity(50, True)
+        yield from self.wait_idle()
+        half = pixel(self.doc, 5, 5)
+        act("edit_undo")
+        yield from self.wait_idle()
+        undone = (mask.psMaskDensity(), pixel(self.doc, 5, 5))
+        act("edit_redo")
+        yield from self.wait_idle()
+        import tempfile
+        path = os.path.join(tempfile.gettempdir(), "layers_probe_density.kra")
+        self.doc.saveAs(path)
+        yield from self.wait_idle()
+        back = Krita.instance().openDocument(path)
+        kept = None
+        if back is not None:
+            back.waitForDone()
+            r = next((n for n in back.rootNode().childNodes() if n.name() == "Red"), None)
+            m = next((c for c in r.childNodes() if c.type() == "transparencymask"), None) if r else None
+            kept = m.psMaskDensity() if m is not None else None
+            back.close()
+        check("mask_density", hidden[1] > 250 and 115 <= half[1] <= 140 and half[0] > 250
+              and undone[0] == 100 and undone[1][1] > 250 and kept == 50,
+              hidden=hidden, half=half, after_undo=undone, kept_in_kra=kept)
+
+    def c_mask_feather(self, view):
+        """Feather blurs the mask edge while drawing (the mask stays sharp)"""
+        if not hasattr(Krita.instance().activeDocument().rootNode(), "psMaskFeather"):
+            check("mask_feather", False, error="no Node.psMaskFeather (engine level < 13)")
+            return
+        data = bytearray(W * H)
+        for y in range(H):
+            for x in range(W // 2, W):
+                data[y * W + x] = 255
+        red, mask = self._red_over_white(data)
+        yield from self.wait_idle()
+        x = W // 2 - 2
+        sharp = pixel(self.doc, x, 20)
+        mask.setPsMaskFeather(6.0)
+        yield from self.wait_idle()
+        soft = pixel(self.doc, x, 20)
+        raw = bytes(mask.pixelData(x, 20, 1, 1))[0]
+        check("mask_feather", sharp[1] > 250 and 30 < soft[1] < 245 and raw == 0,
+              sharp=sharp, feathered=soft, mask_pixel=raw)
 
 
 class LayersProbeExtension(Extension):

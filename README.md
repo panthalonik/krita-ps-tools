@@ -25,7 +25,8 @@ Ctrl+Alt+G tworzy / zwalnia clipping, a przesuwane i nowe warstwy dołączają d
 stosu clippingu lub z niego wychodzą w tym samym kroku Cofnij. Filtry i
 korekcje (Levels, Curves…) działają na maskach, a obraz wklejony do maski
 zachowuje odcienie szarości. Blend If jest właściwością warstwy, z ustawieniami
-Gray, Red, Green i Blue jednocześnie, jak Blending Options w Photoshopie.
+Gray, Red, Green i Blue jednocześnie, jak Blending Options w Photoshopie, a
+maska warstwy ma Density i Feather (panel Properties).
 
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
 Photoshopie. W oficjalnej Kricie wtyczka liczy je sama (z odświeżaniem po

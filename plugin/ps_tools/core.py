@@ -272,7 +272,9 @@ def engine_level():
           clipping stacks, filters on masks, masks on "Copy" adjustment
           layers (see native_layers()),
     12 = + Blend If is a property of the layer, all four channels at once
-          (Node.psBlendIf() / setPsBlendIf(), see native_blend_if_property())."""
+          (Node.psBlendIf() / setPsBlendIf(), see native_blend_if_property()),
+    13 = + Density and Feather of a layer mask (Node.psMaskDensity() /
+          psMaskFeather() / setPsMaskDensity() / setPsMaskFeather())."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

@@ -85,7 +85,11 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       "ps-blend-if") and PSD (all blending ranges), Node.psBlendIf() /
 ///       setPsBlendIf(); "Blend If (...)" masks of older .kra files are
 ///       turned into the property when the file is opened
-static const int PS_TOOLS_ENGINE_LEVEL = 12;
+///  13 = + Density and Feather of a layer mask (0021): node properties
+///       "ps-mask-density" / "ps-mask-feather" of a transparency mask, applied
+///       live while the layer is drawn, saved in .kra; Node.psMaskDensity() /
+///       psMaskFeather() / setPsMaskDensity() / setPsMaskFeather()
+static const int PS_TOOLS_ENGINE_LEVEL = 13;
 
 namespace {
 void watchCameraRawGpuSetting();
