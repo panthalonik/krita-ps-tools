@@ -145,6 +145,18 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en33 — Spot Healing, Clone „Current & Below”, Quick Selection, Select and Mask (łatki `0026`, `0027`)
+
+Wymaga Krita PS z poziomem silnika 19.
+
+- **Spot Healing Brush** (nowe narzędzie, w grupie z Smart Patch): malujesz po skazie, a po puszczeniu przycisku miejsce wypełnia się treścią z otoczenia (ten sam silnik co Content-Aware Fill, w tle, jeden krok Cofnij). Rozmiar = rozmiar pędzla (`[` `]`). Opcja **Sample**: Current Layer / Current & Below / All Layers — z dwiema ostatnimi można retuszować na pustej warstwie nad zdjęciem, jak w Photoshopie. Aktywne zaznaczenie ogranicza poprawkę.
+- **Clone / Healing „Current & Below”**: w ustawieniach pędzla klonującego (Painting Mode) nowa opcja „Clone From Current && Below” — próbkuje aktywną warstwę i wszystkie widoczne pod nią (bez warstw powyżej), także gdy malujesz na pustej warstwie. Działa z Healing. Próbkowany jest stan sprzed pociągnięcia (bez „powielania” tego, co właśnie namalowałeś); obraz jest liczony tylko tam, gdzie pędzel go potrzebuje.
+- **Quick Selection Tool** (nowe narzędzie, w grupie z Object Selection i Magic Wand): malujesz po obiekcie, a zaznaczenie samo rozrasta się do jego krawędzi. Podgląd (niebieski) pokazuje się już w trakcie malowania. Po pierwszym pociągnięciu narzędzie samo dodaje do zaznaczenia (jak w Photoshopie), Alt odejmuje, Shift dodaje. Rozmiar w opcjach narzędzia i klawiszami `[` `]`. Działa podziałem grafu (kolory spod pociągnięć kontra kolory wokół), bez AI; gdy obiekt jest większy niż obszar wokół pociągnięcia, obszar się powiększa.
+- **Select and Mask…** (menu Select, przycisk na pasku zaznaczenia): okno z podglądem (Overlay / On Black / On White / Black & White / On Layers) i suwakami jak w Photoshopie: **Radius** (wykrywanie krawędzi — w pasie wokół krawędzi przezroczystość każdego piksela liczona z jego koloru między kolorem obiektu a tła: włosy, futro, liście), **Smooth**, **Feather**, **Contrast**, **Shift Edge**. **Output To**: Selection / Layer Mask / New Layer with Layer Mask. Ustawienia mogą być zapamiętane.
+- **Content-Aware Fill** jest też w menu Edit.
+
+Testy: sonda w prawdziwym oknie Krity (33 sprawdzenia) — Spot Healing usuwa czerwony kwadrat z prążków (64/64 pikseli zgodnych, jeden krok Cofnij), z „Current & Below” na pustej warstwie wypełnia tylko pustą warstwę; klonowanie „Current & Below” na pustej warstwie kopiuje kolor warstwy spod spodu (bez opcji — nic); Quick Selection zaznacza czerwony kwadrat na zaszumionym tle krótkim pociągnięciem, a drugie pociągnięcie dodaje zielony kwadrat; Select and Mask z Radius 12 przesuwa zaznaczenie wychodzące 8 px poza krawędź dokładnie na granicę kolorów, Output To Layer Mask tworzy maskę i odznacza.
+
 ## Wersja en32 — szybsze malowanie pod warstwami korekcyjnymi (łatka `0025`)
 
 Wymaga Krita PS z poziomem silnika 18.

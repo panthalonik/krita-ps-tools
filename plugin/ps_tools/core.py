@@ -286,7 +286,9 @@ def engine_level():
           compositing); brush sampling follows the Color Sampler setting,
     17 = + Object Selection Tool and Content-Aware Fill,
     18 = + the image under the active layer kept between strokes, colour
-          adjustments one over another applied in one pass."""
+          adjustments one over another applied in one pass,
+    19 = + Spot Healing Brush, Clone / Healing "Current & Below", Quick
+          Selection Tool, Select and Mask."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

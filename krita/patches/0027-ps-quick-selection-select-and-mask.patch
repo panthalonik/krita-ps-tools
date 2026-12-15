@@ -1,0 +1,1992 @@
+diff --git a/krita/CMakeLists.txt b/krita/CMakeLists.txt
+index e47ec92..00763ce 100644
+--- a/krita/CMakeLists.txt
++++ b/krita/CMakeLists.txt
+@@ -126,17 +126,12 @@ endif()
+ # make a change that applies to all systems, remove any conditions. The version
+ # you specify should always be one higher than any version number you see here,
+ # no matter what you're doing. Do not re-use versions.
+-if(ANDROID)
+-    # Android had interface scaling and supporter benefit menu options added.
+-    set(KRITA5_XMLGUI_VERSION 544)
+-else()
+-    # Other systems aren't affected, they keep using the previous version.
+-    set(KRITA5_XMLGUI_VERSION 543)
+-endif()
++# ps_tools patch (0027): Content-Aware Fill and Select and Mask in the menus
++set(KRITA5_XMLGUI_VERSION 545)
+ 
+ # After updating the version number properly, put the new hash that the CMake
+ # error lists as the "actual hash" here.
+-set(krita5_xmlgui_hash_expected "b74fdc4f3bafac700be2db906a424542")
++set(krita5_xmlgui_hash_expected "4a38e1df1078afad93a4deb01cb63f2e")
+ 
+ # You can stop reading now, the stuff that follows doesn't need to be modified.
+ # ==============================================================================
+diff --git a/krita/krita5.xmlgui b/krita/krita5.xmlgui
+index a1cd0da..4f27b54 100644
+--- a/krita/krita5.xmlgui
++++ b/krita/krita5.xmlgui
+@@ -66,6 +66,7 @@ xsi:schemaLocation="http://www.kde.org/standards/kxmlgui/1.0  http://www.kde.org
+       <Action name="fill_selection_foreground_color"/>
+       <Action name="fill_selection_background_color"/>
+       <Action name="fill_selection_pattern"/>
++      <Action name="ps_content_aware_fill"/>
+       <Menu name="fill_special">
+         <text>Fill Special</text>
+         <Action name="fill_selection_foreground_color_opacity"/>
+@@ -338,6 +339,7 @@ xsi:schemaLocation="http://www.kde.org/standards/kxmlgui/1.0  http://www.kde.org
+       <Action name="selectionscale"/>
+       <Separator/>
+       <Action name="colorrange"/>
++      <Action name="ps_select_and_mask"/>
+       <Menu name="selectopaquemenu">
+         <text>Select &amp;Opaque</text>
+         <Action name="selectopaque"/>
+diff --git a/krita/kritamenu.action b/krita/kritamenu.action
+index 10ce276..b91a7e9 100644
+--- a/krita/kritamenu.action
++++ b/krita/kritamenu.action
+@@ -332,6 +332,18 @@
+       <isCheckable>false</isCheckable>
+       <statusTip></statusTip>
+     </Action>
++    <Action name="ps_select_and_mask">
++      <icon>selection-mode_mask</icon>
++      <text>Select and Mask...</text>
++      <whatsThis></whatsThis>
++      <toolTip>Select and Mask: refine the edge of the selection (hair, fur)</toolTip>
++      <iconText>Select and Mask</iconText>
++      <activationFlags>100000000</activationFlags>
++      <activationConditions>0</activationConditions>
++      <shortcut></shortcut>
++      <isCheckable>false</isCheckable>
++      <statusTip></statusTip>
++    </Action>
+     <Action name="cut_sharp">
+       <icon></icon>
+       <text>Cut (&amp;sharp)</text>
+diff --git a/libs/image/CMakeLists.txt b/libs/image/CMakeLists.txt
+index a13d751..91f7ea6 100644
+--- a/libs/image/CMakeLists.txt
++++ b/libs/image/CMakeLists.txt
+@@ -244,6 +244,7 @@ set(kritaimage_LIB_SRCS
+    kis_abstract_projection_plane.cpp
+    kis_layer_projection_plane.cpp
+    KisContentAwareFill.cpp
++   KisPsRefineEdge.cpp
+    kis_layer_utils.cpp
+    kis_mask_projection_plane.cpp
+    kis_projection_leaf.cpp
+diff --git a/libs/image/KisPsRefineEdge.cpp b/libs/image/KisPsRefineEdge.cpp
+new file mode 100644
+index 0000000..b0e7156
+--- /dev/null
++++ b/libs/image/KisPsRefineEdge.cpp
+@@ -0,0 +1,387 @@
++/*
++ *  ps_tools patch (0027): see KisPsRefineEdge.h
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisPsRefineEdge.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <deque>
++
++namespace KisPsRefineEdge {
++
++namespace {
++
++typedef std::vector<float> Plane;
++
++/// box blur (radius r) of \p src, separable, edges clamped
++void boxBlur(Plane &p, int w, int h, int r)
++{
++    if (r <= 0) return;
++    Plane tmp(p.size());
++    const float inv = 1.0f / (2 * r + 1);
++    for (int y = 0; y < h; y++) {
++        const float *row = p.data() + size_t(y) * w;
++        float *out = tmp.data() + size_t(y) * w;
++        double sum = 0.0;
++        for (int i = -r; i <= r; i++) sum += row[std::min(w - 1, std::max(0, i))];
++        for (int x = 0; x < w; x++) {
++            out[x] = float(sum * inv);
++            sum += row[std::min(w - 1, x + r + 1)] - row[std::max(0, x - r)];
++        }
++    }
++    for (int x = 0; x < w; x++) {
++        double sum = 0.0;
++        for (int i = -r; i <= r; i++) sum += tmp[size_t(std::min(h - 1, std::max(0, i))) * w + x];
++        for (int y = 0; y < h; y++) {
++            p[size_t(y) * w + x] = float(sum * inv);
++            sum += tmp[size_t(std::min(h - 1, y + r + 1)) * w + x] - tmp[size_t(std::max(0, y - r)) * w + x];
++        }
++    }
++}
++
++/// a Gaussian of sigma \p s: three box blurs
++void gaussian(Plane &p, int w, int h, double s)
++{
++    if (s < 0.3) return;
++    const double ideal = std::sqrt(12.0 * s * s / 3.0 + 1.0);
++    const int r = std::max(1, int(std::lround((ideal - 1.0) / 2.0)));
++    for (int i = 0; i < 3; i++) boxBlur(p, w, h, r);
++}
++
++/// grey morphology: dilate (max) or erode (min) with a square of radius r
++void morph(Plane &p, int w, int h, int r, bool dilate)
++{
++    if (r <= 0) return;
++    Plane tmp(p.size());
++    auto better = [dilate] (float a, float b) { return dilate ? a >= b : a <= b; };
++    // a sliding window extreme with a monotonic deque, rows then columns
++    std::deque<int> q;
++    for (int y = 0; y < h; y++) {
++        const float *row = p.data() + size_t(y) * w;
++        q.clear();
++        int next = 0;
++        for (int x = 0; x < w; x++) {
++            while (next < w && next <= x + r) {
++                while (!q.empty() && better(row[next], row[q.back()])) q.pop_back();
++                q.push_back(next++);
++            }
++            while (q.front() < x - r) q.pop_front();
++            tmp[size_t(y) * w + x] = row[q.front()];
++        }
++    }
++    std::vector<float> col(h);
++    for (int x = 0; x < w; x++) {
++        for (int y = 0; y < h; y++) col[y] = tmp[size_t(y) * w + x];
++        q.clear();
++        int next = 0;
++        for (int y = 0; y < h; y++) {
++            while (next < h && next <= y + r) {
++                while (!q.empty() && better(col[next], col[q.back()])) q.pop_back();
++                q.push_back(next++);
++            }
++            while (q.front() < y - r) q.pop_front();
++            p[size_t(y) * w + x] = col[q.front()];
++        }
++    }
++}
++
++/// distance (chamfer 3-4, in px) of every pixel to the edge between a >= 0.5 and a < 0.5
++std::vector<float> edgeDistance(const Plane &a, int w, int h)
++{
++    const float inf = 1e9f;
++    std::vector<float> d(a.size(), inf);
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            const size_t i = size_t(y) * w + x;
++            const bool in = a[i] >= 0.5f;
++            if ((x > 0 && (a[i - 1] >= 0.5f) != in) || (x < w - 1 && (a[i + 1] >= 0.5f) != in) ||
++                (y > 0 && (a[i - w] >= 0.5f) != in) || (y < h - 1 && (a[i + w] >= 0.5f) != in)) {
++                d[i] = 0.0f;
++            }
++        }
++    }
++    const float s = 1.0f, dg = 1.4142f;
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            float &v = d[size_t(y) * w + x];
++            if (x > 0) v = std::min(v, d[size_t(y) * w + x - 1] + s);
++            if (y > 0) {
++                v = std::min(v, d[size_t(y - 1) * w + x] + s);
++                if (x > 0) v = std::min(v, d[size_t(y - 1) * w + x - 1] + dg);
++                if (x < w - 1) v = std::min(v, d[size_t(y - 1) * w + x + 1] + dg);
++            }
++        }
++    }
++    for (int y = h - 1; y >= 0; y--) {
++        for (int x = w - 1; x >= 0; x--) {
++            float &v = d[size_t(y) * w + x];
++            if (x < w - 1) v = std::min(v, d[size_t(y) * w + x + 1] + s);
++            if (y < h - 1) {
++                v = std::min(v, d[size_t(y + 1) * w + x] + s);
++                if (x < w - 1) v = std::min(v, d[size_t(y + 1) * w + x + 1] + dg);
++                if (x > 0) v = std::min(v, d[size_t(y + 1) * w + x - 1] + dg);
++            }
++        }
++    }
++    return d;
++}
++
++/// the mean colour (\p rgb: 3 floats per pixel) of the pixels with \p mask,
++/// near every pixel (normalized convolution at growing radii, the smallest
++/// with enough of them)
++void nearbyColour(const std::vector<float> &rgb, const std::vector<float> &mask, int w, int h, int radius,
++                  std::vector<float> &out, std::vector<uint8_t> &found)
++{
++    const size_t n = size_t(w) * h;
++    out.assign(n * 3, 0.0f);
++    found.assign(n, 0);
++    Plane weight(n), c[3] = {Plane(n), Plane(n), Plane(n)};
++    for (int r = std::max(1, radius), pass = 0; pass < 5; r *= 2, pass++) {
++        for (size_t i = 0; i < n; i++) {
++            const float m = mask[i];
++            weight[i] = m;
++            for (int k = 0; k < 3; k++) c[k][i] = m * rgb[i * 3 + k];
++        }
++        boxBlur(weight, w, h, r);
++        for (int k = 0; k < 3; k++) boxBlur(c[k], w, h, r);
++        bool missing = false;
++        const float enough = 0.5f / (2 * r + 1);       // about a line of such pixels
++        for (size_t i = 0; i < n; i++) {
++            if (found[i]) continue;
++            if (weight[i] > enough) {
++                for (int k = 0; k < 3; k++) out[i * 3 + k] = c[k][i] / weight[i];
++                found[i] = 1;
++            } else {
++                missing = true;
++            }
++        }
++        if (!missing) break;
++    }
++}
++
++/// the object / background colours near the edge, on a coarse grid (they
++/// change slowly): cell (x, y) covers pixels [x*f, x*f+f) x [y*f, y*f+f)
++struct ColourField {
++    int f = 1, gw = 0, gh = 0;
++    std::vector<float> F, B;
++    std::vector<uint8_t> hasF, hasB;
++
++    /// the field at a pixel (bilinear over the cells that have a colour)
++    bool sample(const std::vector<float> &field, const std::vector<uint8_t> &has, double x, double y, float out[3]) const
++    {
++        const double gx = (x + 0.5) / f - 0.5, gy = (y + 0.5) / f - 0.5;
++        const int x0 = int(std::floor(gx)), y0 = int(std::floor(gy));
++        const double tx = gx - x0, ty = gy - y0;
++        double sum[3] = {0, 0, 0}, wsum = 0.0;
++        for (int dy = 0; dy <= 1; dy++) for (int dx = 0; dx <= 1; dx++) {
++            const int cx = std::min(gw - 1, std::max(0, x0 + dx)), cy = std::min(gh - 1, std::max(0, y0 + dy));
++            const size_t c = size_t(cy) * gw + cx;
++            if (!has[c]) continue;
++            const double wt = (dx ? tx : 1 - tx) * (dy ? ty : 1 - ty) + 1e-6;
++            for (int k = 0; k < 3; k++) sum[k] += wt * field[c * 3 + k];
++            wsum += wt;
++        }
++        if (wsum <= 0.0) return false;
++        for (int k = 0; k < 3; k++) out[k] = float(sum[k] / wsum);
++        return true;
++    }
++};
++
++ColourField colourField(const uint8_t *rgb, const uint8_t *alpha, int w, int h, double R)
++{
++    ColourField cf;
++    cf.f = std::max(1, int(R / 3.0));
++    while (double(w / cf.f + 1) * double(h / cf.f + 1) > 4.0e6) cf.f++;
++    const int f = cf.f;
++    cf.gw = (w + f - 1) / f; cf.gh = (h + f - 1) / f;
++    const size_t gn = size_t(cf.gw) * cf.gh;
++    std::vector<float> colour(gn * 3, 0.0f);
++    Plane a(gn, 0.0f);
++    for (int gy = 0; gy < cf.gh; gy++) {
++        for (int gx = 0; gx < cf.gw; gx++) {
++            double sum[3] = {0, 0, 0}, as = 0.0; int cnt = 0;
++            for (int y = gy * f; y < std::min(h, gy * f + f); y++) {
++                for (int x = gx * f; x < std::min(w, gx * f + f); x++) {
++                    const size_t i = size_t(y) * w + x;
++                    for (int k = 0; k < 3; k++) sum[k] += rgb[i * 3 + k];
++                    as += alpha[i]; cnt++;
++                }
++            }
++            const size_t c = size_t(gy) * cf.gw + gx;
++            for (int k = 0; k < 3; k++) colour[c * 3 + k] = float(sum[k] / cnt);
++            a[c] = float(as / cnt / 255.0);
++        }
++    }
++    const std::vector<float> dist = edgeDistance(a, cf.gw, cf.gh);
++    const float band = float(R / f);
++    Plane fg(gn), bg(gn);
++    for (size_t c = 0; c < gn; c++) {
++        // known: outside the band (and its rim, so that thin bands have them)
++        const bool known = dist[c] > band - 1.5f;
++        fg[c] = (known && a[c] >= 0.98f) ? 1.0f : 0.0f;
++        bg[c] = (known && a[c] <= 0.02f) ? 1.0f : 0.0f;
++    }
++    const int r = std::max(1, int(std::ceil(R / f)));
++    nearbyColour(colour, fg, cf.gw, cf.gh, r, cf.F, cf.hasF);
++    nearbyColour(colour, bg, cf.gw, cf.gh, r, cf.B, cf.hasB);
++    return cf;
++}
++
++/// guided filter (He et al.) of p with the grey guide I, radius r
++void guidedFilter(const Plane &I, Plane &p, int w, int h, int r, float eps)
++{
++    const size_t n = size_t(w) * h;
++    Plane mI = I, mp = p, II(n), Ip(n);
++    for (size_t i = 0; i < n; i++) { II[i] = I[i] * I[i]; Ip[i] = I[i] * p[i]; }
++    boxBlur(mI, w, h, r); boxBlur(mp, w, h, r); boxBlur(II, w, h, r); boxBlur(Ip, w, h, r);
++    Plane a(n), b(n);
++    for (size_t i = 0; i < n; i++) {
++        const float var = II[i] - mI[i] * mI[i];
++        const float cov = Ip[i] - mI[i] * mp[i];
++        a[i] = cov / (var + eps);
++        b[i] = mp[i] - a[i] * mI[i];
++    }
++    boxBlur(a, w, h, r); boxBlur(b, w, h, r);
++    for (size_t i = 0; i < n; i++) p[i] = a[i] * I[i] + b[i];
++}
++
++inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
++
++} // namespace
++
++int reach(const Params &p)
++{
++    return int(std::ceil(p.radius + 3.0 * p.feather + std::abs(p.shiftEdge) / 100.0 * (p.radius / 2.0 + p.feather + 4.0))) + 4;
++}
++
++namespace {
++
++/// the whole refinement of one tile (\p ox, \p oy: where it is in the area)
++std::vector<uint8_t> refineTile(const uint8_t *rgb, const uint8_t *alpha, int w, int h, const Params &params,
++                                const ColourField *field, int ox, int oy)
++{
++    const size_t n = size_t(w) * h;
++    Plane a(n);
++    for (size_t i = 0; i < n; i++) a[i] = alpha[i] / 255.0f;
++
++    // Smooth: blur the edge, then back to (nearly) hard at the same place
++    if (params.smooth > 0) {
++        gaussian(a, w, h, params.smooth / 100.0 * 6.0);
++        for (size_t i = 0; i < n; i++) a[i] = clamp01((a[i] - 0.5f) / 0.25f + 0.5f);
++    }
++
++    // Edge detection: in the band, opacity from colour
++    if (params.radius >= 0.5 && field) {
++        const float R = float(params.radius);
++        const std::vector<float> dist = edgeDistance(a, w, h);
++        Plane soft = a;
++        gaussian(soft, w, h, 1.0);
++        Plane est = a;
++        for (int y = 0; y < h; y++) {
++            for (int x = 0; x < w; x++) {
++                const size_t i = size_t(y) * w + x;
++                if (dist[i] > R) continue;
++                float F[3], B[3];
++                if (!field->sample(field->F, field->hasF, x + ox, y + oy, F) ||
++                    !field->sample(field->B, field->hasB, x + ox, y + oy, B)) {
++                    est[i] = soft[i];
++                    continue;
++                }
++                double fb2 = 0.0, ib = 0.0;
++                for (int k = 0; k < 3; k++) {
++                    const double fb = F[k] - B[k];
++                    fb2 += fb * fb;
++                    ib += (rgb[i * 3 + k] - B[k]) * fb;
++                }
++                const float al = clamp01(float(ib / (fb2 + 1e-6)));
++                const float conf = float(fb2 / (fb2 + 40.0 * 40.0));     // object and background differ
++                est[i] = conf * al + (1.0f - conf) * soft[i];
++            }
++        }
++        // less noise, edges where the image has them
++        Plane grey(n);
++        for (size_t i = 0; i < n; i++) {
++            grey[i] = (0.299f * rgb[i * 3] + 0.587f * rgb[i * 3 + 1] + 0.114f * rgb[i * 3 + 2]) / 255.0f;
++        }
++        guidedFilter(grey, est, w, h, 2, 1e-3f);
++        for (size_t i = 0; i < n; i++) {
++            if (dist[i] > R) continue;
++            // full refinement inside the band, fading out at its rim
++            const float t = clamp01((R - dist[i]) / 1.5f);
++            a[i] = clamp01(t * est[i] + (1.0f - t) * a[i]);
++        }
++    }
++
++    // Feather
++    if (params.feather > 0.05) gaussian(a, w, h, params.feather / 2.0);
++
++    // Contrast
++    if (params.contrast > 0) {
++        const float k = 1.0f / std::max(0.01f, 1.0f - params.contrast / 100.0f);
++        for (size_t i = 0; i < n; i++) a[i] = clamp01((a[i] - 0.5f) * k + 0.5f);
++    }
++
++    // Shift Edge
++    if (params.shiftEdge != 0) {
++        const double px = std::abs(params.shiftEdge) / 100.0 * (params.radius / 2.0 + params.feather + 4.0);
++        morph(a, w, h, int(std::lround(px)), params.shiftEdge > 0);
++    }
++
++    std::vector<uint8_t> out(n);
++    for (size_t i = 0; i < n; i++) out[i] = uint8_t(std::lround(a[i] * 255.0f));
++    return out;
++}
++
++} // namespace
++
++std::vector<uint8_t> refine(const uint8_t *rgb, const uint8_t *alpha, int w, int h, const Params &params)
++{
++    const size_t n = size_t(w) * h;
++    std::vector<uint8_t> out(n);
++    if (w <= 0 || h <= 0) return out;
++
++    ColourField field;
++    const bool edge = params.radius >= 0.5;
++    if (edge) field = colourField(rgb, alpha, w, h, params.radius);
++
++    // in tiles, so that big areas need little memory; each tile with a
++    // margin wide enough for every step
++    const int tile = 768;
++    const int margin = int(std::ceil(params.radius + 3.0 * params.feather / 2.0 * 3.0 + 18.0 +
++                                     std::abs(params.shiftEdge) / 100.0 * (params.radius / 2.0 + params.feather + 4.0))) + 8;
++    for (int ty = 0; ty < h; ty += tile) {
++        for (int tx = 0; tx < w; tx += tile) {
++            const int x0 = std::max(0, tx - margin), y0 = std::max(0, ty - margin);
++            const int x1 = std::min(w, tx + tile + margin), y1 = std::min(h, ty + tile + margin);
++            const int tw = x1 - x0, th = y1 - y0;
++            std::vector<uint8_t> trgb(size_t(tw) * th * 3), ta(size_t(tw) * th);
++            bool any = false, all = true;
++            for (int y = 0; y < th; y++) {
++                std::copy(rgb + (size_t(y + y0) * w + x0) * 3, rgb + (size_t(y + y0) * w + x1) * 3,
++                          trgb.begin() + size_t(y) * tw * 3);
++                std::copy(alpha + size_t(y + y0) * w + x0, alpha + size_t(y + y0) * w + x1,
++                          ta.begin() + size_t(y) * tw);
++            }
++            for (uint8_t v : ta) { any |= v != 0; all &= v == 255; }
++            const int cx1 = std::min(w, tx + tile), cy1 = std::min(h, ty + tile);
++            if (!any || all) {
++                // nothing near an edge here
++                for (int y = ty; y < cy1; y++) std::fill(out.begin() + size_t(y) * w + tx, out.begin() + size_t(y) * w + cx1, all ? 255 : 0);
++                continue;
++            }
++            const std::vector<uint8_t> r = refineTile(trgb.data(), ta.data(), tw, th, params,
++                                                      edge ? &field : nullptr, x0, y0);
++            for (int y = ty; y < cy1; y++) {
++                std::copy(r.begin() + size_t(y - y0) * tw + (tx - x0), r.begin() + size_t(y - y0) * tw + (cx1 - x0),
++                          out.begin() + size_t(y) * w + tx);
++            }
++        }
++    }
++    return out;
++}
++
++} // namespace KisPsRefineEdge
+diff --git a/libs/image/KisPsRefineEdge.h b/libs/image/KisPsRefineEdge.h
+new file mode 100644
+index 0000000..726832b
+--- /dev/null
++++ b/libs/image/KisPsRefineEdge.h
+@@ -0,0 +1,43 @@
++/*
++ *  ps_tools patch (0027): the edge refinement of "Select and Mask" - no Qt,
++ *  no Krita, testable on its own.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_PS_REFINE_EDGE_H
++#define KIS_PS_REFINE_EDGE_H
++
++#include <cstdint>
++#include <vector>
++
++#include "kritaimage_export.h"
++
++namespace KisPsRefineEdge {
++
++struct Params {
++    double radius = 0.0;        // edge detection: the band (px) around the edge where
++                                // the object / background are told apart by colour
++    int smooth = 0;             // 0..100: rounds a jagged edge
++    double feather = 0.0;       // px: blurs the edge
++    int contrast = 0;           // 0..100 %: sharpens a soft edge
++    int shiftEdge = 0;          // -100..100 %: moves the edge out / in
++};
++
++/**
++ * Refines the selection \p alpha (one byte per pixel) of an area of the
++ * image \p rgb (3 bytes per pixel), \p width x \p height, like Photoshop's
++ * Select and Mask: Smooth, then in a band of \p radius around the edge each
++ * pixel's opacity from its colour between the nearby object and background
++ * colours (hair, fur, leaves), then Feather, Contrast and Shift Edge.
++ * Returns the new selection.
++ */
++KRITAIMAGE_EXPORT std::vector<uint8_t> refine(const uint8_t *rgb, const uint8_t *alpha,
++                                               int width, int height, const Params &params);
++
++/// how far the result can reach outside the selection (px)
++KRITAIMAGE_EXPORT int reach(const Params &params);
++
++} // namespace KisPsRefineEdge
++
++#endif // KIS_PS_REFINE_EDGE_H
+diff --git a/libs/ui/CMakeLists.txt b/libs/ui/CMakeLists.txt
+index ff86895..8a3ff51 100644
+--- a/libs/ui/CMakeLists.txt
++++ b/libs/ui/CMakeLists.txt
+@@ -145,6 +145,7 @@ set(kritaui_LIB_SRCS
+     kis_painting_assistants_decoration.cpp
+     kis_selection_actions_panel.cpp
+     KisPsContentAwareFillJob.cpp
++    dialogs/KisDlgPsSelectAndMask.cpp
+     kis_selection_actions_panel_handle.cpp
+     kis_selection_actions_panel_button.cpp
+     KisDecorationsManager.cpp
+diff --git a/libs/ui/dialogs/KisDlgPsSelectAndMask.cpp b/libs/ui/dialogs/KisDlgPsSelectAndMask.cpp
+new file mode 100644
+index 0000000..c30d19a
+--- /dev/null
++++ b/libs/ui/dialogs/KisDlgPsSelectAndMask.cpp
+@@ -0,0 +1,410 @@
++/*
++ *  ps_tools patch (0027): see KisDlgPsSelectAndMask.h
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisDlgPsSelectAndMask.h"
++
++#include <thread>
++#include <cstring>
++
++#include <QApplication>
++#include <QCheckBox>
++#include <QComboBox>
++#include <QDialogButtonBox>
++#include <QFormLayout>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QPainter>
++#include <QPushButton>
++#include <QVBoxLayout>
++
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <klocalizedstring.h>
++#include <KoColorSpace.h>
++#include <KoColorSpaceRegistry.h>
++#include <KoColorConversionTransformation.h>
++#include <kis_slider_spin_box.h>
++
++#include "KisViewManager.h"
++#include "kis_canvas2.h"
++#include "kis_action.h"
++#include "kis_action_manager.h"
++#include "kis_image.h"
++#include "kis_node.h"
++#include "kis_paint_device.h"
++#include "kis_pixel_selection.h"
++#include "kis_selection.h"
++#include "kis_default_bounds.h"
++#include "kis_processing_applicator.h"
++#include "kis_selection_tool_helper.h"
++
++namespace {
++
++/// the image (all layers) in \p rect as RGB, 3 bytes per pixel
++std::vector<uint8_t> readRgb(KisPaintDeviceSP device, const QRect &rect)
++{
++    const size_t n = size_t(rect.width()) * rect.height();
++    const KoColorSpace *cs = device->colorSpace();
++    const KoColorSpace *rgb8 = KoColorSpaceRegistry::instance()->rgb8();
++    std::vector<quint8> raw(n * cs->pixelSize());
++    device->readBytes(raw.data(), rect);
++    std::vector<quint8> bgra(n * 4);
++    if (*cs == *rgb8) {
++        memcpy(bgra.data(), raw.data(), n * 4);
++    } else {
++        cs->convertPixelsTo(raw.data(), bgra.data(), rgb8, quint32(n),
++                            KoColorConversionTransformation::internalRenderingIntent(),
++                            KoColorConversionTransformation::internalConversionFlags());
++    }
++    std::vector<uint8_t> rgb(n * 3);
++    for (size_t i = 0; i < n; i++) {
++        const quint8 *p = bgra.data() + i * 4;
++        const int a = p[3];
++        // transparent: checkerboard-neutral grey
++        rgb[i * 3 + 0] = quint8((p[2] * a + 128 * (255 - a)) / 255);
++        rgb[i * 3 + 1] = quint8((p[1] * a + 128 * (255 - a)) / 255);
++        rgb[i * 3 + 2] = quint8((p[0] * a + 128 * (255 - a)) / 255);
++    }
++    return rgb;
++}
++
++/// box-average reduction of a w x h image with \p channels bytes per pixel
++std::vector<uint8_t> reduce(const std::vector<uint8_t> &src, int w, int h, int channels, int dw, int dh)
++{
++    std::vector<uint8_t> out(size_t(dw) * dh * channels);
++    for (int y = 0; y < dh; y++) {
++        const int y0 = int(size_t(y) * h / dh), y1 = std::max(y0 + 1, int(size_t(y + 1) * h / dh));
++        for (int x = 0; x < dw; x++) {
++            const int x0 = int(size_t(x) * w / dw), x1 = std::max(x0 + 1, int(size_t(x + 1) * w / dw));
++            for (int c = 0; c < channels; c++) {
++                unsigned sum = 0, cnt = 0;
++                for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
++                    sum += src[(size_t(yy) * w + xx) * channels + c]; cnt++;
++                }
++                out[(size_t(y) * dw + x) * channels + c] = uint8_t((sum + cnt / 2) / cnt);
++            }
++        }
++    }
++    return out;
++}
++
++} // namespace
++
++void KisDlgPsSelectAndMask::run(KisViewManager *view)
++{
++    if (!view || !view->image()) return;
++    if (!view->selection()) {
++        view->showFloatingMessage(i18n("Select and Mask: make a selection first"), QIcon());
++        return;
++    }
++    KisDlgPsSelectAndMask dialog(view, view->mainWindowAsQWidget());
++    if (!dialog.isUsable()) return;
++    dialog.exec();
++}
++
++KisDlgPsSelectAndMask::KisDlgPsSelectAndMask(KisViewManager *view, QWidget *parent)
++    : QDialog(parent)
++    , m_view(view)
++{
++    setWindowTitle(i18n("Select and Mask"));
++    setObjectName("psSelectAndMask");
++
++    m_image = view->image();
++    m_selection = view->selection();
++    m_node = view->activeNode();
++    if (!m_image || !m_selection) return;
++
++    const QRect selected = m_selection->selectedExactRect() & m_image->bounds();
++    if (selected.isEmpty()) {
++        view->showFloatingMessage(i18n("Select and Mask: the selection is empty"), QIcon());
++        return;
++    }
++    m_usable = true;
++
++    // the preview: the selection and some of its surroundings, at most 900 px
++    const int mx = qMax(16, selected.width() / 10), my = qMax(16, selected.height() / 10);
++    m_crop = selected.adjusted(-mx, -my, mx, my) & m_image->bounds();
++    m_scale = qMin(1.0, 900.0 / qMax(m_crop.width(), m_crop.height()));
++    m_pw = qMax(1, int(m_crop.width() * m_scale + 0.5));
++    m_ph = qMax(1, int(m_crop.height() * m_scale + 0.5));
++    m_image->waitForDone();
++    {
++        std::vector<uint8_t> rgb = readRgb(m_image->projection(), m_crop);
++        std::vector<uint8_t> alpha(size_t(m_crop.width()) * m_crop.height());
++        m_selection->projection()->readBytes(alpha.data(), m_crop);
++        m_previewRgb = reduce(rgb, m_crop.width(), m_crop.height(), 3, m_pw, m_ph);
++        m_previewAlpha = reduce(alpha, m_crop.width(), m_crop.height(), 1, m_pw, m_ph);
++    }
++
++    // the controls
++    KConfigGroup cfg = KSharedConfig::openConfig()->group("KritaPS");
++    const bool remember = cfg.readEntry("selectAndMaskRemember", true);
++
++    QHBoxLayout *main = new QHBoxLayout(this);
++    m_previewLabel = new QLabel(this);
++    m_previewLabel->setMinimumSize(qMin(m_pw, 900), qMin(m_ph, 900));
++    m_previewLabel->setAlignment(Qt::AlignCenter);
++    main->addWidget(m_previewLabel, 1);
++
++    QWidget *side = new QWidget(this);
++    side->setMinimumWidth(300);
++    QVBoxLayout *sideLayout = new QVBoxLayout(side);
++    QFormLayout *form = new QFormLayout();
++    sideLayout->addLayout(form);
++
++    m_viewMode = new QComboBox(side);
++    m_viewMode->setObjectName("psSamView");
++    m_viewMode->addItems({i18n("Overlay"), i18n("On Black"), i18n("On White"), i18n("Black & White"),
++                          i18n("On Layers")});
++    m_viewMode->setCurrentIndex(remember ? cfg.readEntry("selectAndMaskView", 0) : 0);
++    form->addRow(i18n("View:"), m_viewMode);
++
++    QLabel *edge = new QLabel(i18n("<b>Edge Detection</b>"), side);
++    form->addRow(edge);
++    m_radius = new KisDoubleSliderSpinBox(side);
++    m_radius->setObjectName("psSamRadius");
++    m_radius->setRange(0.0, 250.0, 1);
++    m_radius->setSuffix(i18n(" px"));
++    m_radius->setExponentRatio(2.5);
++    form->addRow(i18n("Radius:"), m_radius);
++
++    QLabel *global = new QLabel(i18n("<b>Global Refinements</b>"), side);
++    form->addRow(global);
++    m_smooth = new KisSliderSpinBox(side);
++    m_smooth->setObjectName("psSamSmooth");
++    m_smooth->setRange(0, 100);
++    form->addRow(i18n("Smooth:"), m_smooth);
++    m_feather = new KisDoubleSliderSpinBox(side);
++    m_feather->setObjectName("psSamFeather");
++    m_feather->setRange(0.0, 250.0, 1);
++    m_feather->setSuffix(i18n(" px"));
++    m_feather->setExponentRatio(2.5);
++    form->addRow(i18n("Feather:"), m_feather);
++    m_contrast = new KisSliderSpinBox(side);
++    m_contrast->setObjectName("psSamContrast");
++    m_contrast->setRange(0, 100);
++    m_contrast->setSuffix(i18n(" %"));
++    form->addRow(i18n("Contrast:"), m_contrast);
++    m_shift = new KisSliderSpinBox(side);
++    m_shift->setObjectName("psSamShift");
++    m_shift->setRange(-100, 100);
++    m_shift->setSuffix(i18n(" %"));
++    form->addRow(i18n("Shift Edge:"), m_shift);
++
++    QLabel *outputLabel = new QLabel(i18n("<b>Output Settings</b>"), side);
++    form->addRow(outputLabel);
++    m_output = new QComboBox(side);
++    m_output->setObjectName("psSamOutput");
++    m_output->addItems({i18n("Selection"), i18n("Layer Mask"), i18n("New Layer with Layer Mask")});
++    form->addRow(i18n("Output To:"), m_output);
++
++    m_remember = new QCheckBox(i18n("Remember Settings"), side);
++    m_remember->setChecked(remember);
++    sideLayout->addWidget(m_remember);
++    sideLayout->addStretch(1);
++
++    if (remember) {
++        m_radius->setValue(cfg.readEntry("selectAndMaskRadius", 0.0));
++        m_smooth->setValue(cfg.readEntry("selectAndMaskSmooth", 0));
++        m_feather->setValue(cfg.readEntry("selectAndMaskFeather", 0.0));
++        m_contrast->setValue(cfg.readEntry("selectAndMaskContrast", 0));
++        m_shift->setValue(cfg.readEntry("selectAndMaskShift", 0));
++        m_output->setCurrentIndex(cfg.readEntry("selectAndMaskOutput", 0));
++    }
++
++    m_buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, side);
++    connect(m_buttons, SIGNAL(accepted()), this, SLOT(accept()));
++    connect(m_buttons, SIGNAL(rejected()), this, SLOT(reject()));
++    sideLayout->addWidget(m_buttons);
++    main->addWidget(side);
++
++    m_timer.setSingleShot(true);
++    m_timer.setInterval(120);
++    connect(&m_timer, SIGNAL(timeout()), this, SLOT(slotComputePreview()));
++    connect(m_viewMode, SIGNAL(currentIndexChanged(int)), this, SLOT(slotViewChanged()));
++    connect(m_radius, SIGNAL(valueChanged(double)), this, SLOT(slotParamsChanged()));
++    connect(m_feather, SIGNAL(valueChanged(double)), this, SLOT(slotParamsChanged()));
++    connect(m_smooth, SIGNAL(valueChanged(int)), this, SLOT(slotParamsChanged()));
++    connect(m_contrast, SIGNAL(valueChanged(int)), this, SLOT(slotParamsChanged()));
++    connect(m_shift, SIGNAL(valueChanged(int)), this, SLOT(slotParamsChanged()));
++
++    m_previewResult = m_previewAlpha;
++    renderPreview();
++    slotComputePreview();
++}
++
++KisDlgPsSelectAndMask::~KisDlgPsSelectAndMask()
++{
++}
++
++KisPsRefineEdge::Params KisDlgPsSelectAndMask::params() const
++{
++    KisPsRefineEdge::Params p;
++    p.radius = m_radius->value();
++    p.smooth = m_smooth->value();
++    p.feather = m_feather->value();
++    p.contrast = m_contrast->value();
++    p.shiftEdge = m_shift->value();
++    return p;
++}
++
++void KisDlgPsSelectAndMask::slotParamsChanged()
++{
++    m_timer.start();
++}
++
++void KisDlgPsSelectAndMask::slotViewChanged()
++{
++    renderPreview();
++}
++
++void KisDlgPsSelectAndMask::slotComputePreview()
++{
++    if (m_previewRunning) { m_previewAgain = true; return; }
++    m_previewRunning = true;
++    const int generation = ++m_generation;
++
++    // the preview is reduced: so are the distances
++    KisPsRefineEdge::Params p = params();
++    p.radius *= m_scale;
++    p.feather *= m_scale;
++
++    QPointer<KisDlgPsSelectAndMask> self(this);
++    std::thread([self, generation, p, rgb = m_previewRgb, alpha = m_previewAlpha, w = m_pw, h = m_ph] () {
++        std::vector<uint8_t> result = KisPsRefineEdge::refine(rgb.data(), alpha.data(), w, h, p);
++        QMetaObject::invokeMethod(qApp, [self, generation, result = std::move(result)] () {
++            if (!self) return;
++            self->previewDone(generation, result);
++        }, Qt::QueuedConnection);
++    }).detach();
++}
++
++void KisDlgPsSelectAndMask::previewDone(int generation, const std::vector<uint8_t> &alpha)
++{
++    m_previewRunning = false;
++    if (generation == m_generation) {
++        m_previewResult = alpha;
++        renderPreview();
++    }
++    if (m_previewAgain) {
++        m_previewAgain = false;
++        slotComputePreview();
++    }
++}
++
++void KisDlgPsSelectAndMask::renderPreview()
++{
++    if (!m_previewLabel || m_previewResult.size() != size_t(m_pw) * m_ph) return;
++    QImage image(m_pw, m_ph, QImage::Format_RGB32);
++    const int mode = m_viewMode->currentIndex();
++    for (int y = 0; y < m_ph; y++) {
++        QRgb *line = reinterpret_cast<QRgb*>(image.scanLine(y));
++        for (int x = 0; x < m_pw; x++) {
++            const size_t i = size_t(y) * m_pw + x;
++            const int a = m_previewResult[i];
++            const int r = m_previewRgb[i * 3], g = m_previewRgb[i * 3 + 1], b = m_previewRgb[i * 3 + 2];
++            int br = 0, bgc = 0, bb = 0;           // what shows where nothing is selected
++            switch (mode) {
++            case 0: {   // Overlay: red at 50 %
++                br = (r + 255) / 2; bgc = g / 2; bb = b / 2;
++                break;
++            }
++            case 1: br = bgc = bb = 0; break;
++            case 2: br = bgc = bb = 255; break;
++            case 3: line[x] = qRgb(a, a, a); continue;
++            default: {
++                const int c = (((x / 8) + (y / 8)) & 1) ? 204 : 255;
++                br = bgc = bb = c;
++            }
++            }
++            line[x] = qRgb((r * a + br * (255 - a)) / 255, (g * a + bgc * (255 - a)) / 255,
++                           (b * a + bb * (255 - a)) / 255);
++        }
++    }
++    m_previewLabel->setPixmap(QPixmap::fromImage(image));
++}
++
++void KisDlgPsSelectAndMask::saveSettings()
++{
++    KConfigGroup cfg = KSharedConfig::openConfig()->group("KritaPS");
++    cfg.writeEntry("selectAndMaskRemember", m_remember->isChecked());
++    if (!m_remember->isChecked()) return;
++    cfg.writeEntry("selectAndMaskView", m_viewMode->currentIndex());
++    cfg.writeEntry("selectAndMaskRadius", m_radius->value());
++    cfg.writeEntry("selectAndMaskSmooth", m_smooth->value());
++    cfg.writeEntry("selectAndMaskFeather", m_feather->value());
++    cfg.writeEntry("selectAndMaskContrast", m_contrast->value());
++    cfg.writeEntry("selectAndMaskShift", m_shift->value());
++    cfg.writeEntry("selectAndMaskOutput", m_output->currentIndex());
++}
++
++void KisDlgPsSelectAndMask::accept()
++{
++    if (m_applying || !m_image || !m_selection) return;
++    saveSettings();
++
++    const KisPsRefineEdge::Params p = params();
++    const QRect selected = m_selection->selectedExactRect() & m_image->bounds();
++    const int reach = KisPsRefineEdge::reach(p);
++    const QRect region = selected.adjusted(-reach, -reach, reach, reach) & m_image->bounds();
++    if (region.isEmpty()) { QDialog::accept(); return; }
++
++    m_applying = true;
++    setEnabled(false);
++    QApplication::setOverrideCursor(Qt::BusyCursor);
++
++    std::vector<uint8_t> rgb = readRgb(m_image->projection(), region);
++    std::vector<uint8_t> alpha(size_t(region.width()) * region.height());
++    m_selection->projection()->readBytes(alpha.data(), region);
++
++    QPointer<KisDlgPsSelectAndMask> self(this);
++    std::thread([self, p, region, rgb = std::move(rgb), alpha = std::move(alpha)] () {
++        std::vector<uint8_t> result = KisPsRefineEdge::refine(rgb.data(), alpha.data(),
++                                                              region.width(), region.height(), p);
++        QMetaObject::invokeMethod(qApp, [self, region, result = std::move(result)] () {
++            QApplication::restoreOverrideCursor();
++            if (!self) return;
++            self->finish(result, region);
++        }, Qt::QueuedConnection);
++    }).detach();
++}
++
++void KisDlgPsSelectAndMask::finish(const std::vector<uint8_t> &alpha, const QRect &region)
++{
++    KisViewManager *view = m_view;
++    if (!view || !m_image || !view->canvasBase()) { QDialog::reject(); return; }
++
++    KisPixelSelectionSP selection = new KisPixelSelection(new KisDefaultBounds(m_image));
++    selection->writeBytes(alpha.data(), region);
++    selection->invalidateOutlineCache();
++
++    {
++        KisSelectionToolHelper helper(view->canvasBase(), kundo2_i18n("Select and Mask"));
++        KisProcessingApplicator applicator(m_image, m_node, KisProcessingApplicator::NONE,
++                                           KisImageSignalVector(), kundo2_i18n("Select and Mask"));
++        helper.selectPixelSelection(applicator, selection, SELECTION_REPLACE);
++        applicator.end();
++    }
++
++    const int output = m_output->currentIndex();
++    QDialog::accept();
++
++    if (output > 0) {
++        m_image->waitForDone();
++        KisActionManager *actions = view->actionManager();
++        if (output == 2 && actions && actions->actionByName("duplicatelayer")) {
++            actions->actionByName("duplicatelayer")->trigger();
++            m_image->waitForDone();
++        }
++        if (actions && actions->actionByName("add_new_transparency_mask")) {
++            actions->actionByName("add_new_transparency_mask")->trigger();
++            m_image->waitForDone();
++        }
++        if (actions && actions->actionByName("deselect")) {
++            actions->actionByName("deselect")->trigger();
++        }
++    }
++}
+diff --git a/libs/ui/dialogs/KisDlgPsSelectAndMask.h b/libs/ui/dialogs/KisDlgPsSelectAndMask.h
+new file mode 100644
+index 0000000..0e0480f
+--- /dev/null
++++ b/libs/ui/dialogs/KisDlgPsSelectAndMask.h
+@@ -0,0 +1,87 @@
++/*
++ *  ps_tools patch (0027): Select and Mask - refines the edge of the
++ *  selection (hair, fur), like Photoshop's Select and Mask: Radius (edge
++ *  detection), Smooth, Feather, Contrast, Shift Edge, view modes and
++ *  Output To (Selection / Layer Mask / New Layer with Layer Mask).
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_DLG_PS_SELECT_AND_MASK_H
++#define KIS_DLG_PS_SELECT_AND_MASK_H
++
++#include <QDialog>
++#include <QImage>
++#include <QPointer>
++#include <QRect>
++#include <QTimer>
++#include <vector>
++
++#include "kis_types.h"
++#include "KisPsRefineEdge.h"
++
++class KisViewManager;
++class QComboBox;
++class QCheckBox;
++class QLabel;
++class QDialogButtonBox;
++class KisSliderSpinBox;
++class KisDoubleSliderSpinBox;
++
++class KisDlgPsSelectAndMask : public QDialog
++{
++    Q_OBJECT
++public:
++    KisDlgPsSelectAndMask(KisViewManager *view, QWidget *parent = nullptr);
++    ~KisDlgPsSelectAndMask() override;
++
++    /// opens the dialog for the active selection of \p view
++    static void run(KisViewManager *view);
++
++    bool isUsable() const { return m_usable; }
++
++protected:
++    void accept() override;
++
++private Q_SLOTS:
++    void slotParamsChanged();
++    void slotComputePreview();
++    void slotViewChanged();
++
++private:
++    KisPsRefineEdge::Params params() const;
++    void previewDone(int generation, const std::vector<uint8_t> &alpha);
++    void renderPreview();
++    void finish(const std::vector<uint8_t> &alpha, const QRect &region);
++    void saveSettings();
++
++    QPointer<KisViewManager> m_view;
++    KisImageSP m_image;
++    KisSelectionSP m_selection;
++    KisNodeSP m_node;
++    bool m_usable {false};
++
++    // the preview: the area around the selection, reduced
++    QRect m_crop;
++    double m_scale {1.0};
++    int m_pw {0}, m_ph {0};
++    std::vector<uint8_t> m_previewRgb, m_previewAlpha, m_previewResult;
++    int m_generation {0};
++    bool m_previewRunning {false};
++    bool m_previewAgain {false};
++    bool m_applying {false};
++
++    QLabel *m_previewLabel {nullptr};
++    QComboBox *m_viewMode {nullptr};
++    KisDoubleSliderSpinBox *m_radius {nullptr};
++    KisSliderSpinBox *m_smooth {nullptr};
++    KisDoubleSliderSpinBox *m_feather {nullptr};
++    KisSliderSpinBox *m_contrast {nullptr};
++    KisSliderSpinBox *m_shift {nullptr};
++    QComboBox *m_output {nullptr};
++    QCheckBox *m_remember {nullptr};
++    QDialogButtonBox *m_buttons {nullptr};
++    QTimer m_timer;
++};
++
++#endif // KIS_DLG_PS_SELECT_AND_MASK_H
+diff --git a/libs/ui/kis_selection_actions_panel.cpp b/libs/ui/kis_selection_actions_panel.cpp
+index fc1ca09..8e49bee 100644
+--- a/libs/ui/kis_selection_actions_panel.cpp
++++ b/libs/ui/kis_selection_actions_panel.cpp
+@@ -91,6 +91,7 @@ struct KisSelectionActionsPanel::Private {
+             {"select-clear", i18n("Deselect"), &KisSelectionManager::deselect},
+             {"krita_tool_color_fill", i18n("Fill Selection with Color"), &KisSelectionManager::fillForegroundColor},
+             {"krita_tool_smart_patch", i18n("Content-Aware Fill"), &KisSelectionManager::contentAwareFill},   // ps_tools patch (0024)
++            {"selection-mode_mask", i18n("Select and Mask"), &KisSelectionManager::selectAndMask},            // ps_tools patch (0027)
+             {"draw-eraser", i18n("Clear Selection"), &KisSelectionManager::clear},
+             {"duplicatelayer", i18n("Copy To New Layer"), &KisSelectionManager::copySelectionToNewLayer},
+             {"tool_crop", i18n("Crop to Selection"), &KisSelectionManager::imageResizeToSelection},
+diff --git a/libs/ui/kis_selection_manager.cc b/libs/ui/kis_selection_manager.cc
+index cd6b254..e65ebd3 100644
+--- a/libs/ui/kis_selection_manager.cc
++++ b/libs/ui/kis_selection_manager.cc
+@@ -17,6 +17,7 @@
+ #include <KoColorConversionTransformation.h>
+ #include <KoCompositeOpRegistry.h>
+ #include "KisPsContentAwareFillJob.h"
++#include "dialogs/KisDlgPsSelectAndMask.h"
+ #include "kis_transaction.h"
+ #include "kis_painter.h"
+ #include "kis_processing_applicator.h"
+@@ -120,6 +121,10 @@ void KisSelectionManager::setup(KisActionManager* actionManager)
+     action = actionManager->createAction("ps_content_aware_fill");
+     connect(action, SIGNAL(triggered()), this, SLOT(contentAwareFill()));
+ 
++    // ps_tools patch (0027)
++    action = actionManager->createAction("ps_select_and_mask");
++    connect(action, SIGNAL(triggered()), this, SLOT(selectAndMask()));
++
+     m_pasteNew = actionManager->createAction("paste_new");
+     connect(m_pasteNew, SIGNAL(triggered()), this, SLOT(pasteNew()));
+ 
+@@ -575,6 +580,11 @@ void KisSelectionManager::contentAwareFill()
+     KisPsContentAwareFillJob::start(m_view, request);
+ }
+ 
++void KisSelectionManager::selectAndMask()
++{
++    KisDlgPsSelectAndMask::run(m_view);
++}
++
+ void KisSelectionManager::fillForegroundColor()
+ {
+     KisFillActionFactory  factory;
+diff --git a/libs/ui/kis_selection_manager.h b/libs/ui/kis_selection_manager.h
+index 1be0133..a59c94e 100644
+--- a/libs/ui/kis_selection_manager.h
++++ b/libs/ui/kis_selection_manager.h
+@@ -84,6 +84,7 @@ public Q_SLOTS:
+     /// ps_tools patch (0024): Photoshop's Content-Aware Fill of the selection
+     /// on the active paint layer (KisContentAwareFill.h), in a worker thread
+     void contentAwareFill();
++    void selectAndMask();           // ps_tools patch (0027)
+     void fillBackgroundColor();
+     void fillPattern();
+     void fillForegroundColorOpacity();
+diff --git a/plugins/tools/selectiontools/CMakeLists.txt b/plugins/tools/selectiontools/CMakeLists.txt
+index 94425e5..68d76b0 100644
+--- a/plugins/tools/selectiontools/CMakeLists.txt
++++ b/plugins/tools/selectiontools/CMakeLists.txt
+@@ -12,6 +12,7 @@ set(kritaselectiontools_SOURCES
+     KisToolSelectMagnetic.cc
+     KisGraphCut.cc
+     KisToolSelectObject.cc
++    KisToolSelectQuick.cc
+ )
+ 
+ qt_add_resources(kritaselectiontools_SOURCES selectiontools.qrc)
+@@ -34,5 +35,6 @@ install( FILES
+         KisToolSelectPath.action
+         KisToolSelectMagnetic.action
+         KisToolSelectObject.action
++        KisToolSelectQuick.action
+     DESTINATION  ${KDE_INSTALL_DATADIR}/krita/actions
+ )
+diff --git a/plugins/tools/selectiontools/KisGraphCut.cc b/plugins/tools/selectiontools/KisGraphCut.cc
+index fc947b8..0c6c554 100644
+--- a/plugins/tools/selectiontools/KisGraphCut.cc
++++ b/plugins/tools/selectiontools/KisGraphCut.cc
+@@ -528,7 +528,14 @@ std::vector<uint8_t> grabCut(const uint8_t *rgb, int width, int height,
+ 
+     for (int it = 0; it < options.iterations; it++) {
+         fgPixels.clear(); bgPixels.clear();
+-        for (size_t i = 0; i < n; i++) (labels[i] ? fgPixels : bgPixels).push_back(int(i));
++        if (options.seeded && it == 0) {
++            for (size_t i = 0; i < n; i++) {
++                if (trimap[i] == 3) fgPixels.push_back(int(i));
++                else if (trimap[i] == 0) bgPixels.push_back(int(i));
++            }
++        } else {
++            for (size_t i = 0; i < n; i++) (labels[i] ? fgPixels : bgPixels).push_back(int(i));
++        }
+         if (fgPixels.empty() || bgPixels.empty()) break;
+         fg.learn(rgb, fgPixels);
+         bg.learn(rgb, bgPixels);
+@@ -658,7 +665,14 @@ std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
+                 }
+                 uint8_t *q = small.data() + (size_t(y) * sw + x) * 3;
+                 for (int d = 0; d < 3; d++) q[d] = uint8_t(sum[d] / cnt);
+-                smallTrimap[size_t(y) * sw + x] = trimap[size_t((y0 + y1) / 2) * width + (x0 + x1) / 2];
++                uint8_t t = trimap[size_t((y0 + y1) / 2) * width + (x0 + x1) / 2];
++                if (options.seeded && t != 3) {
++                    // thin brush strokes must not vanish
++                    for (int yy = y0; yy < y1 && t != 3; yy++) for (int xx = x0; xx < x1; xx++) {
++                        if (trimap[size_t(yy) * width + xx] == 3) { t = 3; break; }
++                    }
++                }
++                smallTrimap[size_t(y) * sw + x] = t;
+             }
+         }
+         std::vector<uint8_t> smallLabels = grabCut(small.data(), sw, sh, smallTrimap, options, &fg, &bg);
+@@ -762,6 +776,27 @@ std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
+ 
+     cleanUp(labels, width, height, options);
+ 
++    if (options.seeded) {
++        // only the pieces the strokes touch
++        const int n = width * height;
++        std::vector<uint8_t> keep(n, 0);
++        std::vector<int> stack;
++        for (int p = 0; p < n; p++) {
++            if (trimap[p] == 3 && labels[p] && !keep[p]) { keep[p] = 1; stack.push_back(p); }
++        }
++        while (!stack.empty()) {
++            const int p = stack.back(); stack.pop_back();
++            const int x = p % width, y = p / width;
++            const int nb[4] = {x > 0 ? p - 1 : -1, x < width - 1 ? p + 1 : -1,
++                               y > 0 ? p - width : -1, y < height - 1 ? p + width : -1};
++            for (int q : nb) {
++                if (q < 0 || keep[q] || !labels[q]) continue;
++                keep[q] = 1; stack.push_back(q);
++            }
++        }
++        for (int p = 0; p < n; p++) if (!keep[p]) labels[p] = 0;
++    }
++
+     // a soft edge: [1 2 1] x [1 2 1]
+     std::vector<uint16_t> tmp(size_t(width) * height);
+     for (int y = 0; y < height; y++) {
+@@ -782,4 +817,146 @@ std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
+     return out;
+ }
+ 
++/*********************************************************************/
++/*                 Quick Selection (ps_tools patch 0027)             */
++/*********************************************************************/
++
++std::vector<uint8_t> quickSelect(const std::vector<Dab> &dabs, int imageWidth, int imageHeight,
++                                 const std::function<void(const Area &, uint8_t *)> &fetch,
++                                 Area *areaOut, const std::vector<uint8_t> *sureObject,
++                                 const Area *sureObjectArea)
++{
++    if (dabs.empty() || imageWidth <= 0 || imageHeight <= 0) return std::vector<uint8_t>();
++
++    double bx0 = 1e18, by0 = 1e18, bx1 = -1e18, by1 = -1e18, maxRadius = 1.0;
++    for (const Dab &d : dabs) {
++        bx0 = std::min(bx0, d.x - d.radius); by0 = std::min(by0, d.y - d.radius);
++        bx1 = std::max(bx1, d.x + d.radius); by1 = std::max(by1, d.y + d.radius);
++        maxRadius = std::max(maxRadius, d.radius);
++    }
++    const int sx0 = std::max(0, int(std::floor(bx0))), sy0 = std::max(0, int(std::floor(by0)));
++    const int sx1 = std::min(imageWidth, int(std::ceil(bx1)) + 1), sy1 = std::min(imageHeight, int(std::ceil(by1)) + 1);
++    if (sx1 <= sx0 || sy1 <= sy0) return std::vector<uint8_t>();
++
++    int margin = std::max({int(2 * maxRadius), int(0.75 * std::max(sx1 - sx0, sy1 - sy0)), 48});
++    std::vector<uint8_t> result;
++    Area area;
++
++    for (int attempt = 0; attempt < 4; attempt++) {
++        area.x = std::max(0, sx0 - margin);
++        area.y = std::max(0, sy0 - margin);
++        area.w = std::min(imageWidth, sx1 + margin) - area.x;
++        area.h = std::min(imageHeight, sy1 + margin) - area.y;
++        const int w = area.w, h = area.h;
++        const size_t n = size_t(w) * h;
++        const bool whole = area.x == 0 && area.y == 0 && w == imageWidth && h == imageHeight;
++
++        std::vector<uint8_t> rgb(n * 3);
++        fetch(area, rgb.data());
++
++        // the strokes (and what was selected already, for "add")
++        std::vector<uint8_t> trimap(n, 1);
++        std::vector<int> strokePixels;
++        for (const Dab &d : dabs) {
++            const int x0 = std::max(area.x, int(std::floor(d.x - d.radius)));
++            const int x1 = std::min(area.x + w - 1, int(std::ceil(d.x + d.radius)));
++            const int y0 = std::max(area.y, int(std::floor(d.y - d.radius)));
++            const int y1 = std::min(area.y + h - 1, int(std::ceil(d.y + d.radius)));
++            const double r2 = d.radius * d.radius;
++            for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
++                const double dx = x + 0.5 - d.x, dy = y + 0.5 - d.y;
++                if (dx * dx + dy * dy > r2) continue;
++                const size_t i = size_t(y - area.y) * w + (x - area.x);
++                if (trimap[i] != 3) { trimap[i] = 3; strokePixels.push_back(int(i)); }
++            }
++        }
++        if (strokePixels.empty()) return std::vector<uint8_t>();
++
++        ColorModel fg;
++        fg.learn(rgb.data(), strokePixels);
++        if (!fg.valid()) return std::vector<uint8_t>();
++
++        // how far the strokes' own colours are from their model
++        std::vector<double> own;
++        own.reserve(strokePixels.size());
++        for (size_t k = 0; k < strokePixels.size(); k += std::max<size_t>(1, strokePixels.size() / 4000)) {
++            const uint8_t *p = rgb.data() + size_t(strokePixels[k]) * 3;
++            const double c[3] = {double(p[0]), double(p[1]), double(p[2])};
++            own.push_back(fg.cost(c));
++        }
++        std::sort(own.begin(), own.end());
++        const double threshold = own[std::min(own.size() - 1, size_t(own.size() * 0.97))] + 1.5;
++
++        if (sureObject && sureObjectArea) {
++            const Area &s = *sureObjectArea;
++            for (int y = 0; y < h; y++) {
++                const int gy = y + area.y - s.y;
++                if (gy < 0 || gy >= s.h) continue;
++                for (int x = 0; x < w; x++) {
++                    const int gx = x + area.x - s.x;
++                    if (gx < 0 || gx >= s.w) continue;
++                    if ((*sureObject)[size_t(gy) * s.w + gx] >= 128) trimap[size_t(y) * w + x] = 3;
++                }
++            }
++        }
++
++        // the background: colours on the edge of the area (not the image's
++        // edge) unlike the strokes'
++        const int ring = 3;
++        int bgSeeds = 0, ringPixels = 0;
++        for (int y = 0; y < h; y++) {
++            for (int x = 0; x < w; x++) {
++                const bool onRing = (x < ring && area.x > 0) || (y < ring && area.y > 0) ||
++                                    (x >= w - ring && area.x + w < imageWidth) ||
++                                    (y >= h - ring && area.y + h < imageHeight);
++                if (!onRing) continue;
++                const size_t i = size_t(y) * w + x;
++                if (trimap[i] == 3) continue;
++                ringPixels++;
++                const uint8_t *p = rgb.data() + i * 3;
++                const double c[3] = {double(p[0]), double(p[1]), double(p[2])};
++                if (fg.cost(c) > threshold) { trimap[i] = 0; bgSeeds++; }
++            }
++        }
++        if (whole || bgSeeds < std::max(32, ringPixels / 50)) {
++            // the area's edge is all like the strokes, or it is the image:
++            // colours unlike the strokes anywhere in the area
++            const size_t step = std::max<size_t>(1, n / 60000);
++            for (size_t i = 0; i < n; i += step) {
++                if (trimap[i] == 3) continue;
++                const uint8_t *p = rgb.data() + i * 3;
++                const double c[3] = {double(p[0]), double(p[1]), double(p[2])};
++                if (fg.cost(c) > threshold + 4.0) { trimap[i] = 0; bgSeeds++; }
++            }
++        }
++
++        if (bgSeeds == 0) {
++            // nothing unlike the strokes: everything
++            result.assign(n, 255);
++        } else {
++            Options options;
++            options.seeded = true;
++            options.iterations = 2;
++            result = segment(rgb.data(), w, h, trimap, 512, options);
++        }
++
++        // reaching the edge of the area: a bigger area
++        if (whole || attempt == 3) break;
++        int touching = 0, edge = 0;
++        for (int x = 0; x < w; x++) {
++            if (area.y > 0) { edge++; touching += result[size_t(x)] >= 128; }
++            if (area.y + h < imageHeight) { edge++; touching += result[size_t(h - 1) * w + x] >= 128; }
++        }
++        for (int y = 0; y < h; y++) {
++            if (area.x > 0) { edge++; touching += result[size_t(y) * w] >= 128; }
++            if (area.x + w < imageWidth) { edge++; touching += result[size_t(y) * w + w - 1] >= 128; }
++        }
++        if (touching <= std::max(2, edge / 100)) break;
++        margin = margin * 2 + 64;
++    }
++
++    if (areaOut) *areaOut = area;
++    return result;
++}
++
+ } // namespace KisGraphCut
+diff --git a/plugins/tools/selectiontools/KisGraphCut.h b/plugins/tools/selectiontools/KisGraphCut.h
+index 52bf533..8b146dc 100644
+--- a/plugins/tools/selectiontools/KisGraphCut.h
++++ b/plugins/tools/selectiontools/KisGraphCut.h
+@@ -10,6 +10,7 @@
+ 
+ #include <cstdint>
+ #include <vector>
++#include <functional>
+ 
+ namespace KisGraphCut {
+ 
+@@ -101,6 +102,11 @@ struct Options {
+                                     // largest one are dropped
+     double maxHoleShare = 0.04;     // background holes inside the object smaller than
+                                     // this share of it are filled
++    // ps_tools patch (0027), Quick Selection: the first colour models come
++    // from the sure pixels only (trimap 0 and 3: the brush strokes and the
++    // frame around them), and only object pieces touching a sure object
++    // pixel are kept
++    bool seeded = false;
+ };
+ 
+ /**
+@@ -126,6 +132,25 @@ std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
+                              const std::vector<uint8_t> &trimap,
+                              int workSize = 640, const Options &options = Options());
+ 
++/**
++ * ps_tools patch (0027): Quick Selection - the object under brush strokes.
++ * \p dabs are the round brush dabs of the strokes (image coordinates);
++ * \p fetch reads an area of the image as RGB (3 bytes per pixel, rows
++ * of \p w pixels). The area around the strokes is cut into object and
++ * background: the object's colours come from the strokes, the
++ * background's from the colours on the edge of the area that differ
++ * from them; if the object reaches the edge of the area, the area grows
++ * (the object can be much bigger than the strokes). Returns the area and
++ * the selection in it (0..255 per pixel).
++ */
++struct Dab { double x, y, radius; };
++struct Area { int x = 0, y = 0, w = 0, h = 0; };
++
++std::vector<uint8_t> quickSelect(const std::vector<Dab> &dabs, int imageWidth, int imageHeight,
++                                 const std::function<void(const Area &, uint8_t *)> &fetch,
++                                 Area *area, const std::vector<uint8_t> *sureObject = nullptr,
++                                 const Area *sureObjectArea = nullptr);
++
+ /// keeps the object pieces connected to \p keepSeeds (or the largest ones),
+ /// fills small holes (helpers of segment(), also used by Quick Selection)
+ void cleanUp(std::vector<uint8_t> &labels, int width, int height, const Options &options);
+diff --git a/plugins/tools/selectiontools/KisToolSelectQuick.action b/plugins/tools/selectiontools/KisToolSelectQuick.action
+new file mode 100644
+index 0000000..8b5801a
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisToolSelectQuick.action
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<ActionCollection version="2" name="Tools">
++    <Actions category="Quick Selection Tool">
++        <text>Tool Shortcuts</text>
++    <Action name="KisToolSelectQuick">
++      <icon>tool_quick_selection</icon>
++      <text>Quick Selection Tool</text>
++      <whatsThis></whatsThis>
++      <toolTip>Quick Selection Tool</toolTip>
++      <iconText>Quick Selection Tool</iconText>
++      <shortcut></shortcut>
++      <isCheckable>false</isCheckable>
++      <statusTip></statusTip>
++    </Action>
++  </Actions>
++</ActionCollection>
+diff --git a/plugins/tools/selectiontools/KisToolSelectQuick.cc b/plugins/tools/selectiontools/KisToolSelectQuick.cc
+new file mode 100644
+index 0000000..66597b6
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisToolSelectQuick.cc
+@@ -0,0 +1,405 @@
++/*
++ *  ps_tools patch (0027): see KisToolSelectQuick.h
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisToolSelectQuick.h"
++
++#include <thread>
++#include <cstring>
++
++#include <QApplication>
++#include <QLayout>
++#include <QLabel>
++#include <QHBoxLayout>
++#include <QPainter>
++#include <QPainterPath>
++
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <KoPointerEvent.h>
++#include <KoColorSpace.h>
++#include <KoColorSpaceRegistry.h>
++#include <KoColorConversionTransformation.h>
++#include <kis_slider_spin_box.h>
++
++#include "kis_canvas2.h"
++#include "kis_cursor.h"
++#include "kis_image.h"
++#include "kis_paint_device.h"
++#include "kis_pixel_selection.h"
++#include "kis_selection.h"
++#include "kis_default_bounds.h"
++#include "kis_selection_tool_helper.h"
++#include "kis_processing_applicator.h"
++#include "KisViewManager.h"
++#include "kis_node.h"
++#include "kis_algebra_2d.h"
++#include "KisOptimizedBrushOutline.h"
++
++/*********************************************************************/
++/*                     The brush part of the tool                    */
++/*********************************************************************/
++
++__KisToolSelectQuickLocal::__KisToolSelectQuickLocal(KoCanvasBase *canvas, const QCursor &cursor)
++    : KisTool(canvas, cursor)
++{
++    setObjectName("tool_select_quick");
++}
++
++void __KisToolSelectQuickLocal::addDabsTo(const QPointF &pos)
++{
++    const qreal step = qMax<qreal>(1.0, 0.3 * m_radius);
++    if (m_dabs.empty()) {
++        m_dabs.push_back({pos.x(), pos.y(), m_radius});
++    } else {
++        const qreal length = QLineF(m_lastPos, pos).length();
++        const int steps = int(length / step);
++        for (int i = 1; i <= steps; i++) {
++            const QPointF p = m_lastPos + (pos - m_lastPos) * (qreal(i) * step / length);
++            m_dabs.push_back({p.x(), p.y(), m_radius});
++        }
++        if (steps == 0) return;
++        m_lastPos = m_lastPos + (pos - m_lastPos) * (qreal(steps) * step / length);
++        return;
++    }
++    m_lastPos = pos;
++}
++
++void __KisToolSelectQuickLocal::updateOutline(const QPointF &imagePos)
++{
++    m_hoverPos = imagePos;
++    m_hasHover = true;
++    const QRectF r = image()->pixelToDocument(QRectF(imagePos - QPointF(m_radius + 2, m_radius + 2),
++                                                     QSizeF(2 * m_radius + 4, 2 * m_radius + 4)));
++    if (!m_oldOutline.isEmpty()) canvas()->updateCanvas(m_oldOutline);
++    canvas()->updateCanvas(r);
++    m_oldOutline = r;
++}
++
++void __KisToolSelectQuickLocal::mouseMoveEvent(KoPointerEvent *event)
++{
++    if (image()) updateOutline(convertToPixelCoord(event->point));
++    KisTool::mouseMoveEvent(event);
++}
++
++void __KisToolSelectQuickLocal::beginPrimaryAction(KoPointerEvent *event)
++{
++    if (!image()) { event->ignore(); return; }
++    const QPointF pos = convertToPixelCoord(event->point);
++    m_dabs.clear();
++    m_stroking = true;
++    setMode(KisTool::PAINT_MODE);
++    addDabsTo(pos);
++    updateOutline(pos);
++    strokeBegins();
++    strokeChanged();
++}
++
++void __KisToolSelectQuickLocal::continuePrimaryAction(KoPointerEvent *event)
++{
++    CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
++    const QPointF pos = convertToPixelCoord(event->point);
++    const size_t before = m_dabs.size();
++    addDabsTo(pos);
++    updateOutline(pos);
++    if (m_dabs.size() != before) {
++        canvas()->updateCanvas(image()->pixelToDocument(QRectF(pos - QPointF(m_radius * 3, m_radius * 3),
++                                                               QSizeF(m_radius * 6, m_radius * 6))));
++        strokeChanged();
++    }
++}
++
++void __KisToolSelectQuickLocal::endPrimaryAction(KoPointerEvent *event)
++{
++    CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
++    const QPointF pos = convertToPixelCoord(event->point);
++    addDabsTo(pos);
++    if (!m_dabs.empty() && QLineF(QPointF(m_dabs.back().x, m_dabs.back().y), pos).length() > 0.5) {
++        m_dabs.push_back({pos.x(), pos.y(), m_radius});
++    }
++    setMode(KisTool::HOVER_MODE);
++    m_stroking = false;
++    strokeEnds();
++}
++
++void __KisToolSelectQuickLocal::paint(QPainter &painter, const KoViewConverter &converter)
++{
++    Q_UNUSED(converter);
++    if (!m_preview.isNull() && !m_previewArea.isEmpty()) {
++        painter.save();
++        painter.drawImage(pixelToView(QRectF(m_previewArea)), m_preview);
++        painter.restore();
++    }
++    if (m_stroking && !m_dabs.empty()) {
++        QPainterPath path;
++        path.setFillRule(Qt::WindingFill);
++        for (const KisGraphCut::Dab &d : m_dabs) {
++            path.addEllipse(QPointF(d.x, d.y), d.radius * 0.35, d.radius * 0.35);
++        }
++        painter.save();
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(QColor(255, 255, 255, 90));
++        painter.drawPath(pixelToView(path));
++        painter.restore();
++    }
++    if (m_hasHover) {
++        QPainterPath outline;
++        outline.addEllipse(m_hoverPos, m_radius, m_radius);
++        painter.save();
++        paintToolOutline(&painter, KisOptimizedBrushOutline(pixelToView(outline)));
++        painter.restore();
++    }
++}
++
++/*********************************************************************/
++/*                            The tool                               */
++/*********************************************************************/
++
++KisToolSelectQuick::KisToolSelectQuick(KoCanvasBase *canvas)
++    : KisToolSelectBase<__KisToolSelectQuickLocal>(canvas, KisCursor::crossCursor(), i18n("Quick Selection"))
++{
++    m_radius = 0.5 * KSharedConfig::openConfig()->group("KritaPS").readEntry("quickSelectionSize", 30);
++}
++
++KisToolSelectQuick::~KisToolSelectQuick()
++{
++}
++
++void KisToolSelectQuick::activate(const QSet<KoShape*> &shapes)
++{
++    KisToolSelectBase<__KisToolSelectQuickLocal>::activate(shapes);
++    m_autoAdd = false;
++    if (QAction *a = action("increase_brush_size")) {
++        connect(a, SIGNAL(triggered()), this, SLOT(slotBigger()), Qt::UniqueConnection);
++    }
++    if (QAction *a = action("decrease_brush_size")) {
++        connect(a, SIGNAL(triggered()), this, SLOT(slotSmaller()), Qt::UniqueConnection);
++    }
++}
++
++QWidget *KisToolSelectQuick::createOptionWidget()
++{
++    QWidget *widget = KisToolSelectBase<__KisToolSelectQuickLocal>::createOptionWidget();
++    if (!widget || !widget->layout()) return widget;
++
++    QWidget *row = new QWidget(widget);
++    QHBoxLayout *layout = new QHBoxLayout(row);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->addWidget(new QLabel(i18n("Size:"), row));
++    KisSliderSpinBox *size = new KisSliderSpinBox(row);
++    size->setObjectName("psQuickSelectionSize");
++    size->setRange(1, 1000);
++    size->setExponentRatio(3.0);
++    size->setSuffix(i18n(" px"));
++    size->setValue(qRound(2 * m_radius));
++    connect(size, SIGNAL(valueChanged(int)), this, SLOT(slotSizeChanged(int)));
++    layout->addWidget(size, 1);
++    widget->layout()->addWidget(row);
++    m_sizeBox = size;
++    return widget;
++}
++
++void KisToolSelectQuick::slotSizeChanged(int size)
++{
++    m_radius = 0.5 * qMax(1, size);
++    KSharedConfig::openConfig()->group("KritaPS").writeEntry("quickSelectionSize", size);
++    if (m_hasHover) updateOutline(m_hoverPos);
++}
++
++void KisToolSelectQuick::slotBigger()
++{
++    if (!isActive()) return;
++    const int size = qRound(2 * m_radius);
++    const int next = qMin(1000, size < 10 ? size + 1 : int(size * 1.15 + 0.5));
++    if (m_sizeBox) m_sizeBox->setValue(next); else slotSizeChanged(next);
++}
++
++void KisToolSelectQuick::slotSmaller()
++{
++    if (!isActive()) return;
++    const int size = qRound(2 * m_radius);
++    const int next = qMax(1, size <= 10 ? size - 1 : int(size / 1.15 + 0.5));
++    if (m_sizeBox) m_sizeBox->setValue(next); else slotSizeChanged(next);
++}
++
++void KisToolSelectQuick::beginPrimaryAction(KoPointerEvent *event)
++{
++    // a brush: never moves the selection (KisToolSelectBase does that when
++    // a drag starts on its edge)
++    if (m_jobRunning || m_finalPending) { event->ignore(); return; }
++    beginSelectInteraction();
++    KisToolSelectBase<__KisToolSelectQuickLocal>::beginPrimaryAction(event);
++}
++
++void KisToolSelectQuick::endPrimaryAction(KoPointerEvent *event)
++{
++    KisToolSelectBase<__KisToolSelectQuickLocal>::endPrimaryAction(event);
++    endSelectInteraction();
++}
++
++SelectionAction KisToolSelectQuick::effectiveAction() const
++{
++    SelectionAction action = selectionAction();
++    // like Photoshop: after the first stroke the tool adds to the selection
++    KisCanvas2 *kisCanvas = dynamic_cast<KisCanvas2*>(canvas());
++    if (action == SELECTION_REPLACE && m_autoAdd && kisCanvas &&
++        kisCanvas->viewManager()->selection()) {
++        action = SELECTION_ADD;
++    }
++    return action;
++}
++
++void KisToolSelectQuick::strokeBegins()
++{
++    KisImageSP image = currentImage();
++    m_source = nullptr;
++    if (sampleLayersMode() == SampleCurrentLayer && currentNode()) {
++        m_source = currentNode()->projection() ? currentNode()->projection() : currentNode()->paintDevice();
++    }
++    if (!m_source && image) m_source = image->projection();
++    m_strokeAction = effectiveAction();
++    m_preview = QImage();
++    m_previewArea = QRect();
++    m_generation++;
++}
++
++void KisToolSelectQuick::strokeChanged()
++{
++    m_generation++;
++    if (!m_jobRunning) startJob(false);
++}
++
++void KisToolSelectQuick::strokeEnds()
++{
++    m_finalPending = true;
++    if (!m_jobRunning) startJob(true);
++    // else: the running job finishes first, then the final one starts
++}
++
++void KisToolSelectQuick::startJob(bool final)
++{
++    KisImageSP image = currentImage();
++    KisPaintDeviceSP source = m_source;
++    if (!image || !source || m_dabs.empty()) {
++        m_finalPending = false;
++        return;
++    }
++    m_jobRunning = true;
++    if (final) QApplication::setOverrideCursor(Qt::BusyCursor);
++
++    const std::vector<KisGraphCut::Dab> dabs = m_dabs;
++    const int generation = m_generation;
++    const int imageWidth = image->width(), imageHeight = image->height();
++
++    QPointer<KisToolSelectQuick> self(this);
++    std::thread([self, dabs, generation, final, source, imageWidth, imageHeight] () {
++        const KoColorSpace *cs = source->colorSpace();
++        const KoColorSpace *rgb8 = KoColorSpaceRegistry::instance()->rgb8();
++        auto fetch = [source, cs, rgb8] (const KisGraphCut::Area &a, uint8_t *rgb) {
++            const size_t n = size_t(a.w) * a.h;
++            std::vector<quint8> raw(n * cs->pixelSize());
++            source->readBytes(raw.data(), QRect(a.x, a.y, a.w, a.h));
++            std::vector<quint8> bgra(n * 4);
++            if (*cs == *rgb8) {
++                memcpy(bgra.data(), raw.data(), n * 4);
++            } else {
++                cs->convertPixelsTo(raw.data(), bgra.data(), rgb8, quint32(n),
++                                    KoColorConversionTransformation::internalRenderingIntent(),
++                                    KoColorConversionTransformation::internalConversionFlags());
++            }
++            for (size_t i = 0; i < n; i++) {
++                const quint8 *p = bgra.data() + i * 4;
++                // transparent pixels (a layer's empty parts) count as white
++                const int a8 = p[3];
++                rgb[i * 3 + 0] = quint8((p[2] * a8 + 255 * (255 - a8)) / 255);
++                rgb[i * 3 + 1] = quint8((p[1] * a8 + 255 * (255 - a8)) / 255);
++                rgb[i * 3 + 2] = quint8((p[0] * a8 + 255 * (255 - a8)) / 255);
++            }
++        };
++        KisGraphCut::Area area;
++        std::vector<uint8_t> mask = KisGraphCut::quickSelect(dabs, imageWidth, imageHeight, fetch, &area);
++        const QRect rect(area.x, area.y, area.w, area.h);
++        QMetaObject::invokeMethod(qApp, [self, generation, final, mask = std::move(mask), rect] () {
++            if (final) QApplication::restoreOverrideCursor();
++            if (!self) return;
++            self->jobDone(generation, final, mask, rect);
++        }, Qt::QueuedConnection);
++    }).detach();
++}
++
++void KisToolSelectQuick::jobDone(int generation, bool final, const std::vector<uint8_t> &mask, const QRect &area)
++{
++    m_jobRunning = false;
++
++    if (final) {
++        m_finalPending = false;
++        const QRectF old = m_previewArea;
++        m_preview = QImage();
++        m_previewArea = QRect();
++        if (!old.isEmpty()) canvas()->updateCanvas(image()->pixelToDocument(old));
++        applyResult(mask, area);
++        return;
++    }
++
++    // the preview: the found object tinted blue
++    if (generation > m_previewGeneration && !area.isEmpty() && mask.size() == size_t(area.width()) * area.height()) {
++        m_previewGeneration = generation;
++        QImage preview(area.size(), QImage::Format_ARGB32_Premultiplied);
++        for (int y = 0; y < area.height(); y++) {
++            QRgb *line = reinterpret_cast<QRgb*>(preview.scanLine(y));
++            const uint8_t *m = mask.data() + size_t(y) * area.width();
++            for (int x = 0; x < area.width(); x++) {
++                const int a = m[x] * 110 / 255;
++                line[x] = qPremultiply(qRgba(40, 120, 255, a));
++            }
++        }
++        const QRect old = m_previewArea;
++        m_preview = preview;
++        m_previewArea = area;
++        canvas()->updateCanvas(image()->pixelToDocument(QRectF(old | area)));
++    }
++
++    if (m_finalPending) {
++        startJob(true);
++    } else if (m_stroking && generation != m_generation) {
++        startJob(false);
++    }
++}
++
++void KisToolSelectQuick::applyResult(const std::vector<uint8_t> &mask, const QRect &area)
++{
++    KisCanvas2 *kisCanvas = dynamic_cast<KisCanvas2*>(canvas());
++    KisImageSP image = currentImage();
++    if (!kisCanvas || !image || area.isEmpty()) return;
++
++    bool any = false;
++    for (uint8_t v : mask) if (v) { any = true; break; }
++    if (!any) return;
++
++    KisPixelSelectionSP selection = new KisPixelSelection(new KisDefaultBounds(image));
++    selection->writeBytes(mask.data(), area);
++    selection->invalidateOutlineCache();
++
++    KisSelectionToolHelper helper(kisCanvas, kundo2_i18n("Quick Selection"));
++    KisProcessingApplicator applicator(image, currentNode(), KisProcessingApplicator::NONE,
++                                       KisImageSignalVector(), kundo2_i18n("Quick Selection"));
++    helper.selectPixelSelection(applicator, selection, m_strokeAction);
++    applicator.end();
++
++    if (m_strokeAction == SELECTION_REPLACE || m_strokeAction == SELECTION_ADD) {
++        m_autoAdd = true;
++    }
++}
++
++void KisToolSelectQuick::resetCursorStyle()
++{
++    if (effectiveAction() == SELECTION_ADD) {
++        useCursor(KisCursor::load("tool_elliptical_selection_cursor_add.png", 6, 6));
++    } else if (effectiveAction() == SELECTION_SUBTRACT) {
++        useCursor(KisCursor::load("tool_elliptical_selection_cursor_sub.png", 6, 6));
++    } else {
++        KisToolSelectBase<__KisToolSelectQuickLocal>::resetCursorStyle();
++    }
++}
+diff --git a/plugins/tools/selectiontools/KisToolSelectQuick.h b/plugins/tools/selectiontools/KisToolSelectQuick.h
+new file mode 100644
+index 0000000..25f1b83
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisToolSelectQuick.h
+@@ -0,0 +1,124 @@
++/*
++ *  ps_tools patch (0027): Quick Selection Tool - paint over an object and
++ *  the selection grows to its edges (like Photoshop's Quick Selection).
++ *  Graph cut with the colours under the strokes (KisGraphCut::quickSelect),
++ *  no AI. After the first stroke the tool adds to the selection; Alt
++ *  subtracts.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_TOOL_SELECT_QUICK_H
++#define KIS_TOOL_SELECT_QUICK_H
++
++#include "KisSelectionToolFactoryBase.h"
++#include <kis_tool.h>
++#include <kis_tool_select_base.h>
++#include <kis_icon.h>
++
++#include <QImage>
++#include <QPointer>
++#include <QRect>
++#include <vector>
++#include <memory>
++#include <atomic>
++
++#include "KisGraphCut.h"
++
++class KisSliderSpinBox;
++
++class __KisToolSelectQuickLocal : public KisTool
++{
++    Q_OBJECT
++public:
++    __KisToolSelectQuickLocal(KoCanvasBase *canvas, const QCursor &cursor);
++
++    void beginPrimaryAction(KoPointerEvent *event) override;
++    void continuePrimaryAction(KoPointerEvent *event) override;
++    void endPrimaryAction(KoPointerEvent *event) override;
++    void mouseMoveEvent(KoPointerEvent *event) override;
++    void paint(QPainter &painter, const KoViewConverter &converter) override;
++
++protected:
++    virtual void strokeBegins() = 0;
++    virtual void strokeChanged() = 0;
++    virtual void strokeEnds() = 0;
++
++    void addDabsTo(const QPointF &imagePos);
++    void updateOutline(const QPointF &imagePos);
++
++    std::vector<KisGraphCut::Dab> m_dabs;
++    qreal m_radius {15.0};
++    QPointF m_lastPos;
++    QPointF m_hoverPos;
++    bool m_hasHover {false};
++    bool m_stroking {false};
++    QImage m_preview;              // the found object, tinted
++    QRect m_previewArea;
++    QRectF m_oldOutline;
++};
++
++class KisToolSelectQuick : public KisToolSelectBase<__KisToolSelectQuickLocal>
++{
++    Q_OBJECT
++public:
++    KisToolSelectQuick(KoCanvasBase *canvas);
++    ~KisToolSelectQuick() override;
++
++    void resetCursorStyle() override;
++    bool isPixelOnly() const override { return true; }
++    bool usesColorLabels() const override { return true; }
++    QWidget *createOptionWidget() override;
++
++    void beginPrimaryAction(KoPointerEvent *event) override;
++    void endPrimaryAction(KoPointerEvent *event) override;
++
++public Q_SLOTS:
++    void activate(const QSet<KoShape*> &shapes) override;
++
++private Q_SLOTS:
++    void slotSizeChanged(int size);
++    void slotBigger();
++    void slotSmaller();
++
++private:
++    void strokeBegins() override;
++    void strokeChanged() override;
++    void strokeEnds() override;
++
++    struct Job;
++    void startJob(bool final);
++    void jobDone(int generation, bool final, const std::vector<uint8_t> &mask, const QRect &area);
++    void applyResult(const std::vector<uint8_t> &mask, const QRect &area);
++    SelectionAction effectiveAction() const;
++
++    KisPaintDeviceSP m_source;
++    SelectionAction m_strokeAction {SELECTION_REPLACE};
++    int m_generation {0};           // dabs changed
++    int m_previewGeneration {-1};
++    bool m_jobRunning {false};
++    bool m_finalPending {false};
++    bool m_autoAdd {false};
++    QPointer<KisSliderSpinBox> m_sizeBox;
++};
++
++class KisToolSelectQuickFactory : public KisSelectionToolFactoryBase
++{
++public:
++    KisToolSelectQuickFactory()
++        : KisSelectionToolFactoryBase("KisToolSelectQuick")
++    {
++        setToolTip(i18n("Quick Selection Tool: paint over an object"));
++        setSection(ToolBoxSection::Select);
++        setActivationShapeId(KRITA_TOOL_ACTIVATION_ID);
++        setIconName(koIconNameCStr("tool_quick_selection"));
++        setPriority(10);
++    }
++    ~KisToolSelectQuickFactory() override {}
++
++    KoToolBase *createTool(KoCanvasBase *canvas) override {
++        return new KisToolSelectQuick(canvas);
++    }
++};
++
++#endif // KIS_TOOL_SELECT_QUICK_H
+diff --git a/plugins/tools/selectiontools/dark_tool_quick_selection.svg b/plugins/tools/selectiontools/dark_tool_quick_selection.svg
+new file mode 100644
+index 0000000..9c06000
+--- /dev/null
++++ b/plugins/tools/selectiontools/dark_tool_quick_selection.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="6" cy="6" r="4.6" style="fill:none;stroke:#373737;stroke-width:1.1;stroke-dasharray:1.6,1.2"/><path d="M8.6 8.6l5.6 5.6" style="stroke:#373737;stroke-width:2.2;stroke-linecap:round"/><circle cx="6" cy="6" r="1.6" style="fill:#373737"/></svg>
+diff --git a/plugins/tools/selectiontools/light_tool_quick_selection.svg b/plugins/tools/selectiontools/light_tool_quick_selection.svg
+new file mode 100644
+index 0000000..a4bd9c5
+--- /dev/null
++++ b/plugins/tools/selectiontools/light_tool_quick_selection.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle cx="6" cy="6" r="4.6" style="fill:none;stroke:#d2d2d2;stroke-width:1.1;stroke-dasharray:1.6,1.2"/><path d="M8.6 8.6l5.6 5.6" style="stroke:#d2d2d2;stroke-width:2.2;stroke-linecap:round"/><circle cx="6" cy="6" r="1.6" style="fill:#d2d2d2"/></svg>
+diff --git a/plugins/tools/selectiontools/selection_tools.cc b/plugins/tools/selectiontools/selection_tools.cc
+index e2acd49..1c8fe99 100644
+--- a/plugins/tools/selectiontools/selection_tools.cc
++++ b/plugins/tools/selectiontools/selection_tools.cc
+@@ -26,6 +26,7 @@
+ #include "kis_tool_select_similar.h"
+ #include "KisToolSelectMagnetic.h"
+ #include "KisToolSelectObject.h"
++#include "KisToolSelectQuick.h"
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(SelectionToolsFactory, "kritaselectiontools.json", registerPlugin<SelectionTools>();)
+ 
+@@ -42,6 +43,7 @@ SelectionTools::SelectionTools(QObject *parent, const QVariantList &)
+     KoToolRegistry::instance()->add(new KisToolSelectSimilarFactory());
+     KoToolRegistry::instance()->add(new KisToolSelectMagneticFactory());
+     KoToolRegistry::instance()->add(new KisToolSelectObjectFactory());   // ps_tools patch (0024)
++    KoToolRegistry::instance()->add(new KisToolSelectQuickFactory());    // ps_tools patch (0027)
+ }
+ 
+ SelectionTools::~SelectionTools()
+diff --git a/plugins/tools/selectiontools/selectiontools.qrc b/plugins/tools/selectiontools/selectiontools.qrc
+index d6bea66..b4665f6 100644
+--- a/plugins/tools/selectiontools/selectiontools.qrc
++++ b/plugins/tools/selectiontools/selectiontools.qrc
+@@ -6,6 +6,8 @@
+     <qresource prefix="/">
+         <file>dark_tool_object_selection.svg</file>
+         <file>light_tool_object_selection.svg</file>
++        <file>dark_tool_quick_selection.svg</file>
++        <file>light_tool_quick_selection.svg</file>
+         <file>tool_contiguous_selection_cursor_add.png</file>
+         <file>tool_contiguous_selection_cursor.png</file>
+         <file>tool_contiguous_selection_cursor_sub.png</file>

@@ -111,7 +111,12 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       is kept between strokes (psBelowCache in kis_async_merger.cpp) and
 ///       colour adjustments one over another are applied in one pass
 ///       (psFusedAdjustments) (0025)
-static const int PS_TOOLS_ENGINE_LEVEL = 18;
+///  19 = Spot Healing Brush (KisToolSpotHealing, Sample Current Layer /
+///       Current & Below / All Layers; KisPsContentAwareFillJob), Clone and
+///       Healing brush "Clone From Current & Below" (duplicate paintop) (0026),
+///       Quick Selection Tool (KisToolSelectQuick, KisGraphCut::quickSelect)
+///       and Select and Mask (action ps_select_and_mask, KisPsRefineEdge) (0027)
+static const int PS_TOOLS_ENGINE_LEVEL = 19;
 
 namespace {
 void watchCameraRawGpuSetting();

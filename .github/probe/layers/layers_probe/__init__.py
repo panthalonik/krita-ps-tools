@@ -153,7 +153,8 @@ class Probe(object):
                   self.c_clear_adjustment, self.c_sampler_current_below,
                   self.c_adjustment_in_place, self.c_adjustment_in_place_edits,
                   self.c_object_selection, self.c_content_aware_fill,
-                  self.c_below_cache]
+                  self.c_below_cache, self.c_spot_healing, self.c_clone_current_below,
+                  self.c_quick_selection, self.c_select_and_mask]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -1105,6 +1106,348 @@ class Probe(object):
         fresh = bytes(self.doc.pixelData(0, 0, W, H))
         diff = sum(1 for i in range(0, len(fresh), 4) if fresh[i:i + 4] != stepwise[i:i + 4])
         check("below_cache", all(painted) and diff == 0, painted=painted, differing_pixels=diff)
+
+
+    # ------------------------------------------------- engine 19 (0026)
+    def _stripes_with_red(self, name):
+        layer = self.doc.createNode(name, "paintlayer")
+        self.root.addChildNode(layer, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                px = (30, 40, 200, 255) if (y // 6) % 2 else (200, 120, 40, 255)      # BGRA
+                if 28 <= x < 36 and 28 <= y < 36:
+                    px = (0, 0, 255, 255)                                          # red
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        layer.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        return layer
+
+    def _canvas_by_red(self, square=(28, 36)):
+        """the canvas and image -> widget mapping, found from the red square"""
+        k = Krita.instance()
+        canvas, to_widget = self.canvas_and_mapping()
+        yield 0.8
+        if canvas is None:
+            self._canvas = (None, None)
+            return
+        win = k.activeWindow().qwindow()
+        win.activateWindow()
+        win.raise_()
+        yield 0.3
+        canvas.setFocus(Qt.OtherFocusReason)
+        yield 0.2
+        shot = canvas.grab().toImage()
+        xs, ys = [], []
+        for yy in range(shot.height()):
+            for xx in range(shot.width()):
+                c = shot.pixelColor(xx, yy)
+                if c.red() > 200 and c.blue() < 60 and c.green() < 60:
+                    xs.append(xx); ys.append(yy)
+        if xs:
+            a, b = square
+            sx = (max(xs) - min(xs) + 1) / float(b - a)
+            sy = (max(ys) - min(ys) + 1) / float(b - a)
+            ox, oy = min(xs) - a * sx, min(ys) - a * sy
+            dpr = canvas.devicePixelRatioF() or 1.0
+            to_widget = (lambda x, y: QPointF((ox + x * sx) / dpr, (oy + y * sy) / dpr))
+        self._canvas = (canvas, to_widget)
+
+    def _stripes_score(self, node, x0=28, x1=36):
+        reds = ok = 0
+        for y in range(x0, x1):
+            for x in range(x0, x1):
+                b, g, r, a = bytes(node.pixelData(x, y, 1, 1))[:4]
+                if r > 200 and g < 30 and b < 30:
+                    reds += 1
+                expect = (200, 40, 30) if (y // 6) % 2 else (40, 120, 200)
+                if a > 200 and abs(r - expect[0]) + abs(g - expect[1]) + abs(b - expect[2]) < 60:
+                    ok += 1
+        return reds, ok
+
+    def c_spot_healing(self, view):
+        """Spot Healing Brush: a stroke over a red square on stripes fills it
+        with stripes (one undo step); with Sample "Current & Below" on an
+        empty layer above, the stripes go into the empty layer"""
+        from PyQt5.QtWidgets import QComboBox
+        k = Krita.instance()
+        layer = self._stripes_with_red("Stripes")
+        yield from self.wait_idle()
+        yield self.activate(layer)
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        yield from self._canvas_by_red()
+        canvas, to_widget = self._canvas
+        if canvas is None:
+            check("spot_healing", False, error="no canvas")
+            return
+        kview = k.activeWindow().activeView()
+        k.action("KritaShape/KisToolSpotHealing").trigger()
+        yield 0.6
+        kview.setBrushSize(14.0)
+        yield 0.2
+
+        def set_sample(i):
+            for box in k.activeWindow().qwindow().findChildren(QComboBox, "psSpotHealingSample"):
+                box.setCurrentIndex(i)
+
+        def wait_not_red(node):
+            for _ in range(60):
+                yield 0.25
+                b, g, r, a = bytes(node.pixelData(32, 32, 1, 1))[:4]
+                if a > 0 and not (r > 200 and g < 30 and b < 30):
+                    break
+            yield from self.wait_idle()
+            yield 0.3
+
+        set_sample(0)
+        yield 0.2
+        yield from self.drag(canvas, to_widget(27, 32), to_widget(37, 32), steps=6)
+        yield from wait_not_red(layer)
+        reds, ok = self._stripes_score(layer)
+        k.action("edit_undo").trigger()
+        yield from self.wait_idle()
+        yield 0.5
+        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+        undone = r > 200 and g < 30 and b < 30
+
+        # Current & Below, on an empty layer
+        empty = self.doc.createNode("Heal", "paintlayer")
+        self.root.addChildNode(empty, layer)
+        yield from self.wait_idle()
+        yield self.activate(empty)
+        set_sample(1)
+        yield 0.2
+        yield from self.drag(canvas, to_widget(27, 32), to_widget(37, 32), steps=6)
+        yield from wait_not_red(empty)
+        reds2, ok2 = self._stripes_score(empty)
+        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+        below_kept = r > 200 and g < 30 and b < 30
+        b, g, r, a = bytes(empty.pixelData(2, 2, 1, 1))[:4]
+        outside_empty = a == 0
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        check("spot_healing", reds == 0 and ok > 50 and undone and reds2 == 0 and ok2 > 50
+              and below_kept and outside_empty,
+              current=dict(red_left=reds, stripes_ok=ok, of=64, undone=undone),
+              current_and_below=dict(red_left=reds2, stripes_ok=ok2, below_kept=below_kept,
+                                     outside_empty=outside_empty))
+
+    def c_clone_current_below(self, view):
+        """Clone brush with "Clone From Current & Below": a stroke on an
+        empty layer above a blue layer copies the blue into it (source =
+        the layers up to the painted one); without it nothing is copied"""
+        from krita import Preset
+        import re
+        k = Krita.instance()
+        presets = k.resources("preset")
+        name = next((n for n in presets if "clone" in n.lower()), None)
+        if name is None:
+            check("clone_current_below", False, error="no clone preset", some=list(presets)[:10])
+            return
+        res = presets[name]
+        preset = Preset(res)
+        xml = preset.toXML()
+        original_xml = xml
+
+        def with_flag(xml, on):
+            key = "Duplicateop/PsCurrentAndBelow"
+            xml = re.sub(r'<param[^>]*name="%s"[^>]*>.*?</param>\s*' % re.escape(key), "", xml, flags=re.S)
+            # the source right under the brush (no offset)
+            xml = re.sub(r'OffsetX="[^"]*"', 'OffsetX="0"', xml, 1)
+            xml = re.sub(r'OffsetY="[^"]*"', 'OffsetY="0"', xml, 1)
+            return xml.replace("</Preset>", '<param type="string" name="%s"><![CDATA[%s]]></param>\n</Preset>'
+                               % (key, "true" if on else "false"), 1)
+
+        base = self.paint("Base", rgb=(40, 90, 200))
+        target = self.doc.createNode("Clone", "paintlayer")
+        self.root.addChildNode(target, base)
+        red = self.doc.createNode("Red", "paintlayer")           # for the canvas mapping
+        self.root.addChildNode(red, target)
+        data = bytearray(W * H * 4)
+        for y in range(28, 36):
+            for x in range(28, 36):
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((0, 0, 255, 255))
+        red.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(target)
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        yield from self._canvas_by_red()
+        canvas, to_widget = self._canvas
+        red.setVisible(False)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        if canvas is None:
+            check("clone_current_below", False, error="no canvas")
+            return
+        kview = k.activeWindow().activeView()
+        results = {}
+        for on in (False, True):
+            preset.fromXML(with_flag(xml, on))
+            kview.activateResource(res)
+            yield 0.4
+            kview.setBrushSize(12.0)
+            yield 0.2
+            target.setPixelData(bytes(W * H * 4), 0, 0, W, H)
+            yield from self.wait_idle()
+            yield from self.drag(canvas, to_widget(10, 20), to_widget(54, 20), steps=10)
+            yield from self.wait_idle()
+            yield 0.3
+            b, g, r, a = bytes(target.pixelData(32, 20, 1, 1))[:4]
+            results["on" if on else "off"] = [r, g, b, a]
+            results["painted_any"] = any(bytes(target.pixelData(0, 0, W, H))[3::4])
+        preset.fromXML(original_xml)
+        on, off = results["on"], results["off"]
+        ok_on = on[3] > 200 and abs(on[0] - 40) + abs(on[1] - 90) + abs(on[2] - 200) < 40
+        check("clone_current_below", ok_on and off[3] == 0, preset=name, **results)
+
+
+    # ------------------------------------------------- engine 19 (0027)
+    def c_quick_selection(self, view):
+        """Quick Selection Tool: a short stroke inside a red square on a noisy
+        striped background selects the square; a second stroke (no keys)
+        inside a green square adds it, like Photoshop"""
+        from PyQt5.QtWidgets import QWidget as _W
+        import random
+        k = Krita.instance()
+        layer = self.doc.createNode("Objects", "paintlayer")
+        self.root.addChildNode(layer, None)
+        rnd = random.Random(5)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                n = rnd.randint(0, 20)
+                if 14 <= x < 30 and 14 <= y < 30:
+                    px = (20 + n // 2, 20 + n // 2, 235, 255)                  # red (BGRA)
+                elif 40 <= x < 56 and 40 <= y < 56:
+                    px = (40 + n // 2, 200 + n // 2, 40, 255)                  # green
+                else:
+                    v = (150 if (x // 3) % 2 else 120) + n
+                    px = (v, v, v, 255)
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        layer.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(layer)
+        act("deselect")
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        yield from self._canvas_by_red(square=(14, 30))
+        canvas, to_widget = self._canvas
+        if canvas is None:
+            check("quick_selection", False, error="no canvas")
+            return
+        k.action("KisToolSelectQuick").trigger()
+        yield 0.6
+        for w in k.activeWindow().qwindow().findChildren(_W, "psQuickSelectionSize"):
+            w.setValue(6)
+        yield 0.2
+
+        def wait_selection(test):
+            for _ in range(60):
+                yield 0.25
+                sel = self.doc.selection()
+                if sel is not None and test(sel):
+                    break
+            yield from self.wait_idle()
+            yield 0.3
+
+        def at(x, y):
+            sel = self.doc.selection()
+            return bytes(sel.pixelData(x, y, 1, 1))[0] if sel is not None else -1
+
+        yield from self.drag(canvas, to_widget(19, 22), to_widget(25, 22), steps=4)
+        yield from wait_selection(lambda sel: bytes(sel.pixelData(22, 22, 1, 1))[0] > 0)
+        first = dict(red_centre=at(22, 22), red_corner=at(15, 15), bg=at(5, 5), green=at(48, 48))
+        yield from self.drag(canvas, to_widget(45, 48), to_widget(51, 48), steps=4)
+        yield from wait_selection(lambda sel: bytes(sel.pixelData(48, 48, 1, 1))[0] > 0)
+        second = dict(red_centre=at(22, 22), green_centre=at(48, 48), green_corner=at(54, 54),
+                      bg=at(5, 5), bg_between=at(35, 35))
+        k.action("KritaShape/KisToolBrush").trigger()
+        act("deselect")
+        yield 0.3
+        ok = (first["red_centre"] == 255 and first["red_corner"] > 128 and first["bg"] == 0 and
+              first["green"] == 0 and second["red_centre"] == 255 and second["green_centre"] == 255 and
+              second["green_corner"] > 128 and second["bg"] == 0 and second["bg_between"] == 0)
+        check("quick_selection", ok, first=first, second=second)
+
+
+    def c_select_and_mask(self, view):
+        """Select and Mask: a selection 8 px past the edge between a dark
+        and a light half, refined with Radius 12, follows the colour edge;
+        Output To Layer Mask makes a mask on the layer and deselects"""
+        from krita import Selection
+        from PyQt5.QtCore import QTimer
+        from PyQt5.QtWidgets import QDialog as _D, QWidget as _W
+        k = Krita.instance()
+        layer = self.doc.createNode("Halves", "paintlayer")
+        self.root.addChildNode(layer, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                v = 30 if x < 32 else 230
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((v, v, v, 255))
+        layer.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(layer)
+
+        def dialog():
+            for w in QApplication.topLevelWidgets():
+                if w.objectName() == "psSelectAndMask" and w.isVisible():
+                    return w
+            return None
+
+        def run(output):
+            sel = Selection()
+            sel.select(0, 0, 40, H, 255)
+            self.doc.setSelection(sel)
+            yield from self.wait_idle()
+            QTimer.singleShot(0, k.action("ps_select_and_mask").trigger)
+            d = None
+            for _ in range(40):
+                yield 0.25
+                d = dialog()
+                if d is not None:
+                    break
+            if d is None:
+                return False
+            d.findChild(_W, "psSamRadius").setValue(12.0)
+            for name in ("psSamSmooth", "psSamContrast", "psSamShift"):
+                d.findChild(_W, name).setValue(0)
+            d.findChild(_W, "psSamFeather").setValue(0.0)
+            d.findChild(_W, "psSamOutput").setCurrentIndex(output)
+            yield 0.8
+            d.accept()
+            for _ in range(40):
+                yield 0.25
+                if dialog() is None:
+                    break
+            yield from self.wait_idle()
+            yield 0.5
+            return True
+
+        opened = yield from run(0)
+        sel = self.doc.selection()
+        vals = {}
+        if sel is not None:
+            for x in (20, 28, 31, 34, 37):
+                vals[x] = bytes(sel.pixelData(x, 32, 1, 1))[0]
+        opened2 = yield from run(1)
+        masks = [c for c in layer.childNodes() if c.type() == "transparencymask"]
+        mask_vals = {}
+        if masks:
+            for x in (20, 36):
+                mask_vals[x] = bytes(masks[0].pixelData(x, 32, 1, 1))[0]
+        deselected = self.doc.selection() is None
+        act("deselect")
+        ok = (opened and vals.get(20) == 255 and vals.get(28, 0) > 200 and vals.get(37, 255) < 40 and
+              vals.get(34, 255) < 80 and opened2 and len(masks) == 1 and mask_vals.get(20) == 255 and
+              mask_vals.get(36, 255) < 80 and deselected)
+        check("select_and_mask", ok, selection=vals, layer_mask=mask_vals, masks=len(masks),
+              deselected=deselected, opened=[opened, opened2])
 
 
 class LayersProbeExtension(Extension):
