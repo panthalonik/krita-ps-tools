@@ -145,6 +145,18 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en30 — warstwy korekcyjne bez kopii obrazu, jak w Photoshopie (łatka `0023`)
+
+Wymaga Krita PS z poziomem silnika 16.
+
+- **Warstwa korekcyjna nie trzyma już kopii obrazu.** Dotąd każda korekcja w Kricie przechowywała w pamięci cały obraz spod siebie, już przefiltrowany (przy 6000×4000 ok. 96 MB na warstwę), a z maską — drugą kopię. Teraz korekcja działa jak w Photoshopie: jest liczona w chwili składania obrazu, na pikselach, które są pod nią. Dotyczy korekcji „piksel po pikselu”: Levels, Curves, Brightness/Contrast, Exposure, Hue/Saturation, Color Balance, Black & White, Invert, Posterize, Threshold, Gradient Map, Color Lookup, Selective Color, Camera Raw bez Clarity/Texture. Filtry, które patrzą na sąsiednie piksele (rozmycia, wyostrzanie, Camera Raw z Clarity), dalej trzymają kopię.
+- Maska, zaznaczenie wbudowane, krycie, tryb mieszania, Blend If i clipping działają jak wcześniej.
+- Convert to Paint Layer, Merge Down, zapis do PSD (filtr bez odpowiednika w PS), Save Layer as Image i okno właściwości filtra Krity liczą piksele korekcji na żądanie.
+- **Próbkowanie kolorem z pędzla** (skrót próbkowania, np. Alt w profilu Photoshopa) bierze ustawienie Sample z pipety: Current Layer / Current & Below / All Layers. Sample Size był już wspólny.
+- Do porównań: zmienna środowiskowa `KRITA_PS_INPLACE=0` (albo `inPlaceAdjustmentLayers=false` w grupie `[KritaPS]` pliku kritarc) przywraca stary sposób.
+
+Testy: sonda w prawdziwym oknie Krity (26 sprawdzeń) — korekcja bez zapisanych pikseli i z poprawnym obrazem (warstwa nad nią, zmiana warstwy pod nią, maska), korekcja z clippingiem, Convert to Paint Layer, Merge Down, próbkowanie Ctrl+klik pędzlem z Current & Below; sonda wydajności: 8 korekcji — pamięć i czas malowania nad nimi i pod nimi, w nowym i starym trybie.
+
 ## Wersja en29 — panel warstw jak w Photoshopie, Current & Below w pipecie (łatka `0022`)
 
 Wymaga Krita PS z poziomem silnika 15.

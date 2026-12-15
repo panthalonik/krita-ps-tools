@@ -30,8 +30,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, new]
+        variant: [baseline, new, copy]
         suite: [interactive, files]
+        # copy = this build with adjustment layers the old way (a copy of the
+        # image each, KRITA_PS_INPLACE=0) - compares engine 16's in-place ones
+        exclude:
+          - variant: copy
+            suite: files
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,6 +87,7 @@ jobs:
           $exe = Get-ChildItem -Recurse C:\probe\k -Filter 'krita.exe' | Select-Object -First 1
           $env:PROBE_OUT = 'C:\probe\perf.json'
           $env:PROBE_SUITE = '${{ matrix.suite }}'
+          if ('${{ matrix.variant }}' -eq 'copy') { $env:KRITA_PS_INPLACE = '0' }
           $env:KRITA_PS_CAMERARAW_GPU_LOG = 'C:\probe\cr_gpu.log'
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError C:\probe\krita.err -RedirectStandardOutput C:\probe\krita.out
           if (-not $p.WaitForExit(1800000)) { Write-Host 'Krita did not quit'; $p | Stop-Process -Force }

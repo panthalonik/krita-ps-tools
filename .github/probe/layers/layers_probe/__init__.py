@@ -14,7 +14,7 @@ import traceback
 
 from krita import Extension, Krita
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
-from PyQt5.QtGui import QImage, QMouseEvent
+from PyQt5.QtGui import QKeyEvent, QImage, QMouseEvent
 from PyQt5.QtWidgets import QApplication, QComboBox, QDockWidget, QTreeView, QWidget
 
 W = H = 64
@@ -150,7 +150,8 @@ class Probe(object):
                   self.c_adjustment_mask_no_hole, self.c_apply_layer_mask,
                   self.c_mask_density, self.c_mask_feather, self.c_adjustment_white_mask,
                   self.c_adjustment_one_undo, self.c_rows_like_photoshop,
-                  self.c_clear_adjustment, self.c_sampler_current_below]
+                  self.c_clear_adjustment, self.c_sampler_current_below,
+                  self.c_adjustment_in_place, self.c_adjustment_in_place_edits]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -711,15 +712,153 @@ class Probe(object):
             yield 0.5
             comps = k.activeWindow().activeView().foregroundColor().componentsOrdered()
             got[name] = [int(round(v * 255)) for v in comps[:3]]
+        # the brush's sampling shortcut (Ctrl+click) follows the setting too
+        combos = bar.findChildren(QComboBox) if bar else []
+        if len(combos) > 1:
+            i = combos[1].findData(2)
+            combos[1].setCurrentIndex(i)
+            combos[1].activated[int].emit(i)
         k.action("KritaShape/KisToolBrush").trigger()
         yield 0.8
         info["brush_controls_back"] = composite is not None and composite.isVisible()
+        try:
+            from krita import ManagedColor
+            view_ = k.activeWindow().activeView()
+            green = ManagedColor("RGBA", "U8", "")
+            green.setComponents([0.0, 1.0, 0.0, 1.0])
+            view_.setForeGroundColor(green)
+            yield 0.3
+            if canvas is not None:
+                c = canvas.rect().center()
+                qwin.activateWindow()
+                qwin.raise_()
+                yield 0.3
+                canvas.setFocus(Qt.OtherFocusReason)
+                yield 0.2
+                info["focus"] = QApplication.focusWidget() is canvas
+                QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, QPointF(c), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+                yield 0.2
+                QApplication.sendEvent(canvas, QKeyEvent(QEvent.KeyPress, Qt.Key_Control, Qt.ControlModifier))
+                yield 0.3
+                for t, b in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+                    QApplication.sendEvent(canvas, QMouseEvent(t, QPointF(c), Qt.LeftButton, b, Qt.ControlModifier))
+                    yield 0.1
+                QApplication.sendEvent(canvas, QKeyEvent(QEvent.KeyRelease, Qt.Key_Control, Qt.NoModifier))
+                yield from self.wait_idle()
+                yield 0.5
+                comps = view_.foregroundColor().componentsOrdered()
+                info["brush_ctrl_sample"] = [int(round(v * 255)) for v in comps[:3]]
+        except Exception as e:
+            info["brush_ctrl_sample_error"] = str(e)
         info.update(got)
         check("sampler_current_below",
               info["bar"] and info["brush_controls_hidden"] and info["brush_controls_back"]
               and got.get("current_and_below") == [0, 0, 255] and got.get("all_layers") == [255, 0, 0]
-              and got.get("all_layers_again") == [255, 0, 0],
+              and got.get("all_layers_again") == [255, 0, 0]
+              and info.get("brush_ctrl_sample") == [0, 0, 255],
               **info)
+
+
+    # ------------------------------------------------- engine 16 (0023)
+    def c_adjustment_in_place(self, view):
+        """adjustment layers keep no copy of the image (projection empty) and
+        still render right: plain, under a painted layer, clipped, masked"""
+        import importlib
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.paint("Base", rgb=(100, 150, 200))
+        yield self.activate(base)
+        inv = adjustments.create("invert")
+        yield from self.wait_idle()
+        self.doc.refreshProjection()
+        plain = pixel(self.doc, 5, 5)
+        stored = bytes(inv.projectionPixelData(0, 0, W, H))
+        copy_free = not any(stored)
+
+        # a layer above, half covering: the adjustment below still applies
+        top = self.doc.createNode("Top", "paintlayer")
+        self.root.addChildNode(top, inv)
+        half = bytearray(bytes((0, 0, 0, 0)) * (W * H))
+        for y in range(H):
+            for x in range(W // 2, W):
+                half[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((0, 255, 0, 255))   # green (BGRA)
+        top.setPixelData(bytes(half), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        under_top = [pixel(self.doc, 5, 5), pixel(self.doc, W - 5, 5)]
+
+        # the layer below changes: the adjustment follows
+        solid(base, 0, 0, 0)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        follows = pixel(self.doc, 5, 5)
+
+        # a black left half in its mask
+        masks = [c for c in inv.childNodes() if c.type() == "transparencymask"]
+        if masks:
+            m = bytearray(b"\xff" * (W * H))
+            for y in range(H):
+                for x in range(W // 2):
+                    m[y * W + x] = 0
+            masks[0].setPixelData(bytes(m), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        masked = [pixel(self.doc, 5, 5), pixel(self.doc, W // 2 - 5, 30)]
+        check("adjustment_in_place",
+              plain[:3] == [155, 105, 55] and copy_free
+              and under_top[0][:3] == [155, 105, 55] and under_top[1][:3] == [0, 255, 0]
+              and follows[:3] == [255, 255, 255] and masked[0][:3] == [0, 0, 0],
+              plain=plain, copy_free=copy_free, under_top=under_top, follows=follows, masked=masked)
+
+    def c_adjustment_in_place_edits(self, view):
+        """clipped in-place adjustment changes only its base; Convert to Paint
+        Layer and Merge Down still give the adjusted pixels"""
+        import importlib
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        bg = self.paint("Bg", rgb=(10, 20, 30))
+        a = self.doc.createNode("A", "paintlayer")
+        self.root.addChildNode(a, bg)
+        left = bytearray(bytes((0, 0, 0, 0)) * (W * H))
+        for y in range(H):
+            for x in range(W // 2):
+                left[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((200, 150, 100, 255))   # (100,150,200)
+        a.setPixelData(bytes(left), 0, 0, W, H)
+        yield self.activate(a)
+        inv = adjustments.create("invert")
+        yield from self.wait_idle()
+        inv.setInheritAlpha(True)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        clipped = [pixel(self.doc, 5, 5), pixel(self.doc, W - 5, 5)]
+
+        yield self.activate(inv)
+        act("convert_to_paint_layer")
+        yield from self.wait_idle()
+        yield 0.5
+        conv = self.doc.activeNode()
+        conv_px = list(bytes(conv.pixelData(5, 5, 1, 1))[:4]) if conv else None
+        conv_px = [conv_px[2], conv_px[1], conv_px[0], conv_px[3]] if conv_px else None
+        Krita.instance().action("edit_undo").trigger()
+        yield from self.wait_idle()
+        yield 0.5
+
+        inv2 = next((n for n in self.root.childNodes() if n.type() == "filterlayer"), None)
+        if inv2 is not None:
+            inv2.setInheritAlpha(False)
+            yield self.activate(inv2)
+            act("merge_layer")
+            yield from self.wait_idle()
+            yield 0.5
+        merged = next((n for n in self.root.childNodes() if n.name() == "A"), None)
+        merged_px = None
+        if merged is not None:
+            b, g, r, al = bytes(merged.pixelData(5, 5, 1, 1))[:4]
+            merged_px = [r, g, b, al]
+        check("adjustment_in_place_edits",
+              clipped[0][:3] == [155, 105, 55] and clipped[1][:3] == [10, 20, 30]
+              and conv_px is not None and conv_px[:3] == [155, 105, 55]
+              and merged_px is not None and merged_px[:3] == [155, 105, 55],
+              clipped=clipped, converted=conv_px, merged=merged_px,
+              stack=names(self.root))
 
 
 class LayersProbeExtension(Extension):

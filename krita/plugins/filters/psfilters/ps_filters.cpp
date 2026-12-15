@@ -100,7 +100,11 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       an adjustment layer's Copy, no type icons; Clear leaves adjustment /
 ///       fill layers alone; Color Sampler: "Current & Below" and its options
 ///       in the tool bar (KisPaintopBox::psUpdateToolOptionsBar) (0022)
-static const int PS_TOOLS_ENGINE_LEVEL = 15;
+///  16 = + adjustment layers "in place" like Photoshop: a pixel-by-pixel
+///       adjustment filters the image while it is composited, no copy of
+///       the image per layer (kis_ps_adjustment_inplace.h); a brush's
+///       sampling shortcut follows the Color Sampler's Sample setting (0023)
+static const int PS_TOOLS_ENGINE_LEVEL = 16;
 
 namespace {
 void watchCameraRawGpuSetting();

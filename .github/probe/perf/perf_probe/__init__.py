@@ -124,6 +124,36 @@ def filter_layer(k, doc, name, fid, props):
     return doc.createFilterLayer(name, f, sel)
 
 
+def process_memory_mb():
+    """private bytes of this process (Windows), else resident size (Linux)"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                        ("PrivateUsage", ctypes.c_size_t)]
+        pmc = PMC()
+        pmc.cb = ctypes.sizeof(PMC)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(),
+                                                    ctypes.byref(pmc), pmc.cb):
+            return round(pmc.PrivateUsage / 1048576.0)
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024.0)
+    except Exception:
+        pass
+    return None
+
+
 def build(k):
     doc = k.createDocument(W, H, "perf", "RGBA", "U8", "", 300.0)
     root = doc.rootNode()
@@ -472,6 +502,56 @@ class Probe(object):
             self.record("clip_toggle", self.result(t0, t_last, pc()))
             yield 0.8
 
+    def adjustment_stack(self, doc, above):
+        """Krita PS engine 16 (0023): 8 more adjustment layers; build time,
+        process memory, then painting on a layer above them and below them
+        (8 patches of 600 x 600 each). KRITA_PS_INPLACE=0 runs the old way
+        (a copy of the image per adjustment layer) for comparison."""
+        k = Krita.instance()
+        root = doc.rootNode()
+        mem0 = process_memory_mb()
+        t0 = self.start()
+        made = []
+        top = above
+        for i, (fid, props) in enumerate((("levels", {}), ("perchannel", {"curve0": "0,0;0.5,0.6;1,1;"}),
+                                          ("hsvadjustment", {"h": 10}), ("colorbalance", {}),
+                                          ("levels", {}), ("perchannel", {"curve0": "0,0;0.5,0.45;1,1;"}),
+                                          ("hsvadjustment", {"s": -10}), ("desaturate", {}))):
+            n = filter_layer(k, doc, "Stack %d" % i, fid, props)
+            root.addChildNode(n, top)
+            made.append(n)
+            top = n
+        doc.refreshProjection()
+        t_last = pc()
+        yield from self.wait_idle(doc, timeout=300)
+        r = self.result(t0, t_last, pc())
+        r["memory_mb_before"] = mem0
+        r["memory_mb_after"] = process_memory_mb()
+        r["inplace_env"] = os.environ.get("KRITA_PS_INPLACE", "")
+        self.record("adjustment_stack_build", r)
+
+        for where, layer_above in (("paint_above", top), ("paint_below", above)):
+            n = doc.createNode("Paint " + where, "paintlayer")
+            root.addChildNode(n, layer_above)
+            yield from self.wait_idle(doc)
+            t0 = self.start()
+            for j in range(8):
+                x, y = (j * 400) % max(1, W - 600), (j * 250) % max(1, H - 600)
+                n.setPixelData(bytes((40 + j * 20, 90, 200 - j * 10, 255)) * (600 * 600), x, y, 600, 600)
+                doc.refreshProjection()
+                yield 0.02
+            t_last = pc()
+            yield from self.wait_idle(doc, timeout=300)
+            r = self.result(t0, t_last, pc())
+            r["memory_mb"] = process_memory_mb()
+            self.record("adjustment_stack_" + where, r)
+            n.remove()
+            yield from self.wait_idle(doc)
+
+        for n in made:
+            n.remove()
+        yield from self.wait_idle(doc)
+
     def add_adjustment(self, doc, above):
         """The plugin's "new adjustment layer" (Curves), then Ctrl+Z."""
         try:
@@ -776,7 +856,8 @@ class Probe(object):
                     save()
             for name, fn in (("gpu_slider", lambda: self.gpu_slider(doc, canvas)),
                              ("clip_toggle", lambda: self.clip_toggle(doc, painted[2])),
-                             ("add_adjustment", lambda: self.add_adjustment(doc, painted[2]))):
+                             ("add_adjustment", lambda: self.add_adjustment(doc, painted[2])),
+                             ("adjustment_stack", lambda: self.adjustment_stack(doc, adj["Levels"]))):
                 try:
                     yield 1.0
                     yield from fn()

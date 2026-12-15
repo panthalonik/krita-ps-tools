@@ -281,7 +281,9 @@ def engine_level():
           Feather / disabled,
     15 = + Photoshop-like Layers panel rows (adjustment icons from
           Node.setPsAdjustmentKind, groups without thumbnails), Color
-          Sampler "Current & Below" and its options bar."""
+          Sampler "Current & Below" and its options bar,
+    16 = + adjustment layers without a copy of the image (applied while
+          compositing); brush sampling follows the Color Sampler setting."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
