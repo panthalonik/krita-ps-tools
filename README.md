@@ -32,7 +32,8 @@ utworzenie to jeden krok Cofnij. Grupy nie mają miniatury (strzałka, folder,
 maska, nazwa), a warstwy korekcyjne mają ikonkę swojego rodzaju. Pipeta ma
 „Current & Below” i swój pasek opcji na górnym pasku, jak w Photoshopie.
 Warstwy korekcyjne nie trzymają kopii obrazu — są liczone przy składaniu
-obrazu, jak w Photoshopie.
+obrazu, jak w Photoshopie. Jest Object Selection Tool i Content-Aware Fill
+(przycisk na pasku zaznaczenia).
 
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
 Photoshopie. W oficjalnej Kricie wtyczka liczy je sama (z odświeżaniem po

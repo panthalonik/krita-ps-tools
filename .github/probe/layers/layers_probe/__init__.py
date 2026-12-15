@@ -151,7 +151,8 @@ class Probe(object):
                   self.c_mask_density, self.c_mask_feather, self.c_adjustment_white_mask,
                   self.c_adjustment_one_undo, self.c_rows_like_photoshop,
                   self.c_clear_adjustment, self.c_sampler_current_below,
-                  self.c_adjustment_in_place, self.c_adjustment_in_place_edits]
+                  self.c_adjustment_in_place, self.c_adjustment_in_place_edits,
+                  self.c_object_selection, self.c_content_aware_fill]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -859,6 +860,162 @@ class Probe(object):
               and merged_px is not None and merged_px[:3] == [155, 105, 55],
               clipped=clipped, converted=conv_px, merged=merged_px,
               stack=names(self.root))
+
+
+    # ------------------------------------------------- engine 17 (0024)
+    def canvas_and_mapping(self):
+        """the canvas widget, at 100 % with the image centre in its middle:
+        image point -> widget point"""
+        k = Krita.instance()
+        win = k.activeWindow()
+        kview = win.activeView()
+        kview.canvas().setZoomLevel(1.0)
+        kview.canvas().setPreferredCenter(QPointF(W / 2.0, H / 2.0))
+        canvas = None
+        for w in win.qwindow().findChildren(QWidget):
+            cls = w.metaObject().className()
+            if "Canvas" in cls and w.isVisible() and ("OpenGL" in cls or "QPainter" in cls):
+                if canvas is None or w.width() * w.height() > canvas.width() * canvas.height():
+                    canvas = w
+        if canvas is None:
+            return None, None
+        c = canvas.rect().center()
+        return canvas, (lambda x, y: QPointF(c.x() + (x - W / 2.0), c.y() + (y - H / 2.0)))
+
+    def drag(self, canvas, a, b, steps=8):
+        """a mouse drag; Krita compresses mouse moves, so they are spaced"""
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, a, Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        yield 0.05
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseButtonPress, a, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        yield 0.05
+        for i in range(1, steps + 1):
+            p = QPointF(a.x() + (b.x() - a.x()) * i / steps, a.y() + (b.y() - a.y()) * i / steps)
+            QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, p, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+            yield 0.05
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseButtonRelease, b, Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+    def c_object_selection(self, view):
+        """Object Selection Tool: a rectangle around a red disc on a striped
+        blue background selects the disc and not the background"""
+        k = Krita.instance()
+        bg = self.doc.createNode("Disc", "paintlayer")
+        self.root.addChildNode(bg, None)
+        data = bytearray(W * H * 4)
+        import random
+        rnd = random.Random(3)
+        for y in range(H):
+            for x in range(W):
+                n = rnd.randint(0, 25)
+                if (x - 32) ** 2 + (y - 32) ** 2 < 14 ** 2:
+                    px = (30 + n, 40 + n, 200 + n // 2, 255)             # BGRA: red-ish
+                else:
+                    px = (200 + n // 2, 120 + n, (40 if (x // 4) % 2 else 70) + n, 255)
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        bg.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(bg)
+        act("deselect")
+        k.action("KisToolSelectObject").trigger()
+        yield 0.8
+        canvas, to_widget = self.canvas_and_mapping()
+        yield 0.8
+        if canvas is None:
+            check("object_selection", False, error="no canvas")
+            return
+        win = k.activeWindow().qwindow()
+        win.activateWindow()
+        win.raise_()
+        yield 0.3
+        canvas.setFocus(Qt.OtherFocusReason)
+        yield 0.2
+        # where the image is on the canvas: the red disc (image 18..46) in a
+        # screenshot of the canvas widget
+        shot = canvas.grab().toImage()
+        xs, ys = [], []
+        for yy in range(0, shot.height(), 2):
+            for xx in range(0, shot.width(), 2):
+                c = shot.pixelColor(xx, yy)
+                if c.red() > 170 and c.blue() < 110 and c.green() < 110:
+                    xs.append(xx); ys.append(yy)
+        if xs:
+            sx = (max(xs) - min(xs)) / 27.0
+            sy = (max(ys) - min(ys)) / 27.0
+            ox, oy = min(xs) - 18.5 * sx, min(ys) - 18.5 * sy
+            dpr = canvas.devicePixelRatioF() or 1.0
+            to_widget = (lambda x, y: QPointF((ox + x * sx) / dpr, (oy + y * sy) / dpr))
+        QApplication.instance().setProperty("ps_tools_probe", True)   # see KisToolSelectObject
+        k.action("KisToolSelectObject").trigger()
+        yield 0.5
+        yield from self.drag(canvas, to_widget(12, 12), to_widget(52, 52))
+        for _ in range(40):
+            yield 0.2
+            if self.doc.selection() is not None:
+                break
+        yield from self.wait_idle()
+        sel = self.doc.selection()
+        vals = {}
+        if sel is not None:
+            for name, (x, y) in (("centre", (32, 32)), ("disc_edge", (32, 20)), ("inside_rect_bg", (15, 15)),
+                                 ("outside", (3, 3))):
+                vals[name] = bytes(sel.pixelData(x, y, 1, 1))[0]
+        k.action("KritaShape/KisToolBrush").trigger()
+        act("deselect")
+        yield 0.3
+        check("object_selection", sel is not None and vals.get("centre") == 255 and vals.get("disc_edge", 0) > 128
+              and vals.get("inside_rect_bg", 255) < 30 and vals.get("outside", 255) == 0, values=vals)
+
+
+    def c_content_aware_fill(self, view):
+        """Content-Aware Fill (selection bar / action): a red square on
+        horizontal stripes is replaced by stripes; one undo step"""
+        from krita import Selection
+        k = Krita.instance()
+        layer = self.doc.createNode("Stripes", "paintlayer")
+        self.root.addChildNode(layer, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                px = (30, 40, 200, 255) if (y // 6) % 2 else (200, 120, 40, 255)      # BGRA
+                if 24 <= x < 40 and 24 <= y < 40:
+                    px = (0, 0, 255, 255)                                          # red
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        layer.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(layer)
+        sel = Selection()
+        sel.select(24, 24, 16, 16, 255)
+        self.doc.setSelection(sel)
+        yield from self.wait_idle()
+        k.action("ps_content_aware_fill").trigger()
+        result = None
+        for _ in range(60):
+            yield 0.25
+            b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+            if not (r > 200 and g < 30 and b < 30):
+                result = [r, g, b]
+                break
+        yield from self.wait_idle()
+        reds = 0
+        stripes_ok = 0
+        for y in range(24, 40):
+            for x in range(24, 40):
+                b, g, r, a = bytes(layer.pixelData(x, y, 1, 1))[:4]
+                if r > 200 and g < 30 and b < 30:
+                    reds += 1
+                expect = (200, 40, 30) if (y // 6) % 2 else (40, 120, 200)
+                if abs(r - expect[0]) + abs(g - expect[1]) + abs(b - expect[2]) < 60:
+                    stripes_ok += 1
+        k.action("edit_undo").trigger()
+        yield from self.wait_idle()
+        yield 0.5
+        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+        undone = r > 200 and g < 30 and b < 30
+        act("deselect")
+        yield from self.wait_idle()
+        check("content_aware_fill", result is not None and reds == 0 and stripes_ok > 200 and undone,
+              centre=result, red_left=reds, stripes_ok=stripes_ok, of=256, undone=undone)
 
 
 class LayersProbeExtension(Extension):

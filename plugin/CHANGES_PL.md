@@ -145,6 +145,16 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en31 — Object Selection Tool, Content-Aware Fill, koniec lagu przy dodawaniu warstw (łatka `0024`)
+
+Wymaga Krita PS z poziomem silnika 17.
+
+- **Object Selection Tool** (nowe narzędzie, w grupie z Magic Wand): przeciągasz prostokąt wokół obiektu, a zaznaczenie samo dopasowuje się do jego krawędzi. Działa klasycznym algorytmem GrabCut (modele kolorów obiektu i tła + podział grafu), bez AI, w osobnym wątku. Liczy na zmniejszonej kopii, a potem dopracowuje krawędź w pełnej rozdzielczości; krawędź jest lekko wygładzona. Działają zwykłe tryby zaznaczania (Shift — dodaj, Alt — odejmij) i opcja Reference: bieżąca warstwa albo wszystkie warstwy.
+- **Content-Aware Fill**: nowy przycisk na pasku, który pojawia się po zaznaczeniu (ikona łatki), oraz akcja „Content-Aware Fill” (można jej przypisać skrót). Wypełnia zaznaczenie na aktywnej warstwie treścią z otoczenia: wielopoziomowy PatchMatch z głosowaniem łatek, z uwzględnieniem krawędzi i struktury. Jeden krok Cofnij. Najlepiej radzi sobie z niebem, ścianami, trawą, ziemią, gradientami i powtarzalnymi wzorami; cienkie struktury przechodzące przez wycinany obszar (np. kratka płotu) potrafi zastąpić gładkim tłem.
+- **Lag przy dodawaniu warstw**: wtyczka co 0,3 s przeszukiwała całe okno w poszukiwaniu paska opcji narzędzia (dodane w en29) i pobierała aktywną warstwę, choć przy natywnych warstwach jej nie potrzebowała. Po każdej zmianie (nowa warstwa, duplikat, grupa) kosztowało to kilkaset milisekund zacięć. Teraz pasek jest zapamiętany, a pobieranie warstwy pominięte — czas pracy wtyczki po dodaniu warstwy spadł z ~0,29 s do ~0,01 s.
+
+Testy: sonda w prawdziwym oknie Krity (28 sprawdzeń) — Object Selection zaznacza czerwony krąg na prążkowanym tle (środek i krawędź zaznaczone, tło w prostokącie i poza nim nie), Content-Aware Fill zastępuje czerwony kwadrat prążkami (256/256 pikseli zgodnych z wzorem) i cofa się jednym krokiem.
+
 ## Wersja en30 — warstwy korekcyjne bez kopii obrazu, jak w Photoshopie (łatka `0023`)
 
 Wymaga Krita PS z poziomem silnika 16.

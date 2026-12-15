@@ -1,0 +1,2077 @@
+diff --git a/krita/kritamenu.action b/krita/kritamenu.action
+index 2629542..10ce276 100644
+--- a/krita/kritamenu.action
++++ b/krita/kritamenu.action
+@@ -320,6 +320,18 @@
+       <isCheckable>false</isCheckable>
+       <statusTip></statusTip>
+     </Action>
++    <Action name="ps_content_aware_fill">
++      <icon>krita_tool_smart_patch</icon>
++      <text>Content-Aware Fill</text>
++      <whatsThis></whatsThis>
++      <toolTip>Content-Aware Fill: fill the selection with matching content from around it</toolTip>
++      <iconText>Content-Aware Fill</iconText>
++      <activationFlags>100000000</activationFlags>
++      <activationConditions>0</activationConditions>
++      <shortcut></shortcut>
++      <isCheckable>false</isCheckable>
++      <statusTip></statusTip>
++    </Action>
+     <Action name="cut_sharp">
+       <icon></icon>
+       <text>Cut (&amp;sharp)</text>
+diff --git a/libs/image/CMakeLists.txt b/libs/image/CMakeLists.txt
+index 4e2ea3b..a13d751 100644
+--- a/libs/image/CMakeLists.txt
++++ b/libs/image/CMakeLists.txt
+@@ -243,6 +243,7 @@ set(kritaimage_LIB_SRCS
+    kis_indirect_painting_support.cpp
+    kis_abstract_projection_plane.cpp
+    kis_layer_projection_plane.cpp
++   KisContentAwareFill.cpp
+    kis_layer_utils.cpp
+    kis_mask_projection_plane.cpp
+    kis_projection_leaf.cpp
+diff --git a/libs/image/KisContentAwareFill.cpp b/libs/image/KisContentAwareFill.cpp
+new file mode 100644
+index 0000000..de99e24
+--- /dev/null
++++ b/libs/image/KisContentAwareFill.cpp
+@@ -0,0 +1,531 @@
++/*
++ *  ps_tools patch (0024): Content-Aware Fill (see KisContentAwareFill.h)
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisContentAwareFill.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++namespace KisContentAwareFill {
++
++namespace {
++
++struct Rng {
++    uint32_t s;
++    explicit Rng(uint32_t seed) : s(seed ? seed : 1) {}
++    uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
++    int range(int n) { return n > 0 ? int(next() % uint32_t(n)) : 0; }
++};
++
++struct Level {
++    int w = 0, h = 0;
++    std::vector<uint8_t> img;       // RGBA
++    std::vector<int16_t> grad;      // luma gradient (x, y) per pixel: patch distances
++                                    // see structure, not only colour (a flat patch
++                                    // would otherwise match anything busy)
++    std::vector<uint8_t> hole;      // 1 = to fill
++    std::vector<uint8_t> source;    // 1 = a patch centred here is all known
++    std::vector<int> sources;       // the centres above
++    std::vector<int> targets;       // pixels whose patch touches the hole
++    std::vector<int> targetIndex;   // pixel -> index in targets, -1
++};
++
++void gradients(Level &l)
++{
++    l.grad.assign(size_t(l.w) * l.h * 2, 0);
++    auto luma = [&l] (int x, int y) {
++        x = std::max(0, std::min(l.w - 1, x)); y = std::max(0, std::min(l.h - 1, y));
++        const uint8_t *c = l.img.data() + (size_t(y) * l.w + x) * 4;
++        return (c[0] * 54 + c[1] * 183 + c[2] * 19) >> 8;
++    };
++    for (int y = 0; y < l.h; y++) {
++        for (int x = 0; x < l.w; x++) {
++            int16_t *g = l.grad.data() + (size_t(y) * l.w + x) * 2;
++            g[0] = int16_t(luma(x + 1, y) - luma(x - 1, y));
++            g[1] = int16_t(luma(x, y + 1) - luma(x, y - 1));
++        }
++    }
++}
++
++void prepare(Level &l, int r)
++{
++    const int n = l.w * l.h;
++    // integral image of the hole: a patch is a source if it holds no hole
++    std::vector<int> sum(size_t(l.w + 1) * (l.h + 1), 0);
++    for (int y = 0; y < l.h; y++) {
++        int row = 0;
++        for (int x = 0; x < l.w; x++) {
++            row += l.hole[y * l.w + x];
++            sum[size_t(y + 1) * (l.w + 1) + x + 1] = sum[size_t(y) * (l.w + 1) + x + 1] + row;
++        }
++    }
++    auto boxCount = [&] (int x0, int y0, int x1, int y1) {    // inclusive, clamped
++        x0 = std::max(0, x0); y0 = std::max(0, y0);
++        x1 = std::min(l.w - 1, x1); y1 = std::min(l.h - 1, y1);
++        if (x0 > x1 || y0 > y1) return 0;
++        return sum[size_t(y1 + 1) * (l.w + 1) + x1 + 1] - sum[size_t(y0) * (l.w + 1) + x1 + 1]
++             - sum[size_t(y1 + 1) * (l.w + 1) + x0] + sum[size_t(y0) * (l.w + 1) + x0];
++    };
++
++    l.source.assign(n, 0);
++    l.sources.clear();
++    l.targets.clear();
++    l.targetIndex.assign(n, -1);
++    for (int y = 0; y < l.h; y++) {
++        for (int x = 0; x < l.w; x++) {
++            const int p = y * l.w + x;
++            const int holes = boxCount(x - r, y - r, x + r, y + r);
++            if (x >= r && y >= r && x < l.w - r && y < l.h - r && holes == 0) {
++                l.source[p] = 1;
++                l.sources.push_back(p);
++            }
++            if (holes > 0) {
++                l.targetIndex[p] = int(l.targets.size());
++                l.targets.push_back(p);
++            }
++        }
++    }
++}
++
++/// SSD of the patches around p and q (q is a source: all inside), stops at \p limit
++inline long long distance(const Level &l, int p, int q, int r, long long limit, int *countOut = nullptr)
++{
++    const int px = p % l.w, py = p / l.w;
++    const int qx = q % l.w, qy = q / l.w;
++    long long d = 0;
++    int count = 0;
++    for (int dy = -r; dy <= r; dy++) {
++        const int y = py + dy;
++        if (y < 0 || y >= l.h) continue;
++        const uint8_t *a = l.img.data() + (size_t(y) * l.w) * 4;
++        const uint8_t *b = l.img.data() + (size_t(qy + dy) * l.w) * 4;
++        for (int dx = -r; dx <= r; dx++) {
++            const int x = px + dx;
++            if (x < 0 || x >= l.w) continue;
++            const uint8_t *pa = a + size_t(x) * 4;
++            const uint8_t *pb = b + size_t(qx + dx) * 4;
++            const int d0 = pa[0] - pb[0], d1 = pa[1] - pb[1], d2 = pa[2] - pb[2], d3 = pa[3] - pb[3];
++            const int16_t *ga = l.grad.data() + (size_t(y) * l.w + x) * 2;
++            const int16_t *gb = l.grad.data() + (size_t(qy + dy) * l.w + qx + dx) * 2;
++            const int g0 = ga[0] - gb[0], g1 = ga[1] - gb[1];
++            d += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + 2 * (g0 * g0 + g1 * g1);
++            count++;
++        }
++        if (d >= limit) break;
++    }
++    if (countOut) *countOut = count;
++    return d;
++}
++
++struct Field {
++    std::vector<int> nn;            // per target: the source centre
++    std::vector<long long> dist;
++};
++
++void improve(const Level &l, Field &f, int r, int iterations, Rng &rng)
++{
++    const int nt = int(l.targets.size());
++    for (int it = 0; it < iterations; it++) {
++        const bool forward = (it % 2) == 0;
++        for (int k = 0; k < nt; k++) {
++            const int t = forward ? k : nt - 1 - k;
++            const int p = l.targets[t];
++            const int px = p % l.w, py = p / l.w;
++            int best = f.nn[t];
++            long long bestD = f.dist[t];
++
++            auto tryCandidate = [&] (int qx, int qy) {
++                if (qx < 0 || qy < 0 || qx >= l.w || qy >= l.h) return;
++                const int q = qy * l.w + qx;
++                if (!l.source[q] || q == best) return;
++                const long long d = distance(l, p, q, r, bestD);
++                if (d < bestD) { bestD = d; best = q; }
++            };
++
++            // propagation from the neighbours already done in this pass
++            const int step = forward ? -1 : 1;
++            const int nx = px + step, ny = py + step;
++            if (nx >= 0 && nx < l.w) {
++                const int tn = l.targetIndex[py * l.w + nx];
++                if (tn >= 0) { const int q = f.nn[tn]; tryCandidate(q % l.w - step, q / l.w); }
++            }
++            if (ny >= 0 && ny < l.h) {
++                const int tn = l.targetIndex[ny * l.w + px];
++                if (tn >= 0) { const int q = f.nn[tn]; tryCandidate(q % l.w, q / l.w - step); }
++            }
++
++            // random search around the best
++            int radius = std::max(l.w, l.h);
++            while (radius >= 1) {
++                const int bx = best % l.w, by = best / l.w;
++                tryCandidate(bx + rng.range(2 * radius + 1) - radius, by + rng.range(2 * radius + 1) - radius);
++                radius /= 2;
++            }
++            // and a completely random one now and then
++            if (!l.sources.empty() && (rng.next() & 7) == 0) {
++                const int q = l.sources[rng.range(int(l.sources.size()))];
++                tryCandidate(q % l.w, q / l.w);
++            }
++
++            f.nn[t] = best;
++            f.dist[t] = bestD;
++        }
++    }
++}
++
++void randomField(const Level &l, Field &f, int r, Rng &rng)
++{
++    const int nt = int(l.targets.size());
++    f.nn.resize(nt);
++    f.dist.resize(nt);
++    for (int t = 0; t < nt; t++) {
++        const int q = l.sources[rng.range(int(l.sources.size()))];
++        f.nn[t] = q;
++        f.dist[t] = distance(l, l.targets[t], q, r, std::numeric_limits<long long>::max());
++    }
++}
++
++/// new colours of the hole: every patch covering a pixel votes with its source
++void vote(Level &l, const Field &f, int r)
++{
++    const int nt = int(l.targets.size());
++    // weights from the patch distances (mean squared difference per channel)
++    std::vector<float> weight(nt);
++    std::vector<float> norm(nt);
++    for (int t = 0; t < nt; t++) {
++        int count = 0;
++        distance(l, l.targets[t], f.nn[t], r, std::numeric_limits<long long>::max(), &count);
++        norm[t] = float(f.dist[t]) / std::max(1, count * 4);
++    }
++    std::vector<float> sorted(norm);
++    std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 4, sorted.end());
++    const float sigma2 = std::max(1.0f, sorted.empty() ? 1.0f : sorted[sorted.size() / 4]);
++    for (int t = 0; t < nt; t++) weight[t] = std::exp(-norm[t] / (2.0f * sigma2)) + 1e-4f;
++
++    const size_t n = size_t(l.w) * l.h;
++    std::vector<float> acc(n * 4, 0.0f);
++    std::vector<float> wsum(n, 0.0f);
++    for (int t = 0; t < nt; t++) {
++        const int p = l.targets[t], q = f.nn[t];
++        const int px = p % l.w, py = p / l.w, qx = q % l.w, qy = q / l.w;
++        const float w = weight[t];
++        for (int dy = -r; dy <= r; dy++) {
++            const int y = py + dy;
++            if (y < 0 || y >= l.h) continue;
++            for (int dx = -r; dx <= r; dx++) {
++                const int x = px + dx;
++                if (x < 0 || x >= l.w) continue;
++                const int pp = y * l.w + x;
++                if (!l.hole[pp]) continue;
++                const uint8_t *c = l.img.data() + (size_t(qy + dy) * l.w + qx + dx) * 4;
++                float *a = acc.data() + size_t(pp) * 4;
++                a[0] += w * c[0]; a[1] += w * c[1]; a[2] += w * c[2]; a[3] += w * c[3];
++                wsum[pp] += w;
++            }
++        }
++    }
++    for (size_t p = 0; p < n; p++) {
++        if (!l.hole[p] || wsum[p] <= 0) continue;
++        uint8_t *c = l.img.data() + p * 4;
++        for (int k = 0; k < 4; k++) c[k] = uint8_t(std::min(255.0f, acc[p * 4 + k] / wsum[p] + 0.5f));
++    }
++}
++
++/// a final, sharp vote: every hole pixel from the single best patch over it
++/// (averaging many patches blurs thin structures and fine texture)
++void voteBest(Level &l, const Field &f, int r)
++{
++    const size_t n = size_t(l.w) * l.h;
++    std::vector<float> bestScore(n, std::numeric_limits<float>::max());
++    std::vector<int> bestSrc(n, -1);
++    const int nt = int(l.targets.size());
++    for (int t = 0; t < nt; t++) {
++        const int p = l.targets[t], q = f.nn[t];
++        int count = 0;
++        distance(l, p, q, r, std::numeric_limits<long long>::max(), &count);
++        const float score = float(f.dist[t]) / std::max(1, count);
++        const int px = p % l.w, py = p / l.w, qx = q % l.w, qy = q / l.w;
++        for (int dy = -r; dy <= r; dy++) {
++            const int y = py + dy;
++            if (y < 0 || y >= l.h) continue;
++            for (int dx = -r; dx <= r; dx++) {
++                const int x = px + dx;
++                if (x < 0 || x >= l.w) continue;
++                const int pp = y * l.w + x;
++                if (!l.hole[pp]) continue;
++                // the patch centred on the pixel wins ties: less seams
++                const float s = score * (dx == 0 && dy == 0 ? 0.9f : 1.0f);
++                if (s < bestScore[pp]) {
++                    bestScore[pp] = s;
++                    bestSrc[pp] = (qy + dy) * l.w + qx + dx;
++                }
++            }
++        }
++    }
++    std::vector<uint8_t> out(l.img);
++    for (size_t p = 0; p < n; p++) {
++        if (l.hole[p] && bestSrc[p] >= 0) memcpy(out.data() + p * 4, l.img.data() + size_t(bestSrc[p]) * 4, 4);
++    }
++    l.img.swap(out);
++}
++
++/// the hole of the coarsest level, from its edges inwards
++void onionFill(Level &l)
++{
++    std::vector<uint8_t> known(l.hole.size());
++    for (size_t i = 0; i < known.size(); i++) known[i] = !l.hole[i];
++    bool changed = true;
++    while (changed) {
++        changed = false;
++        std::vector<int> ring;
++        for (int y = 0; y < l.h; y++) for (int x = 0; x < l.w; x++) {
++            const int p = y * l.w + x;
++            if (known[p]) continue;
++            int s[4] = {0, 0, 0, 0}, c = 0;
++            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
++                const int xx = x + dx, yy = y + dy;
++                if (xx < 0 || yy < 0 || xx >= l.w || yy >= l.h) continue;
++                const int q = yy * l.w + xx;
++                if (!known[q]) continue;
++                for (int k = 0; k < 4; k++) s[k] += l.img[size_t(q) * 4 + k];
++                c++;
++            }
++            if (c) {
++                for (int k = 0; k < 4; k++) l.img[size_t(p) * 4 + k] = uint8_t(s[k] / c);
++                ring.push_back(p);
++            }
++        }
++        for (int p : ring) known[p] = 1;
++        changed = !ring.empty();
++    }
++}
++
++/**
++ * The hole of the coarsest level, from its edges inwards, pixel by pixel:
++ * each new pixel takes the centre of the source patch that best matches
++ * the pixels already known around it (Criminisi-like). Structures that
++ * reach the hole (a fence, a horizon) continue into it; averaging would
++ * leave a flat patch that the later steps cannot leave.
++ */
++void greedyFill(Level &l, int r, Rng &rng, std::vector<int> &chosen)
++{
++    const int n = l.w * l.h;
++    std::vector<uint8_t> known(n);
++    for (int i = 0; i < n; i++) known[i] = !l.hole[i];
++    chosen.assign(n, -1);
++
++    // order: distance from the known area
++    std::vector<int> dist(n, -1), order;
++    for (int p = 0; p < n; p++) if (known[p]) { dist[p] = 0; order.push_back(p); }
++    for (size_t k = 0; k < order.size(); k++) {
++        const int p = order[k], x = p % l.w, y = p / l.w;
++        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
++            const int xx = x + dx, yy = y + dy;
++            if (xx < 0 || yy < 0 || xx >= l.w || yy >= l.h) continue;
++            const int q = yy * l.w + xx;
++            if (dist[q] >= 0) continue;
++            dist[q] = dist[p] + 1;
++            order.push_back(q);
++        }
++    }
++
++    const int sampleCount = std::min<int>(int(l.sources.size()), 1500);
++    for (int p : order) {
++        if (known[p]) continue;
++        const int px = p % l.w, py = p / l.w;
++        auto cost = [&] (int q, long long limit) {
++            const int qx = q % l.w, qy = q / l.w;
++            long long d = 0; int c = 0;
++            for (int dy = -r; dy <= r; dy++) {
++                const int y = py + dy;
++                if (y < 0 || y >= l.h) continue;
++                for (int dx = -r; dx <= r; dx++) {
++                    const int x = px + dx;
++                    if (x < 0 || x >= l.w || !known[y * l.w + x]) continue;
++                    const uint8_t *a = l.img.data() + (size_t(y) * l.w + x) * 4;
++                    const uint8_t *b = l.img.data() + (size_t(qy + dy) * l.w + qx + dx) * 4;
++                    const int d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2], d3 = a[3] - b[3];
++                    d += d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
++                    c++;
++                }
++                if (d >= limit) return limit;
++            }
++            return c ? d * 64 / c : limit;
++        };
++        int best = -1;
++        long long bestD = std::numeric_limits<long long>::max();
++        auto tryQ = [&] (int q) {
++            if (q < 0 || q >= n || !l.source[q]) return;
++            const long long d = cost(q, bestD);
++            if (d < bestD) { bestD = d; best = q; }
++        };
++        // the neighbours' choices, shifted (keeps structures going)
++        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
++            const int xx = px + dx, yy = py + dy;
++            if (xx < 0 || yy < 0 || xx >= l.w || yy >= l.h) continue;
++            const int c = chosen[yy * l.w + xx];
++            if (c >= 0) tryQ((c / l.w - dy) * l.w + (c % l.w - dx));
++            else if (known[yy * l.w + xx] && !l.hole[yy * l.w + xx]) {
++                // a known neighbour: its own spot, shifted
++                const int sx = xx - dx, sy = yy - dy;
++                if (sx >= 0 && sy >= 0 && sx < l.w && sy < l.h) tryQ(sy * l.w + sx);
++            }
++        }
++        for (int k = 0; k < sampleCount; k++) tryQ(l.sources[rng.range(int(l.sources.size()))]);
++        if (best < 0) best = l.sources[rng.range(int(l.sources.size()))];
++        memcpy(l.img.data() + size_t(p) * 4, l.img.data() + size_t(best) * 4, 4);
++        chosen[p] = best;
++        known[p] = 1;
++    }
++}
++
++Level downscale(const Level &f)
++{
++    Level c;
++    c.w = (f.w + 1) / 2;
++    c.h = (f.h + 1) / 2;
++    c.img.assign(size_t(c.w) * c.h * 4, 0);
++    c.hole.assign(size_t(c.w) * c.h, 0);
++    for (int y = 0; y < c.h; y++) {
++        for (int x = 0; x < c.w; x++) {
++            int s[4] = {0, 0, 0, 0}, n = 0;
++            bool hole = false;
++            for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
++                const int fx = 2 * x + dx, fy = 2 * y + dy;
++                if (fx >= f.w || fy >= f.h) continue;
++                const int p = fy * f.w + fx;
++                if (f.hole[p]) { hole = true; continue; }
++                for (int k = 0; k < 4; k++) s[k] += f.img[size_t(p) * 4 + k];
++                n++;
++            }
++            const int p = y * c.w + x;
++            c.hole[p] = hole ? 1 : 0;
++            if (n) for (int k = 0; k < 4; k++) c.img[size_t(p) * 4 + k] = uint8_t(s[k] / n);
++        }
++    }
++    return c;
++}
++
++/// the coarser field, scaled up as the start of this level's field
++void upscaleField(const Level &coarse, const Field &cf, const Level &fine, Field &f, int r, Rng &rng)
++{
++    const int nt = int(fine.targets.size());
++    f.nn.resize(nt);
++    f.dist.resize(nt);
++    for (int t = 0; t < nt; t++) {
++        const int p = fine.targets[t];
++        const int x = p % fine.w, y = p / fine.w;
++        const int cp = std::min(coarse.h - 1, y / 2) * coarse.w + std::min(coarse.w - 1, x / 2);
++        int q = -1;
++        const int ct = coarse.targetIndex[cp];
++        if (ct >= 0) {
++            const int cq = cf.nn[ct];
++            const int qx = std::min(fine.w - 1, 2 * (cq % coarse.w) + (x & 1));
++            const int qy = std::min(fine.h - 1, 2 * (cq / coarse.w) + (y & 1));
++            const int cand = qy * fine.w + qx;
++            if (fine.source[cand]) q = cand;
++        }
++        if (q < 0) q = fine.sources[rng.range(int(fine.sources.size()))];
++        f.nn[t] = q;
++        f.dist[t] = distance(fine, p, q, r, std::numeric_limits<long long>::max());
++    }
++}
++
++} // namespace
++
++bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
++          const Options &options, const std::function<bool(int)> &progress)
++{
++    const int r = std::max(1, options.patchRadius);
++    if (width <= 2 * r + 1 || height <= 2 * r + 1) return false;
++
++    std::vector<Level> levels(1);
++    Level &top = levels[0];
++    top.w = width; top.h = height;
++    top.img.assign(rgba, rgba + size_t(width) * height * 4);
++    top.hole.resize(size_t(width) * height);
++    int x0 = width, y0 = height, x1 = -1, y1 = -1;
++    for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
++        const bool h = hole[size_t(y) * width + x] != 0;
++        top.hole[size_t(y) * width + x] = h;
++        if (h) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
++    }
++    if (x1 < 0) return true;                                  // nothing to fill
++
++    int extent = std::max(x1 - x0 + 1, y1 - y0 + 1);
++    while (extent > options.coarseSize && levels.back().w > 8 * (2 * r + 1) && levels.back().h > 8 * (2 * r + 1)) {
++        levels.push_back(downscale(levels.back()));
++        extent = (extent + 1) / 2;
++    }
++    for (Level &l : levels) { prepare(l, r); gradients(l); }
++    for (const Level &l : levels) {
++        if (l.sources.empty()) return false;                  // nothing to sample from
++    }
++
++    Rng rng(options.seed);
++    const int nLevels = int(levels.size());
++    Field field;
++
++    for (int li = nLevels - 1; li >= 0; li--) {
++        Level &l = levels[li];
++        if (li == nLevels - 1) {
++            // greedy start; the field starts from its choices (a pixel of the
++            // hole: its patch's source, a known pixel: itself if possible)
++            std::vector<int> chosen;
++            greedyFill(l, r, rng, chosen);
++            gradients(l);
++            randomField(l, field, r, rng);
++            for (int t = 0; t < int(l.targets.size()); t++) {
++                const int p = l.targets[t];
++                int q = chosen[p] >= 0 ? chosen[p] : (l.source[p] ? p : -1);
++                if (q < 0 || !l.source[q]) continue;
++                field.nn[t] = q;
++                field.dist[t] = distance(l, p, q, r, std::numeric_limits<long long>::max());
++            }
++            improve(l, field, r, options.searchIterations, rng);
++        } else {
++            Field next;
++            upscaleField(levels[li + 1], field, l, next, r, rng);
++            field.nn.swap(next.nn);
++            field.dist.swap(next.dist);
++            vote(l, field, r);                                 // start from the coarser result
++            gradients(l);
++            for (int t = 0; t < int(l.targets.size()); t++) {
++                field.dist[t] = distance(l, l.targets[t], field.nn[t], r, std::numeric_limits<long long>::max());
++            }
++        }
++
++        const int em = (li == nLevels - 1) ? options.emIterations * 3 : options.emIterations;
++        for (int e = 0; e < em; e++) {
++            improve(l, field, r, options.searchIterations, rng);
++            vote(l, field, r);
++            gradients(l);
++            for (int t = 0; t < int(l.targets.size()); t++) {
++                field.dist[t] = distance(l, l.targets[t], field.nn[t], r, std::numeric_limits<long long>::max());
++            }
++            if (progress) {
++                const int done = (nLevels - 1 - li) * 100 / nLevels + (e + 1) * 100 / (nLevels * em);
++                if (!progress(std::min(99, done))) return false;
++            }
++        }
++    }
++
++    // sharp result at full size
++    improve(levels[0], field, r, options.searchIterations, rng);
++    voteBest(levels[0], field, r);
++
++    const Level &result = levels[0];
++    for (size_t p = 0; p < size_t(width) * height; p++) {
++        if (result.hole[p]) memcpy(rgba + p * 4, result.img.data() + p * 4, 4);
++    }
++    if (progress) progress(100);
++    return true;
++}
++
++} // namespace KisContentAwareFill
+diff --git a/libs/image/KisContentAwareFill.h b/libs/image/KisContentAwareFill.h
+new file mode 100644
+index 0000000..97fac99
+--- /dev/null
++++ b/libs/image/KisContentAwareFill.h
+@@ -0,0 +1,40 @@
++/*
++ *  ps_tools patch (0024): Content-Aware Fill - no Qt, no Krita, testable
++ *  on its own.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_CONTENT_AWARE_FILL_H
++#define KIS_CONTENT_AWARE_FILL_H
++
++#include <cstdint>
++#include <functional>
++
++#include "kritaimage_export.h"
++
++namespace KisContentAwareFill {
++
++struct Options {
++    int patchRadius = 3;            // 7 x 7 patches
++    int coarseSize = 20;            // the coarsest level's hole is about this big
++    int emIterations = 5;           // per level (3x on the coarsest)
++    int searchIterations = 4;       // PatchMatch passes per EM step
++    uint32_t seed = 12345;
++};
++
++/**
++ * Fills the pixels of \p rgba (4 bytes per pixel, any channel order,
++ * \p width x \p height) where \p hole is non-zero with patches from the
++ * rest of the image, like Photoshop's Content-Aware Fill: multi-scale
++ * PatchMatch (Barnes et al. 2009) with patch voting (Wexler et al. 2007).
++ * \p progress (0..100) may return false to stop. Returns false if there is
++ * nothing to sample from (or stopped); \p rgba is then unchanged.
++ */
++KRITAIMAGE_EXPORT bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
++                            const Options &options = Options(),
++                            const std::function<bool(int)> &progress = std::function<bool(int)>());
++
++} // namespace KisContentAwareFill
++
++#endif // KIS_CONTENT_AWARE_FILL_H
+diff --git a/libs/ui/kis_selection_actions_panel.cpp b/libs/ui/kis_selection_actions_panel.cpp
+index b0f7466..fc1ca09 100644
+--- a/libs/ui/kis_selection_actions_panel.cpp
++++ b/libs/ui/kis_selection_actions_panel.cpp
+@@ -90,6 +90,7 @@ struct KisSelectionActionsPanel::Private {
+             {"select-invert", i18n("Invert Selection"), &KisSelectionManager::invert},
+             {"select-clear", i18n("Deselect"), &KisSelectionManager::deselect},
+             {"krita_tool_color_fill", i18n("Fill Selection with Color"), &KisSelectionManager::fillForegroundColor},
++            {"krita_tool_smart_patch", i18n("Content-Aware Fill"), &KisSelectionManager::contentAwareFill},   // ps_tools patch (0024)
+             {"draw-eraser", i18n("Clear Selection"), &KisSelectionManager::clear},
+             {"duplicatelayer", i18n("Copy To New Layer"), &KisSelectionManager::copySelectionToNewLayer},
+             {"tool_crop", i18n("Crop to Selection"), &KisSelectionManager::imageResizeToSelection},
+diff --git a/libs/ui/kis_selection_manager.cc b/libs/ui/kis_selection_manager.cc
+index 0f8b61b..af8c43a 100644
+--- a/libs/ui/kis_selection_manager.cc
++++ b/libs/ui/kis_selection_manager.cc
+@@ -10,6 +10,17 @@
+  */
+ 
+ #include "kis_selection_manager.h"
++#include <thread>
++#include <QPointer>
++#include <QApplication>
++#include <KoColorSpaceRegistry.h>
++#include <KoColorConversionTransformation.h>
++#include <KoCompositeOpRegistry.h>
++#include "KisContentAwareFill.h"
++#include "kis_transaction.h"
++#include "kis_painter.h"
++#include "kis_processing_applicator.h"
++#include "kis_command_utils.h"
+ #include <QApplication>
+ #include <QClipboard>
+ #include <QColor>
+@@ -105,6 +116,10 @@ void KisSelectionManager::setup(KisActionManager* actionManager)
+     action = actionManager->createAction("cut_sharp");
+     connect(action, SIGNAL(triggered()), this, SLOT(cutSharp()));
+ 
++    // ps_tools patch (0024)
++    action = actionManager->createAction("ps_content_aware_fill");
++    connect(action, SIGNAL(triggered()), this, SLOT(contentAwareFill()));
++
+     m_pasteNew = actionManager->createAction("paste_new");
+     connect(m_pasteNew, SIGNAL(triggered()), this, SLOT(pasteNew()));
+ 
+@@ -533,6 +548,103 @@ void KisSelectionManager::clear()
+     factory.run(m_view);
+ }
+ 
++void KisSelectionManager::contentAwareFill()
++{
++    KisImageSP image = m_view->image();
++    KisSelectionSP selection = m_view->selection();
++    KisNodeSP node = m_view->activeNode();
++    if (!image) return;
++
++    if (!selection) {
++        m_view->showFloatingMessage(i18n("Content-Aware Fill: select the area to fill first"), QIcon());
++        return;
++    }
++    if (!node || !node->inherits("KisPaintLayer") || !node->paintDevice() || !node->isEditable()) {
++        m_view->showFloatingMessage(i18n("Content-Aware Fill works on an editable paint layer"), QIcon());
++        return;
++    }
++    if (m_psFillBusy) return;
++
++    const QRect selected = selection->selectedExactRect() & image->bounds();
++    if (selected.isEmpty()) return;
++
++    // the area to sample: around the selection
++    const int margin = qMax(64, qMax(selected.width(), selected.height()));
++    const QRect region = selected.adjusted(-margin, -margin, margin, margin) & image->bounds();
++    const int w = region.width(), h = region.height();
++    const size_t n = size_t(w) * h;
++
++    KisPaintDeviceSP device = node->paintDevice();
++    const KoColorSpace *cs = device->colorSpace();
++    const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
++    std::vector<quint8> raw(n * cs->pixelSize());
++    device->readBytes(raw.data(), region);
++    std::vector<quint8> pixels(n * 4);
++    if (*cs == *rgba8) {
++        memcpy(pixels.data(), raw.data(), n * 4);
++    } else {
++        cs->convertPixelsTo(raw.data(), pixels.data(), rgba8, quint32(n),
++                            KoColorConversionTransformation::internalRenderingIntent(),
++                            KoColorConversionTransformation::internalConversionFlags());
++    }
++    raw.clear();
++
++    // the hole: the selection, 2 px wider (no halo of what was there)
++    std::vector<quint8> sel(n);
++    selection->projection()->readBytes(sel.data(), region);
++    std::vector<quint8> hole(n, 0);
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            if (!sel[size_t(y) * w + x]) continue;
++            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
++                const int xx = x + dx, yy = y + dy;
++                if (xx >= 0 && yy >= 0 && xx < w && yy < h) hole[size_t(yy) * w + xx] = 1;
++            }
++        }
++    }
++
++    m_psFillBusy = true;
++    m_view->showFloatingMessage(i18n("Content-Aware Fill…"), QIcon(), 2000);
++    QApplication::setOverrideCursor(Qt::BusyCursor);
++
++    QPointer<KisSelectionManager> self(this);
++    KisNodeWSP weakNode(node);
++    std::thread([self, weakNode, image, selection, region, pixels = std::move(pixels), hole = std::move(hole), w, h, cs] () mutable {
++        const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data());
++        QMetaObject::invokeMethod(qApp, [self, weakNode, image, selection, region, ok, pixels = std::move(pixels), cs] () {
++            QApplication::restoreOverrideCursor();
++            if (!self) return;
++            self->m_psFillBusy = false;
++            KisNodeSP node = weakNode;
++            if (!ok || !node || !node->paintDevice()) {
++                self->m_view->showFloatingMessage(i18n("Content-Aware Fill: nothing around the selection to fill it with"), QIcon());
++                return;
++            }
++            // the result in the layer's colour space, put in through the
++            // selection (soft edges blend)
++            const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
++            KisPaintDeviceSP filled = new KisPaintDevice(rgba8);
++            filled->writeBytes(pixels.data(), region);
++            if (!(*cs == *rgba8)) filled->convertTo(cs);
++
++            KisPaintDeviceSP device = node->paintDevice();
++            KisProcessingApplicator applicator(image, node, KisProcessingApplicator::NONE,
++                                               KisImageSignalVector(), kundo2_i18n("Content-Aware Fill"));
++            applicator.applyCommand(new KisCommandUtils::LambdaCommand(
++                [device, filled, selection, region, node] () mutable -> KUndo2Command* {
++                    KisTransaction transaction(device);
++                    KisPainter gc(device);
++                    gc.setSelection(selection);
++                    gc.setCompositeOpId(COMPOSITE_COPY);
++                    gc.bitBlt(region.topLeft(), filled, region);
++                    node->setDirty(region);
++                    return transaction.endAndTake();
++                }), KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++            applicator.end();
++        }, Qt::QueuedConnection);
++    }).detach();
++}
++
+ void KisSelectionManager::fillForegroundColor()
+ {
+     KisFillActionFactory  factory;
+diff --git a/libs/ui/kis_selection_manager.h b/libs/ui/kis_selection_manager.h
+index d5324a3..ca43d67 100644
+--- a/libs/ui/kis_selection_manager.h
++++ b/libs/ui/kis_selection_manager.h
+@@ -81,6 +81,9 @@ public Q_SLOTS:
+     void invert();
+     void clear();
+     void fillForegroundColor();
++    /// ps_tools patch (0024): Photoshop's Content-Aware Fill of the selection
++    /// on the active paint layer (KisContentAwareFill.h), in a worker thread
++    void contentAwareFill();
+     void fillBackgroundColor();
+     void fillPattern();
+     void fillForegroundColorOpacity();
+@@ -129,6 +132,7 @@ public:
+     bool canReselectDeactivatedSelection();
+ 
+ private:
++    bool m_psFillBusy {false};      // ps_tools patch (0024)
+     void fill(const KoColor& color, bool fillWithPattern, const QString& transactionText);
+     void updateStatusBar();
+ 
+diff --git a/plugins/tools/selectiontools/CMakeLists.txt b/plugins/tools/selectiontools/CMakeLists.txt
+index 2d5fda1..94425e5 100644
+--- a/plugins/tools/selectiontools/CMakeLists.txt
++++ b/plugins/tools/selectiontools/CMakeLists.txt
+@@ -10,6 +10,8 @@ set(kritaselectiontools_SOURCES
+     kis_selection_modifier_mapper.cc
+     KisMagneticWorker.cc
+     KisToolSelectMagnetic.cc
++    KisGraphCut.cc
++    KisToolSelectObject.cc
+ )
+ 
+ qt_add_resources(kritaselectiontools_SOURCES selectiontools.qrc)
+@@ -31,5 +33,6 @@ install( FILES
+         KisToolSelectOutline.action
+         KisToolSelectPath.action
+         KisToolSelectMagnetic.action
++        KisToolSelectObject.action
+     DESTINATION  ${KDE_INSTALL_DATADIR}/krita/actions
+ )
+diff --git a/plugins/tools/selectiontools/KisGraphCut.cc b/plugins/tools/selectiontools/KisGraphCut.cc
+new file mode 100644
+index 0000000..fc947b8
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisGraphCut.cc
+@@ -0,0 +1,785 @@
++/*
++ *  ps_tools patch (0024): graph cut segmentation (see KisGraphCut.h)
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisGraphCut.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <limits>
++
++namespace KisGraphCut {
++
++/*********************************************************************/
++/*                  Boykov-Kolmogorov max-flow                       */
++/*********************************************************************/
++
++namespace {
++const int TERMINAL = -2;
++const int ORPHAN = -3;
++const int FREE = -1;
++const int INFINITE_D = std::numeric_limits<int>::max();
++}
++
++MaxFlow::MaxFlow(int nodeCount, int edgeCountHint)
++    : m_nodes(nodeCount)
++{
++    if (edgeCountHint > 0) m_arcs.reserve(size_t(edgeCountHint) * 2);
++}
++
++void MaxFlow::addTWeights(int i, double capSource, double capSink)
++{
++    const double delta = m_nodes[i].trCap;
++    if (delta > 0) capSource += delta;
++    else capSink -= delta;
++    m_flow += std::min(capSource, capSink);
++    m_nodes[i].trCap = capSource - capSink;
++}
++
++void MaxFlow::addEdge(int i, int j, double cap, double revCap)
++{
++    const int a = int(m_arcs.size());
++    const int b = a + 1;
++    m_arcs.push_back(Arc{j, m_nodes[i].first, b, cap});
++    m_arcs.push_back(Arc{i, m_nodes[j].first, a, revCap});
++    m_nodes[i].first = a;
++    m_nodes[j].first = b;
++}
++
++void MaxFlow::setActive(int i)
++{
++    Node &n = m_nodes[i];
++    if (!n.inQueue) {
++        n.inQueue = true;
++        m_active.push_back(i);
++    }
++}
++
++int MaxFlow::nextActive()
++{
++    while (m_activeHead < m_active.size()) {
++        const int i = m_active[m_activeHead++];
++        m_nodes[i].inQueue = false;
++        if (m_nodes[i].parent != FREE) return i;
++    }
++    m_active.clear();
++    m_activeHead = 0;
++    return -1;
++}
++
++void MaxFlow::augment(int middle)
++{
++    // bottleneck
++    double bottleneck = m_arcs[middle].rCap;
++    int i = m_arcs[m_arcs[middle].sister].head;          // source tree side
++    for (;;) {
++        const int a = m_nodes[i].parent;
++        if (a == TERMINAL) break;
++        bottleneck = std::min(bottleneck, m_arcs[m_arcs[a].sister].rCap);
++        i = m_arcs[a].head;
++    }
++    bottleneck = std::min(bottleneck, m_nodes[i].trCap);
++    i = m_arcs[middle].head;                              // sink tree side
++    for (;;) {
++        const int a = m_nodes[i].parent;
++        if (a == TERMINAL) break;
++        bottleneck = std::min(bottleneck, m_arcs[a].rCap);
++        i = m_arcs[a].head;
++    }
++    bottleneck = std::min(bottleneck, -m_nodes[i].trCap);
++
++    // augmenting
++    m_arcs[m_arcs[middle].sister].rCap += bottleneck;
++    m_arcs[middle].rCap -= bottleneck;
++
++    auto orphanFront = [this] (int node) {
++        m_nodes[node].parent = ORPHAN;
++        if (m_orphanHead > 0) {
++            m_orphans[--m_orphanHead] = node;
++        } else {
++            m_orphans.insert(m_orphans.begin(), node);
++        }
++    };
++
++    i = m_arcs[m_arcs[middle].sister].head;
++    for (;;) {
++        const int a = m_nodes[i].parent;
++        if (a == TERMINAL) break;
++        m_arcs[a].rCap += bottleneck;
++        m_arcs[m_arcs[a].sister].rCap -= bottleneck;
++        const int next = m_arcs[a].head;
++        if (m_arcs[m_arcs[a].sister].rCap <= 0) orphanFront(i);
++        i = next;
++    }
++    m_nodes[i].trCap -= bottleneck;
++    if (m_nodes[i].trCap <= 0) orphanFront(i);
++
++    i = m_arcs[middle].head;
++    for (;;) {
++        const int a = m_nodes[i].parent;
++        if (a == TERMINAL) break;
++        m_arcs[m_arcs[a].sister].rCap += bottleneck;
++        m_arcs[a].rCap -= bottleneck;
++        const int next = m_arcs[a].head;
++        if (m_arcs[a].rCap <= 0) orphanFront(i);
++        i = next;
++    }
++    m_nodes[i].trCap += bottleneck;
++    if (m_nodes[i].trCap >= 0) orphanFront(i);
++
++    m_flow += bottleneck;
++}
++
++void MaxFlow::processSourceOrphan(int i)
++{
++    int a0Min = FREE;
++    int dMin = INFINITE_D;
++
++    for (int a0 = m_nodes[i].first; a0 >= 0; a0 = m_arcs[a0].next) {
++        if (m_arcs[m_arcs[a0].sister].rCap <= 0) continue;
++        int j = m_arcs[a0].head;
++        if (m_nodes[j].isSink || m_nodes[j].parent == FREE) continue;
++
++        // the origin of j
++        int d = 0;
++        for (;;) {
++            Node &nj = m_nodes[j];
++            if (nj.ts == m_time) { d += nj.dist; break; }
++            const int a = nj.parent;
++            d++;
++            if (a == TERMINAL) { nj.ts = m_time; nj.dist = 1; break; }
++            if (a == ORPHAN) { d = INFINITE_D; break; }
++            j = m_arcs[a].head;
++        }
++        if (d < INFINITE_D) {
++            if (d < dMin) { a0Min = a0; dMin = d; }
++            for (j = m_arcs[a0].head; m_nodes[j].ts != m_time; j = m_arcs[m_nodes[j].parent].head) {
++                m_nodes[j].ts = m_time;
++                m_nodes[j].dist = d--;
++            }
++        }
++    }
++
++    m_nodes[i].parent = a0Min;
++    if (a0Min != FREE) {
++        m_nodes[i].ts = m_time;
++        m_nodes[i].dist = dMin + 1;
++    } else {
++        for (int a0 = m_nodes[i].first; a0 >= 0; a0 = m_arcs[a0].next) {
++            const int j = m_arcs[a0].head;
++            const int a = m_nodes[j].parent;
++            if (m_nodes[j].isSink || a == FREE) continue;
++            if (m_arcs[m_arcs[a0].sister].rCap > 0) setActive(j);
++            if (a != TERMINAL && a != ORPHAN && m_arcs[a].head == i) {
++                m_nodes[j].parent = ORPHAN;
++                m_orphans.push_back(j);
++            }
++        }
++    }
++}
++
++void MaxFlow::processSinkOrphan(int i)
++{
++    int a0Min = FREE;
++    int dMin = INFINITE_D;
++
++    for (int a0 = m_nodes[i].first; a0 >= 0; a0 = m_arcs[a0].next) {
++        if (m_arcs[a0].rCap <= 0) continue;
++        int j = m_arcs[a0].head;
++        if (!m_nodes[j].isSink || m_nodes[j].parent == FREE) continue;
++
++        int d = 0;
++        for (;;) {
++            Node &nj = m_nodes[j];
++            if (nj.ts == m_time) { d += nj.dist; break; }
++            const int a = nj.parent;
++            d++;
++            if (a == TERMINAL) { nj.ts = m_time; nj.dist = 1; break; }
++            if (a == ORPHAN) { d = INFINITE_D; break; }
++            j = m_arcs[a].head;
++        }
++        if (d < INFINITE_D) {
++            if (d < dMin) { a0Min = a0; dMin = d; }
++            for (j = m_arcs[a0].head; m_nodes[j].ts != m_time; j = m_arcs[m_nodes[j].parent].head) {
++                m_nodes[j].ts = m_time;
++                m_nodes[j].dist = d--;
++            }
++        }
++    }
++
++    m_nodes[i].parent = a0Min;
++    if (a0Min != FREE) {
++        m_nodes[i].ts = m_time;
++        m_nodes[i].dist = dMin + 1;
++    } else {
++        for (int a0 = m_nodes[i].first; a0 >= 0; a0 = m_arcs[a0].next) {
++            const int j = m_arcs[a0].head;
++            const int a = m_nodes[j].parent;
++            if (!m_nodes[j].isSink || a == FREE) continue;
++            if (m_arcs[a0].rCap > 0) setActive(j);
++            if (a != TERMINAL && a != ORPHAN && m_arcs[a].head == i) {
++                m_nodes[j].parent = ORPHAN;
++                m_orphans.push_back(j);
++            }
++        }
++    }
++}
++
++double MaxFlow::maxflow()
++{
++    m_active.clear();
++    m_activeHead = 0;
++    m_time = 0;
++
++    for (int i = 0; i < int(m_nodes.size()); i++) {
++        Node &n = m_nodes[i];
++        n.ts = 0;
++        n.inQueue = false;
++        if (n.trCap > 0) {
++            n.isSink = false; n.parent = TERMINAL; n.dist = 1; setActive(i);
++        } else if (n.trCap < 0) {
++            n.isSink = true; n.parent = TERMINAL; n.dist = 1; setActive(i);
++        } else {
++            n.parent = FREE;
++        }
++    }
++
++    int current = -1;
++    for (;;) {
++        int i = current;
++        if (i < 0 || m_nodes[i].parent == FREE) {
++            i = nextActive();
++            if (i < 0) break;
++        }
++        current = -1;
++
++        // growth
++        int middle = -1;
++        Node &ni = m_nodes[i];
++        if (!ni.isSink) {
++            for (int a = ni.first; a >= 0; a = m_arcs[a].next) {
++                if (m_arcs[a].rCap <= 0) continue;
++                const int j = m_arcs[a].head;
++                Node &nj = m_nodes[j];
++                if (nj.parent == FREE) {
++                    nj.isSink = false; nj.parent = m_arcs[a].sister;
++                    nj.ts = ni.ts; nj.dist = ni.dist + 1; setActive(j);
++                } else if (nj.isSink) {
++                    middle = a; break;
++                } else if (nj.ts <= ni.ts && nj.dist > ni.dist) {
++                    nj.parent = m_arcs[a].sister; nj.ts = ni.ts; nj.dist = ni.dist + 1;
++                }
++            }
++        } else {
++            for (int a = ni.first; a >= 0; a = m_arcs[a].next) {
++                if (m_arcs[m_arcs[a].sister].rCap <= 0) continue;
++                const int j = m_arcs[a].head;
++                Node &nj = m_nodes[j];
++                if (nj.parent == FREE) {
++                    nj.isSink = true; nj.parent = m_arcs[a].sister;
++                    nj.ts = ni.ts; nj.dist = ni.dist + 1; setActive(j);
++                } else if (!nj.isSink) {
++                    middle = m_arcs[a].sister; break;
++                } else if (nj.ts <= ni.ts && nj.dist > ni.dist) {
++                    nj.parent = m_arcs[a].sister; nj.ts = ni.ts; nj.dist = ni.dist + 1;
++                }
++            }
++        }
++
++        m_time++;
++
++        if (middle >= 0) {
++            current = i;            // may grow further from it
++            m_orphans.clear();
++            m_orphanHead = 0;
++            augment(middle);
++            while (m_orphanHead < m_orphans.size()) {
++                const int o = m_orphans[m_orphanHead++];
++                if (m_nodes[o].isSink) processSinkOrphan(o);
++                else processSourceOrphan(o);
++            }
++            m_orphans.clear();
++            m_orphanHead = 0;
++        }
++    }
++    return m_flow;
++}
++
++bool MaxFlow::isSource(int i) const
++{
++    const Node &n = m_nodes[i];
++    if (n.parent != FREE) return !n.isSink;
++    return false;       // free nodes: either side, we take the background
++}
++
++/*********************************************************************/
++/*                          Colour models                            */
++/*********************************************************************/
++
++namespace {
++
++inline double sq(double v) { return v * v; }
++
++bool invert3(const double m[3][3], double inv[3][3], double &det)
++{
++    det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
++        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
++        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++    if (!(det > 1e-12)) return false;
++    const double id = 1.0 / det;
++    inv[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * id;
++    inv[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * id;
++    inv[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * id;
++    inv[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * id;
++    inv[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * id;
++    inv[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * id;
++    inv[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * id;
++    inv[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * id;
++    inv[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * id;
++    return true;
++}
++
++} // namespace
++
++void ColorModel::learn(const uint8_t *rgb, const std::vector<int> &pixels)
++{
++    const int n = int(pixels.size());
++    if (n == 0) { m_valid = false; return; }
++
++    // k-means on a sample (deterministic), starting from the previous model
++    std::vector<int> sample;
++    const int step = std::max(1, n / 20000);
++    for (int i = 0; i < n; i += step) sample.push_back(pixels[i]);
++
++    double centers[K][3];
++    int k = std::min(K, int(sample.size()));
++    if (m_valid && m_count == k) {
++        for (int c = 0; c < k; c++) for (int d = 0; d < 3; d++) centers[c][d] = m_c[c].mean[d];
++    } else {
++        // farthest-point start
++        const uint8_t *p0 = rgb + size_t(sample[sample.size() / 2]) * 3;
++        for (int d = 0; d < 3; d++) centers[0][d] = p0[d];
++        std::vector<double> best(sample.size(), std::numeric_limits<double>::max());
++        for (int c = 1; c < k; c++) {
++            double far = -1; int farI = 0;
++            for (size_t s = 0; s < sample.size(); s++) {
++                const uint8_t *p = rgb + size_t(sample[s]) * 3;
++                const double dd = sq(p[0] - centers[c - 1][0]) + sq(p[1] - centers[c - 1][1]) + sq(p[2] - centers[c - 1][2]);
++                best[s] = std::min(best[s], dd);
++                if (best[s] > far) { far = best[s]; farI = int(s); }
++            }
++            const uint8_t *p = rgb + size_t(sample[farI]) * 3;
++            for (int d = 0; d < 3; d++) centers[c][d] = p[d];
++        }
++    }
++
++    std::vector<int> assign(sample.size(), 0);
++    for (int it = 0; it < 6; it++) {
++        double sum[K][3] = {{0}};
++        int cnt[K] = {0};
++        for (size_t s = 0; s < sample.size(); s++) {
++            const uint8_t *p = rgb + size_t(sample[s]) * 3;
++            int bestC = 0; double bestD = std::numeric_limits<double>::max();
++            for (int c = 0; c < k; c++) {
++                const double dd = sq(p[0] - centers[c][0]) + sq(p[1] - centers[c][1]) + sq(p[2] - centers[c][2]);
++                if (dd < bestD) { bestD = dd; bestC = c; }
++            }
++            assign[s] = bestC;
++            cnt[bestC]++;
++            for (int d = 0; d < 3; d++) sum[bestC][d] += p[d];
++        }
++        for (int c = 0; c < k; c++) {
++            if (cnt[c]) for (int d = 0; d < 3; d++) centers[c][d] = sum[c][d] / cnt[c];
++        }
++    }
++
++    // statistics over all pixels, each in its nearest cluster
++    double s1[K][3] = {{0}};
++    double s2[K][3][3] = {{{0}}};
++    int cnt[K] = {0};
++    for (int i = 0; i < n; i++) {
++        const uint8_t *p = rgb + size_t(pixels[i]) * 3;
++        int bestC = 0; double bestD = std::numeric_limits<double>::max();
++        for (int c = 0; c < k; c++) {
++            const double dd = sq(p[0] - centers[c][0]) + sq(p[1] - centers[c][1]) + sq(p[2] - centers[c][2]);
++            if (dd < bestD) { bestD = dd; bestC = c; }
++        }
++        cnt[bestC]++;
++        const double v[3] = {double(p[0]), double(p[1]), double(p[2])};
++        for (int a = 0; a < 3; a++) {
++            s1[bestC][a] += v[a];
++            for (int b = 0; b < 3; b++) s2[bestC][a][b] += v[a] * v[b];
++        }
++    }
++
++    m_count = k;
++    for (int c = 0; c < K; c++) {
++        Component &comp = m_c[c];
++        if (c >= k || cnt[c] == 0) { comp.weight = 0.0; continue; }
++        comp.weight = double(cnt[c]) / n;
++        double cov[3][3];
++        for (int a = 0; a < 3; a++) comp.mean[a] = s1[c][a] / cnt[c];
++        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
++            cov[a][b] = s2[c][a][b] / cnt[c] - comp.mean[a] * comp.mean[b];
++        }
++        for (int a = 0; a < 3; a++) cov[a][a] += 0.5;      // regularization (8-bit noise)
++        double det = 0.0;
++        if (!invert3(cov, comp.inverse, det)) {
++            for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) comp.inverse[a][b] = (a == b) ? 1.0 / 25.0 : 0.0;
++            det = 25.0 * 25.0 * 25.0;
++        }
++        comp.logNorm = std::log(comp.weight) - 0.5 * std::log(det) - 1.5 * std::log(2.0 * M_PI);
++    }
++    m_valid = true;
++}
++
++double ColorModel::cost(const double c[3]) const
++{
++    if (!m_valid) return 0.0;
++    double terms[K];
++    double maxTerm = -std::numeric_limits<double>::max();
++    int used = 0;
++    for (int k = 0; k < K; k++) {
++        const Component &comp = m_c[k];
++        if (comp.weight <= 0.0) continue;
++        const double d[3] = {c[0] - comp.mean[0], c[1] - comp.mean[1], c[2] - comp.mean[2]};
++        double m = 0.0;
++        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) m += d[a] * comp.inverse[a][b] * d[b];
++        terms[used] = comp.logNorm - 0.5 * m;
++        maxTerm = std::max(maxTerm, terms[used]);
++        used++;
++    }
++    if (!used) return 0.0;
++    double sum = 0.0;
++    for (int k = 0; k < used; k++) sum += std::exp(terms[k] - maxTerm);
++    const double logP = maxTerm + std::log(sum);
++    return std::min(-logP, 1000.0);
++}
++
++/*********************************************************************/
++/*                             GrabCut                               */
++/*********************************************************************/
++
++namespace {
++
++struct Pairwise {
++    // weights to the left, up, up-left and up-right neighbours of a pixel
++    std::vector<float> w[4];
++};
++
++const int DX[4] = {-1, 0, -1, 1};
++const int DY[4] = {0, -1, -1, -1};
++
++Pairwise pairwiseWeights(const uint8_t *rgb, int width, int height, double gamma)
++{
++    double total = 0.0;
++    long long count = 0;
++    for (int y = 0; y < height; y++) {
++        for (int x = 0; x < width; x++) {
++            const uint8_t *p = rgb + (size_t(y) * width + x) * 3;
++            for (int d = 0; d < 4; d++) {
++                const int nx = x + DX[d], ny = y + DY[d];
++                if (nx < 0 || ny < 0 || nx >= width) continue;
++                const uint8_t *q = rgb + (size_t(ny) * width + nx) * 3;
++                total += sq(p[0] - q[0]) + sq(p[1] - q[1]) + sq(p[2] - q[2]);
++                count++;
++            }
++        }
++    }
++    const double beta = (count && total > 0) ? 1.0 / (2.0 * total / count) : 0.0;
++
++    Pairwise pw;
++    for (int d = 0; d < 4; d++) pw.w[d].assign(size_t(width) * height, 0.0f);
++    const double gDiag = gamma / std::sqrt(2.0);
++    for (int y = 0; y < height; y++) {
++        for (int x = 0; x < width; x++) {
++            const size_t i = size_t(y) * width + x;
++            const uint8_t *p = rgb + i * 3;
++            for (int d = 0; d < 4; d++) {
++                const int nx = x + DX[d], ny = y + DY[d];
++                if (nx < 0 || ny < 0 || nx >= width) continue;
++                const uint8_t *q = rgb + (size_t(ny) * width + nx) * 3;
++                const double diff = sq(p[0] - q[0]) + sq(p[1] - q[1]) + sq(p[2] - q[2]);
++                pw.w[d][i] = float((d < 2 ? gamma : gDiag) * std::exp(-beta * diff));
++            }
++        }
++    }
++    return pw;
++}
++
++} // namespace
++
++std::vector<uint8_t> grabCut(const uint8_t *rgb, int width, int height,
++                             const std::vector<uint8_t> &trimap,
++                             const Options &options, ColorModel *fgOut, ColorModel *bgOut)
++{
++    const size_t n = size_t(width) * height;
++    std::vector<uint8_t> labels(n, 0);
++    for (size_t i = 0; i < n; i++) labels[i] = trimap[i] >= 2 ? 1 : 0;
++
++    const Pairwise pw = pairwiseWeights(rgb, width, height, options.gamma);
++    const double lambda = 9.0 * options.gamma;
++
++    ColorModel fg, bg;
++    std::vector<int> fgPixels, bgPixels;
++
++    for (int it = 0; it < options.iterations; it++) {
++        fgPixels.clear(); bgPixels.clear();
++        for (size_t i = 0; i < n; i++) (labels[i] ? fgPixels : bgPixels).push_back(int(i));
++        if (fgPixels.empty() || bgPixels.empty()) break;
++        fg.learn(rgb, fgPixels);
++        bg.learn(rgb, bgPixels);
++
++        MaxFlow graph(int(n), int(n) * 4);
++        for (int y = 0; y < height; y++) {
++            for (int x = 0; x < width; x++) {
++                const int i = y * width + x;
++                const uint8_t t = trimap[i];
++                if (t == 0) {
++                    graph.addTWeights(i, 0.0, lambda);
++                } else if (t == 3) {
++                    graph.addTWeights(i, lambda, 0.0);
++                } else {
++                    const uint8_t *p = rgb + size_t(i) * 3;
++                    const double c[3] = {double(p[0]), double(p[1]), double(p[2])};
++                    graph.addTWeights(i, bg.cost(c), fg.cost(c));
++                }
++                for (int d = 0; d < 4; d++) {
++                    const int nx = x + DX[d], ny = y + DY[d];
++                    if (nx < 0 || ny < 0 || nx >= width) continue;
++                    const double w = pw.w[d][i];
++                    graph.addEdge(i, ny * width + nx, w, w);
++                }
++            }
++        }
++        graph.maxflow();
++
++        bool changed = false;
++        for (size_t i = 0; i < n; i++) {
++            const uint8_t t = trimap[i];
++            const uint8_t l = (t == 0) ? 0 : (t == 3) ? 1 : (graph.isSource(int(i)) ? 1 : 0);
++            if (l != labels[i]) { labels[i] = l; changed = true; }
++        }
++        if (!changed && it > 0) break;
++    }
++
++    if (fgOut) *fgOut = fg;
++    if (bgOut) *bgOut = bg;
++    for (size_t i = 0; i < n; i++) labels[i] = labels[i] ? 255 : 0;
++    return labels;
++}
++
++/*********************************************************************/
++/*                            Clean-up                               */
++/*********************************************************************/
++
++void cleanUp(std::vector<uint8_t> &labels, int width, int height, const Options &options)
++{
++    const int n = width * height;
++    std::vector<int> comp(n, -1);
++    std::vector<int> stack;
++
++    auto flood = [&] (uint8_t value, std::vector<int> &sizes, std::vector<bool> &touchesBorder) {
++        std::fill(comp.begin(), comp.end(), -1);
++        sizes.clear(); touchesBorder.clear();
++        for (int s = 0; s < n; s++) {
++            if (comp[s] >= 0 || (labels[s] != 0) != (value != 0)) continue;
++            const int id = int(sizes.size());
++            int size = 0; bool border = false;
++            stack.clear(); stack.push_back(s); comp[s] = id;
++            while (!stack.empty()) {
++                const int p = stack.back(); stack.pop_back();
++                size++;
++                const int x = p % width, y = p / width;
++                if (x == 0 || y == 0 || x == width - 1 || y == height - 1) border = true;
++                const int nb[4] = {x > 0 ? p - 1 : -1, x < width - 1 ? p + 1 : -1,
++                                   y > 0 ? p - width : -1, y < height - 1 ? p + width : -1};
++                for (int q : nb) {
++                    if (q < 0 || comp[q] >= 0 || (labels[q] != 0) != (value != 0)) continue;
++                    comp[q] = id; stack.push_back(q);
++                }
++            }
++            sizes.push_back(size); touchesBorder.push_back(border);
++        }
++    };
++
++    std::vector<int> sizes;
++    std::vector<bool> border;
++
++    // object islands
++    flood(255, sizes, border);
++    if (sizes.empty()) return;
++    const int largest = *std::max_element(sizes.begin(), sizes.end());
++    int objectArea = 0;
++    for (int p = 0; p < n; p++) {
++        if (comp[p] >= 0 && sizes[comp[p]] < options.minIslandShare * largest) labels[p] = 0;
++        if (labels[p]) objectArea++;
++    }
++
++    // holes
++    flood(0, sizes, border);
++    for (int p = 0; p < n; p++) {
++        const int c = comp[p];
++        if (c >= 0 && !border[c] && sizes[c] < options.maxHoleShare * objectArea) labels[p] = 255;
++    }
++}
++
++/*********************************************************************/
++/*                     Full-resolution pipeline                      */
++/*********************************************************************/
++
++std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
++                             const std::vector<uint8_t> &trimap,
++                             int workSize, const Options &options)
++{
++    const int longest = std::max(width, height);
++    const double scale = longest > workSize ? double(workSize) / longest : 1.0;
++    std::vector<uint8_t> labels;
++    ColorModel fg, bg;
++
++    if (scale >= 1.0) {
++        labels = grabCut(rgb, width, height, trimap, options, &fg, &bg);
++    } else {
++        const int sw = std::max(1, int(std::lround(width * scale)));
++        const int sh = std::max(1, int(std::lround(height * scale)));
++        std::vector<uint8_t> small(size_t(sw) * sh * 3);
++        std::vector<uint8_t> smallTrimap(size_t(sw) * sh);
++        for (int y = 0; y < sh; y++) {
++            const int y0 = int(size_t(y) * height / sh), y1 = std::max(y0 + 1, int(size_t(y + 1) * height / sh));
++            for (int x = 0; x < sw; x++) {
++                const int x0 = int(size_t(x) * width / sw), x1 = std::max(x0 + 1, int(size_t(x + 1) * width / sw));
++                unsigned sum[3] = {0, 0, 0}; unsigned cnt = 0;
++                for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
++                    const uint8_t *p = rgb + (size_t(yy) * width + xx) * 3;
++                    sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2]; cnt++;
++                }
++                uint8_t *q = small.data() + (size_t(y) * sw + x) * 3;
++                for (int d = 0; d < 3; d++) q[d] = uint8_t(sum[d] / cnt);
++                smallTrimap[size_t(y) * sw + x] = trimap[size_t((y0 + y1) / 2) * width + (x0 + x1) / 2];
++            }
++        }
++        std::vector<uint8_t> smallLabels = grabCut(small.data(), sw, sh, smallTrimap, options, &fg, &bg);
++
++        // up to full size, then a graph cut in a band around the edge
++        labels.assign(size_t(width) * height, 0);
++        for (int y = 0; y < height; y++) {
++            const int sy = std::min(sh - 1, int(size_t(y) * sh / height));
++            for (int x = 0; x < width; x++) {
++                const int sx = std::min(sw - 1, int(size_t(x) * sw / width));
++                labels[size_t(y) * width + x] = smallLabels[size_t(sy) * sw + sx];
++            }
++        }
++
++        const int radius = int(std::ceil(1.0 / scale)) + 2;
++        const int n = width * height;
++        std::vector<int> dist(n, -1);
++        std::vector<int> queue;
++        for (int y = 0; y < height; y++) {
++            for (int x = 0; x < width; x++) {
++                const int p = y * width + x;
++                const uint8_t l = labels[p];
++                if ((x > 0 && labels[p - 1] != l) || (x < width - 1 && labels[p + 1] != l) ||
++                    (y > 0 && labels[p - width] != l) || (y < height - 1 && labels[p + width] != l)) {
++                    dist[p] = 0; queue.push_back(p);
++                }
++            }
++        }
++        for (size_t q = 0; q < queue.size(); q++) {
++            const int p = queue[q];
++            if (dist[p] >= radius) continue;
++            const int x = p % width, y = p / width;
++            const int nb[4] = {x > 0 ? p - 1 : -1, x < width - 1 ? p + 1 : -1,
++                               y > 0 ? p - width : -1, y < height - 1 ? p + width : -1};
++            for (int r : nb) {
++                if (r < 0 || dist[r] >= 0) continue;
++                dist[r] = dist[p] + 1; queue.push_back(r);
++            }
++        }
++
++        std::vector<int> index(n, -1);
++        int bandSize = 0;
++        for (int p : queue) {
++            if (trimap[p] == 0 || trimap[p] == 3) continue;     // fixed by the user
++            index[p] = bandSize++;
++        }
++
++        if (bandSize > 0 && fg.valid() && bg.valid()) {
++            // smoothness at full size: beta from the band
++            double total = 0.0; long long count = 0;
++            for (int p : queue) {
++                if (index[p] < 0) continue;
++                const int x = p % width, y = p / width;
++                for (int d = 0; d < 4; d++) {
++                    const int nx = x + DX[d], ny = y + DY[d];
++                    if (nx < 0 || ny < 0 || nx >= width) continue;
++                    const uint8_t *a = rgb + size_t(p) * 3, *b = rgb + (size_t(ny) * width + nx) * 3;
++                    total += sq(a[0] - b[0]) + sq(a[1] - b[1]) + sq(a[2] - b[2]); count++;
++                }
++            }
++            const double beta = (count && total > 0) ? 1.0 / (2.0 * total / count) : 0.0;
++            const double gDiag = options.gamma / std::sqrt(2.0);
++            const double lambda = 9.0 * options.gamma;
++
++            MaxFlow graph(bandSize, bandSize * 4);
++            for (int p : queue) {
++                const int i = index[p];
++                if (i < 0) continue;
++                const uint8_t *a = rgb + size_t(p) * 3;
++                const double c[3] = {double(a[0]), double(a[1]), double(a[2])};
++                double toSource = bg.cost(c), toSink = fg.cost(c);
++                const int x = p % width, y = p / width;
++                // all 8 neighbours: band ones get an edge (once: the 4 "previous"
++                // ones), fixed ones add their weight to their side
++                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
++                    if (!dx && !dy) continue;
++                    const int nx = x + dx, ny = y + dy;
++                    if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
++                    const int q = ny * width + nx;
++                    const uint8_t *b = rgb + size_t(q) * 3;
++                    const double diff = sq(a[0] - b[0]) + sq(a[1] - b[1]) + sq(a[2] - b[2]);
++                    const double w = (dx && dy ? gDiag : options.gamma) * std::exp(-beta * diff);
++                    if (index[q] >= 0) {
++                        const bool previous = (dy < 0) || (dy == 0 && dx < 0);
++                        if (previous) graph.addEdge(i, index[q], w, w);
++                    } else if (labels[q]) {
++                        toSource += w;
++                    } else {
++                        toSink += w;
++                    }
++                }
++                if (trimap[p] == 3) toSource += lambda;
++                graph.addTWeights(i, toSource, toSink);
++            }
++            graph.maxflow();
++            for (int p : queue) {
++                if (index[p] >= 0) labels[p] = graph.isSource(index[p]) ? 255 : 0;
++            }
++        }
++    }
++
++    cleanUp(labels, width, height, options);
++
++    // a soft edge: [1 2 1] x [1 2 1]
++    std::vector<uint16_t> tmp(size_t(width) * height);
++    for (int y = 0; y < height; y++) {
++        for (int x = 0; x < width; x++) {
++            const size_t p = size_t(y) * width + x;
++            const int l = labels[x > 0 ? p - 1 : p], r = labels[x < width - 1 ? p + 1 : p];
++            tmp[p] = uint16_t(l + 2 * labels[p] + r);
++        }
++    }
++    std::vector<uint8_t> out(size_t(width) * height);
++    for (int y = 0; y < height; y++) {
++        for (int x = 0; x < width; x++) {
++            const size_t p = size_t(y) * width + x;
++            const int u = tmp[y > 0 ? p - width : p], d = tmp[y < height - 1 ? p + width : p];
++            out[p] = uint8_t((u + 2 * tmp[p] + d + 8) / 16);
++        }
++    }
++    return out;
++}
++
++} // namespace KisGraphCut
+diff --git a/plugins/tools/selectiontools/KisGraphCut.h b/plugins/tools/selectiontools/KisGraphCut.h
+new file mode 100644
+index 0000000..52bf533
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisGraphCut.h
+@@ -0,0 +1,135 @@
++/*
++ *  ps_tools patch (0024): graph cut segmentation for the Object Selection
++ *  and Quick Selection tools - no Qt, no Krita, testable on its own.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_GRAPH_CUT_H
++#define KIS_GRAPH_CUT_H
++
++#include <cstdint>
++#include <vector>
++
++namespace KisGraphCut {
++
++/**
++ * Max-flow / min-cut on a graph with terminal links (Boykov-Kolmogorov,
++ * "An Experimental Comparison of Min-Cut/Max-Flow Algorithms", PAMI 2004).
++ * Fast on image grids.
++ */
++class MaxFlow
++{
++public:
++    explicit MaxFlow(int nodeCount, int edgeCountHint = 0);
++
++    /// capacities from the source (object) and to the sink (background)
++    void addTWeights(int i, double capSource, double capSink);
++    /// an edge i->j with \p cap and j->i with \p revCap
++    void addEdge(int i, int j, double cap, double revCap);
++
++    double maxflow();
++
++    /// after maxflow(): true if \p i ended on the source (object) side
++    bool isSource(int i) const;
++
++private:
++    struct Node {
++        int first = -1;         // first outgoing arc
++        int parent = -1;        // arc to the parent; TERMINAL / ORPHAN / -1 (free)
++        int ts = 0;
++        int dist = 0;
++        double trCap = 0.0;     // > 0: residual from source, < 0: to sink
++        bool isSink = false;
++        bool inQueue = false;
++    };
++    struct Arc {
++        int head;
++        int next;
++        int sister;
++        double rCap;
++    };
++
++    void setActive(int i);
++    int nextActive();
++    void augment(int middleArc);
++    void processSourceOrphan(int i);
++    void processSinkOrphan(int i);
++
++    std::vector<Node> m_nodes;
++    std::vector<Arc> m_arcs;
++    std::vector<int> m_active;
++    size_t m_activeHead = 0;
++    std::vector<int> m_orphans;     // used as a deque (front / rear)
++    size_t m_orphanHead = 0;
++    int m_time = 0;
++    double m_flow = 0.0;
++};
++
++/**
++ * Gaussian mixture colour model (5 components, full covariance), the
++ * object / background models of GrabCut.
++ */
++class ColorModel
++{
++public:
++    static const int K = 5;
++
++    /// learns from the pixels \p rgb (3 bytes each) whose \p use is set
++    void learn(const uint8_t *rgb, const std::vector<int> &pixels);
++    /// -log of the probability density of a colour (a data cost)
++    double cost(const double c[3]) const;
++    bool valid() const { return m_valid; }
++
++    struct Component {
++        double weight = 0.0;
++        double mean[3] = {0, 0, 0};
++        double inverse[3][3] = {{0}};
++        double logNorm = 0.0;       // log(weight) - 0.5 log det - 1.5 log 2pi
++    };
++
++private:
++    Component m_c[K];
++    int m_count = 0;
++    bool m_valid = false;
++};
++
++struct Options {
++    int iterations = 5;
++    double gamma = 50.0;        // smoothness: how strongly edges follow colour edges
++    double minIslandShare = 0.02;   // object islands smaller than this share of the
++                                    // largest one are dropped
++    double maxHoleShare = 0.04;     // background holes inside the object smaller than
++                                    // this share of it are filled
++};
++
++/**
++ * GrabCut (Rother, Kolmogorov, Blake 2004) on an RGB image (3 bytes per
++ * pixel, \p width x \p height). \p trimap: 0 = surely background, 1 =
++ * probably background, 2 = probably object, 3 = surely object (the user's
++ * rectangle: 2 inside, 0 outside). Returns 255 for object, 0 for
++ * background, one byte per pixel; \p fg / \p bg get the learned models.
++ */
++std::vector<uint8_t> grabCut(const uint8_t *rgb, int width, int height,
++                             const std::vector<uint8_t> &trimap,
++                             const Options &options = Options(),
++                             ColorModel *fg = nullptr, ColorModel *bg = nullptr);
++
++/**
++ * The whole pipeline used by the tool: GrabCut on a reduced copy (longest
++ * side <= \p workSize), then a graph cut at full resolution in a band
++ * around the found edge, small islands and holes cleaned, a soft
++ * (antialiased) edge. \p trimap at full resolution (see grabCut).
++ * Returns the selection, 0..255 per pixel.
++ */
++std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
++                             const std::vector<uint8_t> &trimap,
++                             int workSize = 640, const Options &options = Options());
++
++/// keeps the object pieces connected to \p keepSeeds (or the largest ones),
++/// fills small holes (helpers of segment(), also used by Quick Selection)
++void cleanUp(std::vector<uint8_t> &labels, int width, int height, const Options &options);
++
++} // namespace KisGraphCut
++
++#endif // KIS_GRAPH_CUT_H
+diff --git a/plugins/tools/selectiontools/KisToolSelectObject.action b/plugins/tools/selectiontools/KisToolSelectObject.action
+new file mode 100644
+index 0000000..df63bfb
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisToolSelectObject.action
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<ActionCollection version="2" name="Tools">
++    <Actions category="Object Selection Tool">
++        <text>Tool Shortcuts</text>
++    <Action name="KisToolSelectObject">
++      <icon>tool_object_selection</icon>
++      <text>Object Selection Tool</text>
++      <whatsThis></whatsThis>
++      <toolTip>Object Selection Tool</toolTip>
++      <iconText>Object Selection Tool</iconText>
++      <shortcut></shortcut>
++      <isCheckable>false</isCheckable>
++      <statusTip></statusTip>
++    </Action>
++  </Actions>
++</ActionCollection>
+diff --git a/plugins/tools/selectiontools/KisToolSelectObject.cc b/plugins/tools/selectiontools/KisToolSelectObject.cc
+new file mode 100644
+index 0000000..d69a973
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisToolSelectObject.cc
+@@ -0,0 +1,184 @@
++/*
++ *  ps_tools patch (0024): Photoshop's Object Selection Tool
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisToolSelectObject.h"
++
++#include <thread>
++#include <QPointer>
++#include <QApplication>
++#include <KoPointerEvent.h>
++
++#include <KoColorSpace.h>
++#include <KoColorSpaceRegistry.h>
++#include <KoColorConversionTransformation.h>
++
++#include "kis_canvas2.h"
++#include "kis_cursor.h"
++#include "kis_image.h"
++#include "kis_paint_device.h"
++#include "kis_pixel_selection.h"
++#include "kis_default_bounds.h"
++#include "kis_selection_tool_helper.h"
++#include "kis_processing_applicator.h"
++#include "KisViewManager.h"
++#include "kis_node.h"
++
++#include "KisGraphCut.h"
++
++void __KisToolSelectObjectLocal::endPrimaryAction(KoPointerEvent *event)
++{
++    /**
++     * Krita cancels a rectangle whose release was not made by the user (the
++     * canvas lost focus...). The ps_tools probes drive the tool with
++     * synthetic events: with the application property "ps_tools_probe" set
++     * they finish the rectangle.
++     */
++    if (!event->spontaneous() && mode() == KisTool::PAINT_MODE &&
++        qApp->property("ps_tools_probe").toBool()) {
++        endStroke();
++        event->accept();
++        return;
++    }
++    KisToolRectangleBase::endPrimaryAction(event);
++}
++
++__KisToolSelectObjectLocal::__KisToolSelectObjectLocal(KoCanvasBase *canvas)
++    : KisToolRectangleBase(canvas, KisToolRectangleBase::SELECT,
++                           KisCursor::load("tool_rectangular_selection_cursor.png", 6, 6))
++{
++    setObjectName("tool_select_object");
++}
++
++KisToolSelectObject::KisToolSelectObject(KoCanvasBase *canvas)
++    : KisToolSelectBase<__KisToolSelectObjectLocal>(canvas, i18n("Object Selection"))
++{
++}
++
++void KisToolSelectObject::beginShape()
++{
++    beginSelectInteraction();
++}
++
++void KisToolSelectObject::endShape()
++{
++    endSelectInteraction();
++}
++
++void KisToolSelectObject::finishRect(const QRectF &rect, qreal, qreal)
++{
++    KisCanvas2 *kisCanvas = dynamic_cast<KisCanvas2*>(canvas());
++    KisImageSP image = currentImage();
++    if (!kisCanvas || !image || m_busy) return;
++
++    const QRect rc = rect.normalized().toRect() & image->bounds();
++
++    {
++        KisSelectionToolHelper helper(kisCanvas, kundo2_i18n("Select Object"));
++        if (helper.tryDeselectCurrentSelection(pixelToView(rc), selectionAction())) {
++            return;
++        }
++    }
++    if (rc.width() < 4 || rc.height() < 4) return;
++
++    // what to look at
++    KisPaintDeviceSP source;
++    if (sampleLayersMode() == SampleCurrentLayer && currentNode()) {
++        source = currentNode()->projection() ? currentNode()->projection() : currentNode()->paintDevice();
++    }
++    if (!source) {
++        source = image->projection();
++    }
++
++    // the rectangle and a margin of background around it
++    const int mx = qMax(12, rc.width() / 10);
++    const int my = qMax(12, rc.height() / 10);
++    const QRect region = rc.adjusted(-mx, -my, mx, my) & image->bounds();
++    const int w = region.width(), h = region.height();
++    const size_t n = size_t(w) * h;
++
++    const KoColorSpace *cs = source->colorSpace();
++    const KoColorSpace *rgb8 = KoColorSpaceRegistry::instance()->rgb8();
++    std::vector<quint8> raw(n * cs->pixelSize());
++    source->readBytes(raw.data(), region);
++    std::vector<quint8> bgra(n * 4);
++    if (*cs == *rgb8) {
++        memcpy(bgra.data(), raw.data(), n * 4);
++    } else {
++        cs->convertPixelsTo(raw.data(), bgra.data(), rgb8, quint32(n),
++                            KoColorConversionTransformation::internalRenderingIntent(),
++                            KoColorConversionTransformation::internalConversionFlags());
++    }
++    raw.clear();
++
++    std::vector<uint8_t> rgb(n * 3);
++    std::vector<uint8_t> trimap(n, 0);
++    const QRect inside = rc.translated(-region.topLeft());
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            const size_t i = size_t(y) * w + x;
++            const quint8 *p = bgra.data() + i * 4;
++            rgb[i * 3 + 0] = p[2]; rgb[i * 3 + 1] = p[1]; rgb[i * 3 + 2] = p[0];
++            // transparent pixels (current layer) are not the object
++            trimap[i] = (inside.contains(x, y) && p[3] > 8) ? 2 : 0;
++        }
++    }
++
++    m_busy = true;
++    const SelectionAction action = selectionAction();
++    kisCanvas->viewManager()->showFloatingMessage(i18n("Finding the object…"), QIcon(), 1500);
++    QApplication::setOverrideCursor(Qt::BusyCursor);
++
++    QPointer<KisToolSelectObject> self(this);
++    std::thread([self, rgb = std::move(rgb), trimap = std::move(trimap), w, h, region, action] () {
++        std::vector<uint8_t> mask = KisGraphCut::segment(rgb.data(), w, h, trimap);
++        QMetaObject::invokeMethod(qApp, [self, mask = std::move(mask), region, action] () {
++            QApplication::restoreOverrideCursor();
++            if (!self) return;
++            self->m_busy = false;
++            self->applyResult(mask, region, action);
++        }, Qt::QueuedConnection);
++    }).detach();
++}
++
++void KisToolSelectObject::applyResult(const std::vector<uint8_t> &mask, const QRect &region,
++                                      SelectionAction action)
++{
++    KisCanvas2 *kisCanvas = dynamic_cast<KisCanvas2*>(canvas());
++    KisImageSP image = currentImage();
++    if (!kisCanvas || !image) return;
++
++    bool any = false;
++    for (uint8_t v : mask) if (v) { any = true; break; }
++    if (!any) {
++        kisCanvas->viewManager()->showFloatingMessage(i18n("No object found in the rectangle"), QIcon(), 2000);
++        return;
++    }
++
++    KisPixelSelectionSP selection = new KisPixelSelection(new KisDefaultBounds(image));
++    selection->writeBytes(mask.data(), region);
++    selection->invalidateOutlineCache();
++
++    KisSelectionToolHelper helper(kisCanvas, kundo2_i18n("Select Object"));
++    KisProcessingApplicator applicator(image, currentNode(), KisProcessingApplicator::NONE,
++                                       KisImageSignalVector(), kundo2_i18n("Select Object"));
++    helper.selectPixelSelection(applicator, selection, action);
++    applicator.end();
++}
++
++void KisToolSelectObject::resetCursorStyle()
++{
++    if (selectionAction() == SELECTION_ADD) {
++        useCursor(KisCursor::load("tool_rectangular_selection_cursor_add.png", 6, 6));
++    } else if (selectionAction() == SELECTION_SUBTRACT) {
++        useCursor(KisCursor::load("tool_rectangular_selection_cursor_sub.png", 6, 6));
++    } else if (selectionAction() == SELECTION_INTERSECT) {
++        useCursor(KisCursor::load("tool_rectangular_selection_cursor_inter.png", 6, 6));
++    } else if (selectionAction() == SELECTION_SYMMETRICDIFFERENCE) {
++        useCursor(KisCursor::load("tool_rectangular_selection_cursor_symdiff.png", 6, 6));
++    } else {
++        KisToolSelectBase<__KisToolSelectObjectLocal>::resetCursorStyle();
++    }
++}
+diff --git a/plugins/tools/selectiontools/KisToolSelectObject.h b/plugins/tools/selectiontools/KisToolSelectObject.h
+new file mode 100644
+index 0000000..da61477
+--- /dev/null
++++ b/plugins/tools/selectiontools/KisToolSelectObject.h
+@@ -0,0 +1,71 @@
++/*
++ *  ps_tools patch (0024): Photoshop's Object Selection Tool
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_TOOL_SELECT_OBJECT_H
++#define KIS_TOOL_SELECT_OBJECT_H
++
++#include "KisSelectionToolFactoryBase.h"
++#include "kis_tool_rectangle_base.h"
++#include <kis_tool_select_base.h>
++#include <kis_icon.h>
++#include <QKeySequence>
++#include <vector>
++
++class __KisToolSelectObjectLocal : public KisToolRectangleBase
++{
++    Q_OBJECT
++public:
++    __KisToolSelectObjectLocal(KoCanvasBase *canvas);
++    void endPrimaryAction(KoPointerEvent *event) override;
++};
++
++/**
++ * Drag a rectangle around an object: the selection follows the object's
++ * edges. GrabCut (KisGraphCut.h) on the current layer or all layers
++ * ("Reference" section of the tool options), with the usual selection
++ * actions (Shift = add, Alt = subtract...). Runs in a worker thread.
++ */
++class KisToolSelectObject : public KisToolSelectBase<__KisToolSelectObjectLocal>
++{
++    Q_OBJECT
++public:
++    KisToolSelectObject(KoCanvasBase *canvas);
++    void resetCursorStyle() override;
++
++    bool isPixelOnly() const override { return true; }
++    bool usesColorLabels() const override { return true; }
++
++private:
++    void finishRect(const QRectF &rect, qreal roundCornersX, qreal roundCornersY) override;
++    void beginShape() override;
++    void endShape() override;
++
++    void applyResult(const std::vector<uint8_t> &mask, const QRect &region, SelectionAction action);
++
++    bool m_busy {false};
++};
++
++class KisToolSelectObjectFactory : public KisSelectionToolFactoryBase
++{
++public:
++    KisToolSelectObjectFactory()
++        : KisSelectionToolFactoryBase("KisToolSelectObject")
++    {
++        setToolTip(i18n("Object Selection Tool: drag a rectangle around an object"));
++        setSection(ToolBoxSection::Select);
++        setActivationShapeId(KRITA_TOOL_ACTIVATION_ID);
++        setIconName(koIconNameCStr("tool_object_selection"));
++        setPriority(9);
++    }
++
++    ~KisToolSelectObjectFactory() override {}
++
++    KoToolBase *createTool(KoCanvasBase *canvas) override {
++        return new KisToolSelectObject(canvas);
++    }
++};
++
++#endif // KIS_TOOL_SELECT_OBJECT_H
+diff --git a/plugins/tools/selectiontools/dark_tool_object_selection.svg b/plugins/tools/selectiontools/dark_tool_object_selection.svg
+new file mode 100644
+index 0000000..1d075c2
+--- /dev/null
++++ b/plugins/tools/selectiontools/dark_tool_object_selection.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g transform="scale(.5)"><path style="fill:#373737;stroke:none" d="M0 0v8h4V4h4V0zm12 0v4h8V0zm12 0v4h4v4h4V0zM0 12v8h4v-8zm28 0v8h4v-8zM0 24v8h8v-4H4v-4zm28 0v4h-4v4h8v-8zm-16 4v4h8v-4z"/><circle style="fill:#373737" cx="16" cy="11.5" r="4.5"/><path style="fill:#373737" d="M8.5 25.5C8.5 19 12 17 16 17s7.5 2 7.5 8.5z"/></g></svg>
+diff --git a/plugins/tools/selectiontools/light_tool_object_selection.svg b/plugins/tools/selectiontools/light_tool_object_selection.svg
+new file mode 100644
+index 0000000..0439aad
+--- /dev/null
++++ b/plugins/tools/selectiontools/light_tool_object_selection.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g transform="scale(.5)"><path style="fill:#d2d2d2;stroke:none" d="M0 0v8h4V4h4V0zm12 0v4h8V0zm12 0v4h4v4h4V0zM0 12v8h4v-8zm28 0v8h4v-8zM0 24v8h8v-4H4v-4zm28 0v4h-4v4h8v-8zm-16 4v4h8v-4z"/><circle style="fill:#d2d2d2" cx="16" cy="11.5" r="4.5"/><path style="fill:#d2d2d2" d="M8.5 25.5C8.5 19 12 17 16 17s7.5 2 7.5 8.5z"/></g></svg>
+diff --git a/plugins/tools/selectiontools/selection_tools.cc b/plugins/tools/selectiontools/selection_tools.cc
+index 7722e1c..e2acd49 100644
+--- a/plugins/tools/selectiontools/selection_tools.cc
++++ b/plugins/tools/selectiontools/selection_tools.cc
+@@ -25,6 +25,7 @@
+ #include "kis_tool_select_path.h"
+ #include "kis_tool_select_similar.h"
+ #include "KisToolSelectMagnetic.h"
++#include "KisToolSelectObject.h"
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(SelectionToolsFactory, "kritaselectiontools.json", registerPlugin<SelectionTools>();)
+ 
+@@ -40,6 +41,7 @@ SelectionTools::SelectionTools(QObject *parent, const QVariantList &)
+     KoToolRegistry::instance()->add(new KisToolSelectPathFactory());
+     KoToolRegistry::instance()->add(new KisToolSelectSimilarFactory());
+     KoToolRegistry::instance()->add(new KisToolSelectMagneticFactory());
++    KoToolRegistry::instance()->add(new KisToolSelectObjectFactory());   // ps_tools patch (0024)
+ }
+ 
+ SelectionTools::~SelectionTools()
+diff --git a/plugins/tools/selectiontools/selectiontools.qrc b/plugins/tools/selectiontools/selectiontools.qrc
+index dab09d0..d6bea66 100644
+--- a/plugins/tools/selectiontools/selectiontools.qrc
++++ b/plugins/tools/selectiontools/selectiontools.qrc
+@@ -4,6 +4,8 @@
+ -->
+ <RCC>
+     <qresource prefix="/">
++        <file>dark_tool_object_selection.svg</file>
++        <file>light_tool_object_selection.svg</file>
+         <file>tool_contiguous_selection_cursor_add.png</file>
+         <file>tool_contiguous_selection_cursor.png</file>
+         <file>tool_contiguous_selection_cursor_sub.png</file>

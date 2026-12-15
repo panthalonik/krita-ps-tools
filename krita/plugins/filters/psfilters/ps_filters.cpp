@@ -104,7 +104,10 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       adjustment filters the image while it is composited, no copy of
 ///       the image per layer (kis_ps_adjustment_inplace.h); a brush's
 ///       sampling shortcut follows the Color Sampler's Sample setting (0023)
-static const int PS_TOOLS_ENGINE_LEVEL = 16;
+///  17 = + Object Selection Tool (KisToolSelectObject, GrabCut in
+///       KisGraphCut.h) and Content-Aware Fill (action ps_content_aware_fill,
+///       a button of the selection actions bar; KisContentAwareFill.h) (0024)
+static const int PS_TOOLS_ENGINE_LEVEL = 17;
 
 namespace {
 void watchCameraRawGpuSetting();

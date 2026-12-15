@@ -283,7 +283,8 @@ def engine_level():
           Node.setPsAdjustmentKind, groups without thumbnails), Color
           Sampler "Current & Below" and its options bar,
     16 = + adjustment layers without a copy of the image (applied while
-          compositing); brush sampling follows the Color Sampler setting."""
+          compositing); brush sampling follows the Color Sampler setting,
+    17 = + Object Selection Tool and Content-Aware Fill."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
