@@ -344,76 +344,103 @@ def main():
         from PIL import Image as I
         I.fromarray((out * 255).round().astype(np.uint8)).save(os.path.join(args.out, "check_diffusers.png"))
 
-    # ---- export
+    # ---- export: in fp32 (fast on the CPU, checked there), then to fp16
     if not args.tiny:
         from diffusers import AutoencoderKL
-        log("fp16 VAE", args.vae16)
-        vae16 = AutoencoderKL.from_pretrained(args.vae16, torch_dtype=torch.float16).eval()
+        log("VAE (fp16-fix)", args.vae16)
+        vae16 = AutoencoderKL.from_pretrained(args.vae16, torch_dtype=torch.float32).eval()
     else:
         vae16 = vae
     half = not args.tiny or bool(os.environ.get("TINY_FP16"))
-    dtype = torch.float16 if half else torch.float32
     if not args.tiny:
         pipe.vae = None
         del vae
         import gc
         gc.collect()
-    unet = unet.to(dtype)
-    vae16 = vae16.to(dtype)
-    wrap = UnetForOnnx(unet, prompt_embeds.to(dtype), pooled.to(dtype)).eval()
-    wrap_check = wrap
+    wrap = UnetForOnnx(unet, prompt_embeds, pooled).eval()
     lh = res // pipe.vae_scale_factor
-    s = torch.randn(1, 9, lh, lh, dtype=dtype)
-    t = torch.tensor([check["step"][0]["t"]], dtype=dtype)
-    ids = torch.tensor([[res, res, 0, 0, res, res]], dtype=dtype)
+    s = torch.randn(1, 9, lh, lh)
+    t = torch.tensor([check["step"][0]["t"]])
+    ids = torch.tensor([[res, res, 0, 0, res, res]], dtype=torch.float32)
+    external = not args.tiny or bool(os.environ.get("TINY_EXTERNAL"))
     unet_path = os.path.join(args.out, "rorem_unet.onnx")
     export(wrap, (s, t, ids), ["sample", "timestep", "time_ids"], ["noise"],
-           {"sample": {2: "h", 3: "w"}, "noise": {2: "h", 3: "w"}}, unet_path,
-           external=not args.tiny or bool(os.environ.get("TINY_EXTERNAL")))
+           {"sample": {2: "h", 3: "w"}, "noise": {2: "h", 3: "w"}}, unet_path, external=external)
     enc_path = os.path.join(args.out, "rorem_vae_encoder.onnx")
     dec_path = os.path.join(args.out, "rorem_vae_decoder.onnx")
-    export(Encoder(vae16), (torch.randn(1, 3, res, res, dtype=dtype),), ["image"], ["latent"],
+    export(Encoder(vae16), (torch.randn(1, 3, res, res),), ["image"], ["latent"],
            {"image": {2: "H", 3: "W"}, "latent": {2: "h", 3: "w"}}, enc_path, external=False)
-    export(Decoder(vae16), (torch.randn(1, 4, lh, lh, dtype=dtype),), ["latents"], ["image"],
+    export(Decoder(vae16), (torch.randn(1, 4, lh, lh),), ["latents"], ["image"],
            {"latents": {2: "h", 3: "w"}, "image": {2: "H", 3: "W"}}, dec_path, external=False)
 
-    # ---- the ONNX models run the same pipeline (on the CPU, if it can)
-    try:
-        import onnxruntime as ort
-        so = ort.SessionOptions()
-        su = ort.InferenceSession(unet_path, so, providers=["CPUExecutionProvider"])
-        se = ort.InferenceSession(enc_path, so, providers=["CPUExecutionProvider"])
-        sd = ort.InferenceSession(dec_path, so, providers=["CPUExecutionProvider"])
-        np_dtype = np.float16 if half else np.float32
-        if args.skip_reference:
-            rng = np.random.default_rng(5)
-            noises = [rng.standard_normal((1, 4, lh, lh)).astype(np.float32) for _ in range(len(check["step"]) + 1)]
-        t0 = time.time()
-        onnx_out = reference_pipeline(
-            lambda a, b, c: su.run(None, {"sample": a.astype(np_dtype), "timestep": b.astype(np_dtype),
-                                          "time_ids": c.astype(np_dtype)})[0].astype(np.float32),
-            lambda x: se.run(None, {"image": x.astype(np_dtype)})[0].astype(np.float32),
-            lambda z: sd.run(None, {"latents": z.astype(np_dtype)})[0].astype(np.float32),
-            check, scaling, image, mask, noises, pipe.vae_scale_factor)
-        log("ONNX pipeline", time.time() - t0, "s")
-        # another size, not square: the shapes are free (UNet: ONNX vs torch)
-        f = pipe.vae_scale_factor
-        hh, ww = lh + 8, max(8, lh - 16)
-        smp = torch.randn(1, 9, hh, ww, dtype=dtype)
-        tt = torch.tensor([check["step"][0]["t"]], dtype=dtype)
-        ii = torch.tensor([[hh * f, ww * f, 0, 0, hh * f, ww * f]], dtype=dtype)
-        ref = wrap_check(smp, tt, ii).float().numpy()
-        got = su.run(None, {"sample": smp.numpy(), "timestep": tt.numpy(), "time_ids": ii.numpy()})[0].astype(np.float32)
-        log("UNet %dx%d latents: ONNX vs torch max diff %.4f (scale %.3f)" % (hh, ww, np.abs(got - ref).max(), np.abs(ref).max()))
-        if np.abs(got - ref).max() > 0.05 * max(1.0, np.abs(ref).max()):
-            sys.exit("the ONNX UNet does not take other sizes")
-        if not args.skip_reference:
-            d = np.abs(onnx_out - out)
-            log("ONNX (%s) vs diffusers (fp32): mean diff %.4f, max %.4f" % (np_dtype.__name__, d.mean(), d.max()))
-        from PIL import Image as I
-        I.fromarray((onnx_out * 255).round().astype(np.uint8)).save(os.path.join(args.out, "check_onnx.png"))
-    except Exception as e:      # fp16 on the CPU: not every operator has a kernel
-        log("ONNX check on the CPU skipped:", repr(e)[:400])
+    # ---- the ONNX models (fp32) run the same pipeline; the UNet at another size
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    su = ort.InferenceSession(unet_path, so, providers=["CPUExecutionProvider"])
+    f = pipe.vae_scale_factor
+    hh, ww = lh + 8, max(8, lh - 16)
+    smp = torch.randn(1, 9, hh, ww)
+    tt = torch.tensor([check["step"][0]["t"]])
+    ii = torch.tensor([[hh * f, ww * f, 0, 0, hh * f, ww * f]], dtype=torch.float32)
+    ref = wrap(smp, tt, ii).float().numpy()
+    got = su.run(None, {"sample": smp.numpy(), "timestep": tt.numpy(), "time_ids": ii.numpy()})[0]
+    err = np.abs(got - ref).max()
+    log("UNet %dx%d latents: ONNX vs torch max diff %.4f (scale %.3f)" % (hh, ww, err, np.abs(ref).max()))
+    if err > 0.05 * max(1.0, np.abs(ref).max()):
+        sys.exit("the ONNX UNet does not take other sizes")
+    import gc
+    se = ort.InferenceSession(enc_path, so, providers=["CPUExecutionProvider"])
+    sd = ort.InferenceSession(dec_path, so, providers=["CPUExecutionProvider"])
+    if args.skip_reference:
+        rng = np.random.default_rng(5)
+        noises = [rng.standard_normal((1, 4, lh, lh)).astype(np.float32) for _ in range(len(check["step"]) + 1)]
+    t0 = time.time()
+    onnx_out = reference_pipeline(
+        lambda a, b, c: su.run(None, {"sample": a, "timestep": b, "time_ids": c})[0],
+        lambda x: se.run(None, {"image": x.astype(np.float32)})[0],
+        lambda z: sd.run(None, {"latents": z.astype(np.float32)})[0],
+        check, scaling, image, mask, noises, pipe.vae_scale_factor)
+    log("ONNX pipeline (fp32)", time.time() - t0, "s")
+    if not args.skip_reference:
+        d = np.abs(onnx_out - out)
+        log("ONNX (fp32, fp16-fix VAE) vs diffusers: mean diff %.4f, max %.4f" % (d.mean(), d.max()))
+        if d.mean() > 0.02:
+            sys.exit("the ONNX pipeline does not match diffusers")
+    from PIL import Image as I
+    I.fromarray((onnx_out * 255).round().astype(np.uint8)).save(os.path.join(args.out, "check_onnx.png"))
+    del su, se, sd
+    gc.collect()
+
+    if half:
+        # exported again in fp16 (traced at a small size: the CPU is slow in
+        # fp16, and the sizes are free anyway)
+        for pth in (unet_path, unet_path + ".data", enc_path, dec_path):
+            if os.path.exists(pth):
+                os.remove(pth)
+        wrap = UnetForOnnx(unet.half(), prompt_embeds.half(), pooled.half()).eval()
+        small = max(8, 16 // max(1, 8 // pipe.vae_scale_factor))
+        export(wrap, (torch.randn(1, 9, small, small, dtype=torch.float16),
+                      torch.tensor([check["step"][0]["t"]], dtype=torch.float16),
+                      torch.tensor([[small * f, small * f, 0, 0, small * f, small * f]], dtype=torch.float16)),
+               ["sample", "timestep", "time_ids"], ["noise"],
+               {"sample": {2: "h", 3: "w"}, "noise": {2: "h", 3: "w"}}, unet_path, external=external)
+        del wrap
+        vae16 = vae16.half()
+        export(Encoder(vae16), (torch.randn(1, 3, small * f, small * f, dtype=torch.float16),), ["image"], ["latent"],
+               {"image": {2: "H", 3: "W"}, "latent": {2: "h", 3: "w"}}, enc_path, external=False)
+        export(Decoder(vae16), (torch.randn(1, 4, small, small, dtype=torch.float16),), ["latents"], ["image"],
+               {"latents": {2: "h", 3: "w"}, "image": {2: "H", 3: "W"}}, dec_path, external=False)
+        if args.tiny:       # (on the CPU only the tiny one: fp16 there is slow)
+            su = ort.InferenceSession(unet_path, so, providers=["CPUExecutionProvider"])
+            se = ort.InferenceSession(enc_path, so, providers=["CPUExecutionProvider"])
+            sd = ort.InferenceSession(dec_path, so, providers=["CPUExecutionProvider"])
+            h16 = reference_pipeline(
+                lambda a, b, c: su.run(None, {"sample": a.astype(np.float16), "timestep": b.astype(np.float16),
+                                              "time_ids": c.astype(np.float16)})[0].astype(np.float32),
+                lambda x: se.run(None, {"image": x.astype(np.float16)})[0].astype(np.float32),
+                lambda z: sd.run(None, {"latents": z.astype(np.float16)})[0].astype(np.float32),
+                check, scaling, image, mask, noises, pipe.vae_scale_factor)
+            log("fp16 vs fp32 ONNX: max diff %.4f" % np.abs(h16 - onnx_out).max())
 
     # ---- the manifest; the big file in parts (GitHub: < 2 GB a file)
     files = []
