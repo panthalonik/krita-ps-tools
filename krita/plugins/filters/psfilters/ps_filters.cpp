@@ -124,7 +124,10 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       grain (0030); Object Selection lasso, Edit > Remove, crop snapping
 ///       to layer edges; showing / hiding a layer updates the canvas at
 ///       once (0031)
-static const int PS_TOOLS_ENGINE_LEVEL = 21;
+///  22 = AI fill sized by the hole (no streaks on big objects), the fine
+///       detail from the photo's own patches; Current & Below sampling
+///       renders what neighbourhood filters need (0033)
+static const int PS_TOOLS_ENGINE_LEVEL = 22;
 
 namespace {
 void watchCameraRawGpuSetting();

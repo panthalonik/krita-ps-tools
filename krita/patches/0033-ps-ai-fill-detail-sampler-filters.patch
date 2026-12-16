@@ -1,0 +1,207 @@
+diff --git a/libs/image/KisContentAwareFill.cpp b/libs/image/KisContentAwareFill.cpp
+index 661a06a..269c406 100644
+--- a/libs/image/KisContentAwareFill.cpp
++++ b/libs/image/KisContentAwareFill.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <vector>
+@@ -901,6 +902,82 @@ double edgeContinuation(const uint8_t *rgba, int w, int h, const uint8_t *hole)
+     return total ? double(continued) / total : 1.0;
+ }
+ 
++/// box blur of 3 channels (radius r, twice: a soft low pass)
++void lowPass(const uint8_t *src, std::vector<float> &out, int w, int h, int r)
++{
++    const size_t n = size_t(w) * h;
++    out.assign(n * 3, 0.0f);
++    for (size_t i = 0; i < n; i++) for (int k = 0; k < 3; k++) out[i * 3 + k] = src[i * 4 + k];
++    std::vector<float> tmp(n * 3);
++    for (int pass = 0; pass < 2; pass++) {
++        for (int y = 0; y < h; y++) {          // horizontal
++            for (int k = 0; k < 3; k++) {
++                float acc = 0; int cnt = 0;
++                for (int x = 0; x <= std::min(w - 1, r); x++) { acc += out[(size_t(y) * w + x) * 3 + k]; cnt++; }
++                for (int x = 0; x < w; x++) {
++                    tmp[(size_t(y) * w + x) * 3 + k] = acc / cnt;
++                    if (x + r + 1 < w) { acc += out[(size_t(y) * w + x + r + 1) * 3 + k]; cnt++; }
++                    if (x - r >= 0) { acc -= out[(size_t(y) * w + x - r) * 3 + k]; cnt--; }
++                }
++            }
++        }
++        for (int x = 0; x < w; x++) {          // vertical
++            for (int k = 0; k < 3; k++) {
++                float acc = 0; int cnt = 0;
++                for (int y = 0; y <= std::min(h - 1, r); y++) { acc += tmp[(size_t(y) * w + x) * 3 + k]; cnt++; }
++                for (int y = 0; y < h; y++) {
++                    out[(size_t(y) * w + x) * 3 + k] = acc / cnt;
++                    if (y + r + 1 < h) { acc += tmp[(size_t(y + r + 1) * w + x) * 3 + k]; cnt++; }
++                    if (y - r >= 0) { acc -= tmp[(size_t(y - r) * w + x) * 3 + k]; cnt--; }
++                }
++            }
++        }
++    }
++}
++
++/**
++ * The fine detail of \p patches (its difference from its low pass) on the
++ * low pass of \p base, where \p base differs from \p original: the colours
++ * and shapes of the network, the texture of the photo.
++ */
++void transferDetail(uint8_t *base, const uint8_t *patches, const uint8_t *original, int width, int height,
++                    const uint8_t *hole, int r)
++{
++    // where the network changed the photo: the hole and the band around it
++    // (outside the hole the patches are the photo itself)
++    std::vector<uint8_t> changed(size_t(width) * height, 0);
++    for (size_t i = 0; i < changed.size(); i++) {
++        changed[i] = hole[i] || memcmp(base + i * 4, original + i * 4, 3) != 0;
++    }
++    int x0 = width, y0 = height, x1 = -1, y1 = -1;
++    for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
++        if (!changed[size_t(y) * width + x]) continue;
++        x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
++    }
++    if (x1 < 0) return;
++    const int m = 3 * r + 2;
++    x0 = std::max(0, x0 - m); y0 = std::max(0, y0 - m);
++    x1 = std::min(width - 1, x1 + m); y1 = std::min(height - 1, y1 + m);
++    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
++    std::vector<uint8_t> a(size_t(w) * h * 4), b(size_t(w) * h * 4);
++    for (int y = 0; y < h; y++) {
++        memcpy(a.data() + size_t(y) * w * 4, base + (size_t(y + y0) * width + x0) * 4, size_t(w) * 4);
++        memcpy(b.data() + size_t(y) * w * 4, patches + (size_t(y + y0) * width + x0) * 4, size_t(w) * 4);
++    }
++    std::vector<float> la, lb;
++    lowPass(a.data(), la, w, h, r);
++    lowPass(b.data(), lb, w, h, r);
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        const size_t gi = size_t(y + y0) * width + x + x0;
++        if (!changed[gi]) continue;
++        const size_t i = size_t(y) * w + x;
++        for (int k = 0; k < 3; k++) {
++            const float v = la[i * 3 + k] + (float(b[i * 4 + k]) - lb[i * 3 + k]);
++            base[gi * 4 + k] = uint8_t(std::max(0.0f, std::min(255.0f, v + 0.5f)));
++        }
++    }
++}
++
+ } // namespace
+ 
+ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+@@ -919,7 +996,32 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+     if (options.useAi && KisPsAiInpaint::available()) {
+         std::vector<uint8_t> byAi(rgba, rgba + bytes);
+         if (progress && !progress(5)) return false;
+-        if (KisPsAiInpaint::inpaint(byAi.data(), width, height, hole, options.bgra)) {
++        double scale = 1.0;
++        if (KisPsAiInpaint::inpaint(byAi.data(), width, height, hole, options.bgra, &scale)) {
++            if (scale > 1.5 && !getenv("KRITA_PS_AI_NODETAIL")) {
++                // ps_tools patch (0033): the network saw the hole reduced
++                // (it fills big holes well only so): its result has the
++                // structure and the colours, and the photo's own patches
++                // (PatchMatch started from that result at the network's
++                // size) give back the fine detail - grass, sand, noise
++                if (progress && !progress(30)) return false;
++                std::vector<uint8_t> byPatches(rgba, rgba + bytes);
++                int x0 = width, y0 = height, x1 = -1, y1 = -1;
++                for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
++                    if (!hole[size_t(y) * width + x]) continue;
++                    x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
++                }
++                Options o = options;
++                o.coarseSize = std::max(o.coarseSize, int(std::max(x1 - x0 + 1, y1 - y0 + 1) / scale));
++                o.emIterations = 2;
++                o.searchIterations = 3;
++                if (fillPatchMatch(byPatches.data(), width, height, hole, o,
++                                   [&progress] (int v) { return !progress || progress(30 + v * 65 / 100); },
++                                   byAi.data())) {
++                    transferDetail(byAi.data(), byPatches.data(), rgba, width, height, hole,
++                                   std::max(2, int(std::lround(scale))));
++                }
++            }
+             memcpy(rgba, byAi.data(), bytes);
+             if (progress) progress(100);
+             return true;
+diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
+index 4e2d584..56f9b68 100644
+--- a/libs/image/KisPsAiInpaint.cpp
++++ b/libs/image/KisPsAiInpaint.cpp
+@@ -333,7 +333,16 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+         // at least 512: the network was trained at 256-512 and makes up
+         // things (keeps the removed colours) on small images
+         const double longSide = std::max(cw, ch);
+-        const double s = longSide / std::max(512.0, std::min(longSide, double(maxSide)));
++        double s = longSide / std::max(512.0, std::min(longSide, double(maxSide)));
++        // ps_tools patch (0033): the network fills holes of a few hundred
++        // pixels well; a bigger hole (a big object at full resolution) gets
++        // streaks and ghosts - so the hole decides the size, not the
++        // resolution of the photo (the detail comes back afterwards,
++        // KisContentAwareFill: patches from the photo)
++        double holeTarget = 360.0;
++        if (getenv("KRITA_PS_AI_HOLE")) holeTarget = atof(getenv("KRITA_PS_AI_HOLE"));
++        s = std::max(s, std::max(bw, bh) / holeTarget);
++        s = std::min(s, std::max(1.0, longSide / 512.0));
+         mw = std::max(16, int(std::lround(cw / s / 16.0)) * 16);
+         mh = std::max(16, int(std::lround(ch / s / 16.0)) * 16);
+     }
+diff --git a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
+index 4e6a811..8430afc 100644
+--- a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
++++ b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
+@@ -36,6 +36,10 @@
+ #include "kis_abstract_projection_plane.h"
+ #include "kis_ps_clipping.h"
+ #include "kis_ps_adjustment_inplace.h"
++#include "kis_node_filter_interface.h"
++#include "filter/kis_filter.h"
++#include "filter/kis_filter_configuration.h"
++#include "filter/kis_filter_registry.h"
+ 
+ 
+ namespace {
+@@ -69,6 +73,29 @@ public:
+     }
+ };
+ 
++/**
++ * How far around the sampled point the layers matter: filters that look
++ * at their neighbourhood (Clarity / Dehaze, Camera Raw, blurs, Unsharp…)
++ * need the pixels around it rendered too, else they see transparency.
++ * The growths of every visible filter add up (filters over filters).
++ */
++inline void growByFilters(KisNodeSP node, QRect &rect)
++{
++    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
++        if (!child->visible()) continue;
++        KisNodeFilterInterface *fi = dynamic_cast<KisNodeFilterInterface*>(child.data());
++        if (fi) {
++            KisFilterConfigurationSP config = fi->filter();
++            KisFilterSP filter = config ? KisFilterRegistry::instance()->value(config->name()) : KisFilterSP();
++            if (filter) {
++                const QRect needed = filter->neededRect(rect, config, 0);
++                rect |= needed;
++            }
++        }
++        growByFilters(child, rect);
++    }
++}
++
+ } // namespace psSampleBelow
+ 
+ 
+@@ -612,7 +639,9 @@ void KisAsyncColorSamplerHelper::slotAddSamplingJob(const QPointF &docPoint)
+         while (node && !node->inherits("KisLayer")) node = node->parent();
+         if (node && node->parent()) {
+             const int r = qMax(1, m_d->sampleRadius);
+-            const QRect rect(imagePoint.x() - r, imagePoint.y() - r, 2 * r + 1, 2 * r + 1);
++            QRect rect(imagePoint.x() - r, imagePoint.y() - r, 2 * r + 1, 2 * r + 1);
++            psSampleBelow::growByFilters(image->root(), rect);
++            rect &= image->bounds().adjusted(-1, -1, 1, 1) | QRect(imagePoint, QSize(1, 1));
+             KisPaintDeviceSP below = psInPlace::renderUpTo(image, node, rect, true);
+             const KoColor currentColor =
+                 m_d->canvas->resourceManager()->koColorResource(m_d->sampleResourceId);

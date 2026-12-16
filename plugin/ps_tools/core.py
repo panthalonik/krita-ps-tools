@@ -292,7 +292,8 @@ def engine_level():
     20 = + AI Content-Aware Fill (LaMa), structure-aware classic fill,
           faster adding of adjustment layers.
     21 = + AI fill at full resolution on the GPU, Object Selection lasso,
-          Remove, crop snapping, layer / group shown or hidden at once."""
+          Remove, crop snapping, layer / group shown or hidden at once.
+    22 = + AI fill of big objects without streaks (detail from the photo)."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

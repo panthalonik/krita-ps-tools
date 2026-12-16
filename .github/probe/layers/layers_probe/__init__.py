@@ -166,7 +166,8 @@ class Probe(object):
                   self.c_below_cache, self.c_spot_healing, self.c_clone_current_below,
                   self.c_quick_selection, self.c_select_and_mask, self.c_adjustment_stack_added,
                   self.c_caf_railing, self.c_object_selection_lasso, self.c_remove_selected,
-                  self.c_crop_snap, self.c_clarity_dehaze, self.c_group_toggle]
+                  self.c_crop_snap, self.c_clarity_dehaze, self.c_group_toggle,
+                  self.c_sampler_below_filters]
         only = os.environ.get("PROBE_ONLY")
         if only:        # (local runs) a comma-separated list of check names
             checks = [c for c in checks if c.__name__[2:] in only.split(",")]
@@ -1896,6 +1897,58 @@ class Probe(object):
         ok = (shown == (55, 225, 225) and hidden == (215, 175, 135) and undone == shown and again == hidden)
         check("group_toggle", ok, shown=shown, hidden=hidden, again=again, undone=undone)
 
+    def c_sampler_below_filters(self, view):
+        """Current & Below through a filter that looks around (Clarity):
+        with nothing above, it samples what the image shows"""
+        import importlib
+        k = Krita.instance()
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.doc.createNode("Photo", "paintlayer")
+        self.root.addChildNode(base, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                v = 70 if x < W // 2 + 3 else 190
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((v, v, v, 255))
+        base.setPixelData(bytes(data), 0, 0, W, H)
+        yield from self.wait_idle()
+        yield self.activate(base)
+        adjustments.create("clarity", {"clarity": 100, "dehaze": 0, "texture": 0})
+        yield from self.wait_idle()
+        top = self.doc.createNode("Top", "paintlayer")
+        self.root.addChildNode(top, None)
+        yield from self.wait_idle()
+        yield self.activate(top)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        shown = [pixel(self.doc, x, H // 2) for x in range(W // 2 - 2, W // 2 + 3)]
+        qwin = k.activeWindow().qwindow()
+        k.action("KritaSelected/KisToolColorSampler").trigger()
+        yield 1.0
+        bar = qwin.findChild(QWidget, "psColorSamplerOptionsBar")
+        canvas = None
+        for w in qwin.findChildren(QWidget):
+            cls = w.metaObject().className()
+            if "Canvas" in cls and w.isVisible() and ("OpenGL" in cls or "QPainter" in cls):
+                if canvas is None or w.width() * w.height() > canvas.width() * canvas.height():
+                    canvas = w
+        combos = bar.findChildren(QComboBox) if bar else []
+        got = None
+        if canvas is not None and len(combos) > 1:
+            i = combos[1].findData(2)
+            combos[1].setCurrentIndex(i)
+            combos[1].activated[int].emit(i)
+            c = canvas.rect().center()
+            for t, b in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+                QApplication.sendEvent(canvas, QMouseEvent(t, QPointF(c), Qt.LeftButton, b, Qt.NoModifier))
+            yield from self.wait_idle()
+            yield 0.5
+            comps = k.activeWindow().activeView().foregroundColor().componentsOrdered()
+            got = [int(round(v * 255)) for v in comps[:3]]
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.5
+        near = min((max(abs(a - b) for a, b in zip(got, s[:3])) for s in shown), default=999) if got else 999
+        check("sampler_below_filters", got is not None and near <= 3, sampled=got, image_row=shown, diff=near)
 
 class LayersProbeExtension(Extension):
     def setup(self):
