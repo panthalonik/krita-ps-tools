@@ -1,0 +1,103 @@
+# Krita PS: RORem (object removal, SDXL-inpainting + LCM, Apache-2.0) as
+# ONNX for Krita's Content-Aware Fill / Remove. Exported once, published as
+# the assets of the release "rorem-onnx-1" (Krita downloads them the first
+# time it starts: plugin/ps_tools/ai_models.py). The UNet's weights (5 GB)
+# go up in parts under 2 GB.
+name: Export RORem
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/ai-fill]
+    paths: [".github/rorem/**", ".github/workflows/export-rorem.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      TAG: rorem-onnx-1
+      HF_HOME: /mnt/hf
+      OUT: /mnt/rorem
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Already published?
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q '^rorem.json$'; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"; echo "already published"
+          fi
+
+      - name: Room (disk, swap)
+        if: steps.have.outputs.skip != '1'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p /mnt/hf /mnt/rorem /mnt/src && sudo chown -R $USER /mnt/hf /mnt/rorem /mnt/src
+          sudo fallocate -l 24G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile
+          df -h / /mnt; free -g
+
+      - uses: actions/setup-python@v5
+        if: steps.have.outputs.skip != '1'
+        with:
+          python-version: "3.11"
+
+      - name: Python packages
+        if: steps.have.outputs.skip != '1'
+        run: |
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install diffusers==0.31.0 transformers==4.46.3 peft==0.13.2 accelerate==1.1.1 \
+            safetensors huggingface_hub onnx==1.17.0 onnxruntime==1.20.1 gdown pillow numpy==1.26.4
+
+      - name: RORem weights (the authors' Google Drive folders)
+        if: steps.have.outputs.skip != '1'
+        run: |
+          cd /mnt/src
+          git clone --depth 1 https://github.com/leeruibin/RORem.git
+          # RORem-mixed (512 and 1024 px) and the 4-step LCM LoRA
+          gdown --folder 1G46Rs0-fZvoJ55OLQrC35dbRohFM917z -O mixed || true
+          gdown --folder 1QK8qcqT7SKRzD2AyGtgfwWwlQrUesAc1 -O lcm || true
+          find /mnt/src/mixed /mnt/src/lcm -type f -exec ls -la {} \; || true
+
+      - name: Export
+        if: steps.have.outputs.skip != '1'
+        run: |
+          UNET=$(dirname "$(find /mnt/src/mixed -name config.json | head -1)")
+          if [ -z "$UNET" ] || [ "$UNET" = "." ]; then
+            echo "RORem-mixed not downloadable: the RORem UNet from Hugging Face"
+            python -c "from huggingface_hub import snapshot_download as s; print(s('LetsThink/RORem', allow_patterns=['unet/*'], local_dir='/mnt/src/hf_rorem'))"
+            UNET=/mnt/src/hf_rorem/unet
+          fi
+          LORA=$(dirname "$(find /mnt/src/lcm -name '*.safetensors' | head -1)")
+          echo "UNet: $UNET  LoRA: $LORA"
+          ls -la "$UNET" "$LORA"
+          python .github/rorem/export_rorem.py --out "$OUT" --unet "$UNET" --lora "$LORA" \
+            --image /mnt/src/RORem/validation_data/1.jpg --mask /mnt/src/RORem/validation_data/mask_1.png --res 512
+          ls -la "$OUT"
+
+      - name: Checks (images)
+        if: steps.have.outputs.skip != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rorem-checks
+          path: |
+            /mnt/rorem/check_*.png
+            /mnt/rorem/rorem.json
+
+      - name: Publish
+        if: steps.have.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$OUT"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease \
+            --title "AI model: RORem (ONNX) for Krita PS" \
+            --notes "RORem (Li et al. 2025, Apache-2.0; https://github.com/leeruibin/RORem) on SDXL-inpainting (CreativeML Open RAIL++-M) with the sdxl-vae-fp16-fix VAE (MIT), as ONNX (fp16) for the Content-Aware Fill / Remove of Krita PS. Krita downloads these files by itself the first time it starts." \
+            --target "${GITHUB_SHA}"
+          gh release upload "$TAG" rorem_unet.onnx rorem_unet.onnx.data.part* rorem_vae_encoder.onnx rorem_vae_decoder.onnx --clobber
+          gh release upload "$TAG" rorem.json --clobber
