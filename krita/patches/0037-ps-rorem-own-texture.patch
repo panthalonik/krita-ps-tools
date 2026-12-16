@@ -1,0 +1,199 @@
+diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
+index 4240a78..a480c2a 100644
+--- a/libs/image/KisPsAiInpaint.cpp
++++ b/libs/image/KisPsAiInpaint.cpp
+@@ -125,6 +125,10 @@ std::unique_ptr<Ort::Session> createSessionFor(const std::string &path, bool gpu
+     Ort::SessionOptions options;
+     options.SetIntraOpNumThreads(int(std::max(1u, std::thread::hardware_concurrency())));
+     options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
++    if (getenv("KRITA_PS_ORT_LOWMEM")) {        // (tests on small machines)
++        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
++        options.DisableCpuMemArena();
++    }
+     if (gpu && !appendGpu(options)) return nullptr;
+ #ifdef _WIN32
+     const int len = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+@@ -262,8 +266,42 @@ std::vector<float> runOne(Ort::Session *s, const char *inName, const char *outNa
+ 
+ /// RORem on \p image (planar RGB 0..1, mw x mh, multiples of 64) with
+ /// \p mask (0/1); \p output: planar RGB 0..255
++/**
++ * The Euler schedule of diffusers (scaled-linear betas, "leading" spacing,
++ * steps offset 1: SDXL's) for \p n steps from \p strength (img2img) - the
++ * refinement at full size; the same numbers the manifest holds for 0.99
++ */
++RoremSchedule eulerSchedule(int n, float strength)
++{
++    std::vector<double> sigAll(1000);
++    double prod = 1.0;
++    const double b0 = std::sqrt(0.00085), b1 = std::sqrt(0.012);
++    for (int i = 0; i < 1000; i++) {
++        const double b = b0 + (b1 - b0) * i / 999.0;
++        prod *= 1.0 - b * b;
++        sigAll[size_t(i)] = std::sqrt((1.0 - prod) / prod);
++    }
++    const int ratio = 1000 / n;
++    std::vector<int> ts(static_cast<size_t>(n));
++    std::vector<double> sig(static_cast<size_t>(n) + 1, 0.0);
++    for (int k = 0; k < n; k++) {
++        ts[size_t(k)] = (n - 1 - k) * ratio + 1;
++        sig[size_t(k)] = sigAll[size_t(ts[size_t(k)])];
++    }
++    const int init = std::min(int(n * strength), n);
++    const int start = std::max(n - init, 0);
++    RoremSchedule sc;
++    sc.p = 1.0f;
++    sc.q = float(sig[size_t(start)]);
++    for (int k = start; k < n; k++) {
++        sc.steps.push_back({float(ts[size_t(k)]), float(1.0 / std::sqrt(sig[size_t(k)] * sig[size_t(k)] + 1.0)), 1.0f,
++                            float(sig[size_t(k) + 1] - sig[size_t(k)]), 0.0f});
++    }
++    return sc;
++}
++
+ bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, int mw, int mh,
+-              std::vector<float> &output)
++              std::vector<float> &output, float strength = 0.99f, uint32_t seed = 20250101u)
+ {
+     const size_t n = size_t(mw) * mh;
+     std::vector<float> x(3 * n), masked(3 * n);
+@@ -285,15 +323,23 @@ bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, i
+     for (int y = 0; y < lh; y++) for (int xx = 0; xx < lw; xx++) {
+         mlat[size_t(y) * lw + xx] = mask[size_t(y * mh / lh) * mw + size_t(xx * mw / lw)] >= 0.5f ? 1.0f : 0.0f;
+     }
+-    // the schedule of the wanted number of steps (the nearest there is)
++    // the schedule of the wanted number of steps (the nearest there is);
++    // a refinement (strength < 0.99): computed
+     const int wanted = s_roremWantedSteps > 0 ? s_roremWantedSteps : s_roremDefaultSteps;
+     const RoremSchedule *sched = nullptr;
+-    int best = 1 << 30;
+-    for (const auto &kv : s_roremSchedules) {
+-        if (std::abs(kv.first - wanted) < best) { best = std::abs(kv.first - wanted); sched = &kv.second; }
++    RoremSchedule computed;
++    if (strength < 0.98f) {
++        computed = eulerSchedule(wanted, strength);
++        if (computed.steps.empty()) return false;
++        sched = &computed;
++    } else {
++        int best = 1 << 30;
++        for (const auto &kv : s_roremSchedules) {
++            if (std::abs(kv.first - wanted) < best) { best = std::abs(kv.first - wanted); sched = &kv.second; }
++        }
+     }
+     if (!sched) return false;
+-    std::mt19937 rng(20250101u);
++    std::mt19937 rng(seed);
+     std::normal_distribution<float> normal(0.0f, 1.0f);
+     const char *dump = getenv("KRITA_PS_ROREM_DUMP");     // (tests: the inputs, noise, output)
+     std::vector<float> noises;
+@@ -560,7 +606,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+ 
+     // the area the network sees: the hole and as much around it again
+     const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+-    const int m = std::max(48, std::max(bw, bh) * 3 / 4);
++    const int m = rorem ? std::max(64, std::max(bw, bh) / 2) : std::max(48, std::max(bw, bh) * 3 / 4);
+     const int cx0 = std::max(0, x0 - m), cy0 = std::max(0, y0 - m);
+     const int cx1 = std::min(w, x1 + 1 + m), cy1 = std::min(h, y1 + 1 + m);
+     const int cw = cx1 - cx0, ch = cy1 - cy0;
+@@ -705,6 +751,101 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+         else band[i] = 1;
+     }
+ 
++    // ps_tools patch (0037): RORem saw the area reduced (about a megapixel);
++    // at the photo's size its result is soft. A second pass at full size,
++    // in tiles over the repainted area: the reduced result, enlarged, put in
++    // the photo and noised part way (img2img), denoised again by the model -
++    // the detail (leaves, bark, grain) drawn at the real scale (like a "hires
++    // fix"); the tiles blend over their overlaps
++    // (tried: RORem, a remover, makes the soft enlarged area flatter and
++    // darker instead of sharper - only for experiments, KRITA_PS_ROREM_REFINE)
++    if (rorem && std::max(sx, sy) > 1.25f && getenv("KRITA_PS_ROREM_REFINE")) {
++        const float strength = getenv("KRITA_PS_ROREM_REFINE") ? float(atof(getenv("KRITA_PS_ROREM_REFINE"))) : 0.45f;
++        // the photo with the enlarged result in the repainted area (planar 0..1)
++        std::vector<float> comp(size_t(cw) * ch * 3);
++        for (size_t i = 0; i < size_t(cw) * ch; i++) {
++            const bool repaint = dist[i] <= grow;
++            for (int k = 0; k < 3; k++) comp[i * 3 + k] = (repaint ? ai[i * 3 + k] : crop[i * 3 + k]) / 255.0f;
++        }
++        int hx0 = cw, hy0 = ch, hx1 = -1, hy1 = -1;
++        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++            if (dist[size_t(y) * cw + x] > grow) continue;
++            hx0 = std::min(hx0, x); hy0 = std::min(hy0, y); hx1 = std::max(hx1, x); hy1 = std::max(hy1, y);
++        }
++        const int T = getenv("KRITA_PS_ROREM_TILE") ? atoi(getenv("KRITA_PS_ROREM_TILE")) : 1024;
++        const int ov = T / 8;
++        auto spans = [ov] (int a, int b, int limit, int tile) {
++            // tiles of \p tile (multiple of 64, at most the crop) over a..b
++            std::vector<std::pair<int, int>> out;
++            const int t = std::max(64, std::min(tile, limit / 64 * 64));
++            if (t <= 0) return out;
++            int start = std::max(0, std::min(a - ov, limit - t));
++            while (true) {
++                out.push_back({start, t});
++                if (start + t >= std::min(limit, b + ov + 1) || start + t >= limit) break;
++                start = std::min(start + t - ov, limit - t);
++            }
++            return out;
++        };
++        const std::vector<std::pair<int, int>> xs = spans(hx0, hx1, cw, T), ys = spans(hy0, hy1, ch, T);
++        std::vector<float> acc(size_t(cw) * ch * 3, 0.0f), wsum(size_t(cw) * ch, 0.0f);
++        bool any = false;
++        uint32_t seed = 777u;
++        for (const auto &ty : ys) for (const auto &tx : xs) {
++            const int tw = tx.second, th = ty.second;
++            bool touches = false;
++            std::vector<float> timg(size_t(3) * tw * th), tmask(size_t(tw) * th);
++            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) {
++                const size_t i = size_t(y + ty.first) * cw + x + tx.first;
++                const size_t j = size_t(y) * tw + x;
++                for (int k = 0; k < 3; k++) timg[size_t(k) * tw * th + j] = comp[i * 3 + k];
++                tmask[j] = dist[i] <= grow ? 1.0f : 0.0f;
++                touches = touches || tmask[j] > 0.0f;
++            }
++            if (!touches) continue;
++            std::vector<float> tout;
++            bool ok = false;
++            {
++                std::lock_guard<std::mutex> lock(s_mutex);
++                try {
++                    ok = roremLoad() && roremRun(timg, tmask, tw, th, tout, strength, seed++);
++                } catch (const std::exception &e) {
++                    fprintf(stderr, "Krita PS: RORem refinement failed: %s\n", e.what());
++                } catch (...) {
++                }
++            }
++            if (!ok) continue;
++            any = true;
++            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) {
++                // weights falling off over the overlaps (not at the crop's edges)
++                auto ramp = [ov] (int v, int size, bool open0, bool open1) {
++                    float w = 1.0f;
++                    if (open0) w = std::min(w, (v + 0.5f) / ov);
++                    if (open1) w = std::min(w, (size - v - 0.5f) / ov);
++                    return std::max(0.001f, w);
++                };
++                const float wgt = ramp(x, tw, tx.first > 0, tx.first + tw < cw) * ramp(y, th, ty.first > 0, ty.first + th < ch);
++                const size_t i = size_t(y + ty.first) * cw + x + tx.first;
++                const size_t j = size_t(y) * tw + x;
++                for (int k = 0; k < 3; k++) acc[i * 3 + k] += wgt * tout[size_t(k) * tw * th + j];
++                wsum[i] += wgt;
++            }
++        }
++        if (any) {
++            for (size_t i = 0; i < size_t(cw) * ch; i++) {
++                if (wsum[i] <= 0.0f || dist[i] > grow + 4.0f) continue;
++                for (int k = 0; k < 3; k++) ai[i * 3 + k] = acc[i * 3 + k] / wsum[i];
++            }
++            if (scaleOut) *scaleOut = 1.0;     // drawn at full size: no detail to add afterwards
++        }
++        if (getenv("KRITA_PS_AI_DEBUG")) fprintf(stderr, "ai: refined %d x %d tiles of %d, strength %.2f\n",
++                                                 int(xs.size()), int(ys.size()), T, strength);
++    }
++    if (rorem && scaleOut && *scaleOut > 1.0) {
++        // RORem's own texture, not patches from elsewhere
++        *scaleOut = 1.0;
++    }
++
+     // seamless: the colour difference on the band around the repainted
+     // area, spread smoothly over it (so that it meets the photo exactly)
+     std::vector<float> diff(size_t(cw) * ch * 3, 0.0f);
