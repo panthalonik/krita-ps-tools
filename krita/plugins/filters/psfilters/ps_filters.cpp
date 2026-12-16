@@ -129,7 +129,10 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       renders what neighbourhood filters need (0033)
 ///  23 = Content-Aware Fill and Remove: what the layer and the ones under
 ///       it show (Edit > Content-Aware Fill Sample), on a new layer (0034)
-static const int PS_TOOLS_ENGINE_LEVEL = 23;
+///  24 = the AI fill's detail from patches found coarse to fine (sharp
+///       texture on big areas: carpet, grass), guided by the network's
+///       edges (0035)
+static const int PS_TOOLS_ENGINE_LEVEL = 24;
 
 namespace {
 void watchCameraRawGpuSetting();

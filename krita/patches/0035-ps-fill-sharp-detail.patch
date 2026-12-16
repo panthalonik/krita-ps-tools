@@ -1,0 +1,152 @@
+diff --git a/libs/image/KisContentAwareFill.cpp b/libs/image/KisContentAwareFill.cpp
+index 00582e4..445cbfa 100644
+--- a/libs/image/KisContentAwareFill.cpp
++++ b/libs/image/KisContentAwareFill.cpp
+@@ -38,6 +38,12 @@ struct Level {
+     std::vector<int> sources;       // the centres above
+     std::vector<int> targets;       // pixels whose patch touches the hole
+     std::vector<int> targetIndex;   // pixel -> index in targets, -1
++    // ps_tools patch (0034): a guide (RGB per pixel, low pass): in the hole
++    // what the network made, around it the photo - a patch must also fit
++    // the guide at its centre, so the patches follow the network's shapes
++    std::vector<uint8_t> guide;
++    std::vector<uint8_t> guideStrength;     // 0..255 per pixel: only where the guide has shapes
++    int guideWeight = 0;
+ };
+ 
+ void gradients(Level &l)
+@@ -123,6 +129,12 @@ inline long long distance(const Level &l, int p, int q, int r, long long limit,
+         }
+         if (d >= limit) break;
+     }
++    if (!l.guide.empty()) {
++        const uint8_t *ga = l.guide.data() + size_t(p) * 3;
++        const uint8_t *gb = l.guide.data() + size_t(q) * 3;
++        const int e0 = ga[0] - gb[0], e1 = ga[1] - gb[1], e2 = ga[2] - gb[2];
++        d += (long long)(e0 * e0 + e1 * e1 + e2 * e2) * count * l.guideWeight * l.guideStrength[p] / 255;
++    }
+     if (countOut) *countOut = count;
+     return d;
+ }
+@@ -752,7 +764,7 @@ namespace {
+ 
+ bool fillPatchMatch(uint8_t *rgba, int width, int height, const uint8_t *hole,
+           const Options &options, const std::function<bool(int)> &progress,
+-          const uint8_t *init = nullptr)
++          const uint8_t *init = nullptr, const uint8_t *guide = nullptr, int guideWeight = 0)
+ {
+     const int r = std::max(1, options.patchRadius);
+     if (width <= 2 * r + 1 || height <= 2 * r + 1) return false;
+@@ -776,6 +788,33 @@ bool fillPatchMatch(uint8_t *rgba, int width, int height, const uint8_t *hole,
+         extent = (extent + 1) / 2;
+     }
+     for (Level &l : levels) { prepare(l, r); gradients(l); }
++    if (guide && guideWeight > 0) {
++        levels[0].guide.resize(size_t(width) * height * 3);
++        levels[0].guideStrength.resize(size_t(width) * height);
++        for (size_t i = 0; i < size_t(width) * height; i++) {
++            for (int k = 0; k < 3; k++) levels[0].guide[i * 3 + k] = guide[i * 4 + k];
++            levels[0].guideStrength[i] = guide[i * 4 + 3];      // (alpha: the strength)
++        }
++        for (size_t li = 1; li < levels.size(); li++) {
++            const Level &f = levels[li - 1];
++            Level &c = levels[li];
++            c.guide.assign(size_t(c.w) * c.h * 3, 0);
++            c.guideStrength.assign(size_t(c.w) * c.h, 0);
++            for (int y = 0; y < c.h; y++) for (int x = 0; x < c.w; x++) {
++                int sum[3] = {0, 0, 0}, n = 0, strength = 0;
++                for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++) {
++                    const int fx = 2 * x + dx, fy = 2 * y + dy;
++                    if (fx >= f.w || fy >= f.h) continue;
++                    for (int k = 0; k < 3; k++) sum[k] += f.guide[(size_t(fy) * f.w + fx) * 3 + k];
++                    strength = std::max(strength, int(f.guideStrength[size_t(fy) * f.w + fx]));
++                    n++;
++                }
++                for (int k = 0; k < 3; k++) c.guide[(size_t(y) * c.w + x) * 3 + k] = uint8_t(sum[k] / std::max(1, n));
++                c.guideStrength[size_t(y) * c.w + x] = uint8_t(strength);
++            }
++        }
++        for (Level &l : levels) l.guideWeight = guideWeight;
++    }
+     for (const Level &l : levels) {
+         if (l.sources.empty()) return false;                  // nothing to sample from
+     }
+@@ -1001,8 +1040,13 @@ void transferDetail(uint8_t *base, const uint8_t *patches, const uint8_t *origin
+         const size_t gi = size_t(y + y0) * width + x + x0;
+         if (!changed[gi]) continue;
+         const size_t i = size_t(y) * w + x;
++        // where the patches went another way than the network (grass where
++        // it has sky), their detail does not belong: less of it
++        float d = 0.0f;
++        for (int k = 0; k < 3; k++) d = std::max(d, std::abs(la[i * 3 + k] - lb[i * 3 + k]));
++        const float weight = std::max(0.0f, std::min(1.0f, 1.0f - (d - 24.0f) / 40.0f));
+         for (int k = 0; k < 3; k++) {
+-            const float v = la[i * 3 + k] + (float(b[i * 4 + k]) - lb[i * 3 + k]);
++            const float v = la[i * 3 + k] + weight * (float(b[i * 4 + k]) - lb[i * 3 + k]);
+             base[gi * 4 + k] = uint8_t(std::max(0.0f, std::min(255.0f, v + 0.5f)));
+         }
+     }
+@@ -1029,11 +1073,14 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+         double scale = 1.0;
+         if (KisPsAiInpaint::inpaint(byAi.data(), width, height, hole, options.bgra, &scale)) {
+             if (scale > 1.5 && !getenv("KRITA_PS_AI_NODETAIL")) {
+-                // ps_tools patch (0033): the network saw the hole reduced
+-                // (it fills big holes well only so): its result has the
+-                // structure and the colours, and the photo's own patches
+-                // (PatchMatch started from that result at the network's
+-                // size) give back the fine detail - grass, sand, noise
++                // ps_tools patch (0033, 0035): the network saw the hole
++                // reduced (it fills big holes well only so): its result has
++                // the structure and the colours, and the photo's own patches
++                // give back the fine detail - grass, carpet, noise. The
++                // patches are found from the coarsest level up (started
++                // from the network's result; at the finer levels only from
++                // matching patches, so they stay sharp), guided by the
++                // network's shapes where it has any
+                 if (progress && !progress(30)) return false;
+                 std::vector<uint8_t> byPatches(rgba, rgba + bytes);
+                 int x0 = width, y0 = height, x1 = -1, y1 = -1;
+@@ -1042,12 +1089,39 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+                     x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+                 }
+                 Options o = options;
+-                o.coarseSize = std::max(o.coarseSize, int(std::max(x1 - x0 + 1, y1 - y0 + 1) / scale));
+-                o.emIterations = 2;
+-                o.searchIterations = 3;
++                if (getenv("KRITA_PS_DETAIL_COARSE")) o.coarseSize = atoi(getenv("KRITA_PS_DETAIL_COARSE"));
++                o.emIterations = getenv("KRITA_PS_DETAIL_EM") ? atoi(getenv("KRITA_PS_DETAIL_EM")) : 3;
++                o.searchIterations = getenv("KRITA_PS_DETAIL_SEARCH") ? atoi(getenv("KRITA_PS_DETAIL_SEARCH")) : 3;
++                // the guide: the network's result, low pass (its own detail
++                // is soft anyway); the patches have to fit it
++                std::vector<uint8_t> guide(byAi);
++                {
++                    std::vector<float> lp;
++                    lowPass(byAi.data(), lp, width, height, std::max(4, int(std::lround(scale * (getenv("KRITA_PS_GUIDE_BLUR") ? atof(getenv("KRITA_PS_GUIDE_BLUR")) : 2.0)))));
++                    for (size_t i = 0; i < size_t(width) * height; i++) {
++                        for (int k = 0; k < 3; k++) guide[i * 4 + k] = uint8_t(std::max(0.0f, std::min(255.0f, lp[i * 3 + k] + 0.5f)));
++                    }
++                    // where the network's result has shapes (an edge at the
++                    // guide's scale: grass against the sky) the guide holds;
++                    // on an even surface (a carpet) the patches are free -
++                    // there it would only pull them to blurred places
++                    const int R = std::max(4, int(std::lround(scale * 2)));
++                    for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
++                        const size_t i = size_t(y) * width + x;
++                        const size_t xl = size_t(y) * width + std::max(0, x - R), xr = size_t(y) * width + std::min(width - 1, x + R);
++                        const size_t yu = size_t(std::max(0, y - R)) * width + x, yd = size_t(std::min(height - 1, y + R)) * width + x;
++                        float d = 0.0f;
++                        for (int k = 0; k < 3; k++) {
++                            d = std::max(d, std::abs(lp[xr * 3 + k] - lp[xl * 3 + k]));
++                            d = std::max(d, std::abs(lp[yd * 3 + k] - lp[yu * 3 + k]));
++                        }
++                        guide[i * 4 + 3] = uint8_t(std::max(0.0f, std::min(1.0f, (d - 10.0f) / 30.0f)) * 255.0f);
++                    }
++                }
++                const int gw = getenv("KRITA_PS_DETAIL_GUIDE") ? atoi(getenv("KRITA_PS_DETAIL_GUIDE")) : 8;
+                 if (fillPatchMatch(byPatches.data(), width, height, hole, o,
+                                    [&progress] (int v) { return !progress || progress(30 + v * 65 / 100); },
+-                                   byAi.data())) {
++                                   byAi.data(), guide.data(), gw)) {
+                     transferDetail(byAi.data(), byPatches.data(), rgba, width, height, hole,
+                                    std::max(2, int(std::lround(scale))));
+                 }
