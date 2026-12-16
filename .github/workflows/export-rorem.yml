@@ -29,6 +29,7 @@ jobs:
         id: have
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q '^rorem.json$'; then
             echo "skip=1" >> "$GITHUB_OUTPUT"; echo "already published"
@@ -95,6 +96,7 @@ jobs:
         if: steps.have.outputs.skip != '1'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           cd "$OUT"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease \
