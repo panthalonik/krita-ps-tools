@@ -1,0 +1,664 @@
+diff --git a/libs/image/CMakeLists.txt b/libs/image/CMakeLists.txt
+index 58800da..cfd9c9b 100644
+--- a/libs/image/CMakeLists.txt
++++ b/libs/image/CMakeLists.txt
+@@ -422,10 +422,10 @@ if(ONNXRUNTIME_INCLUDE_DIR)
+ else()
+     message(STATUS "ps_tools: ONNX Runtime not found: AI Content-Aware Fill off")
+ endif()
+-# the model: -DPS_LAMA_MODEL=<lama.onnx> (with its LICENSE next to it)
++# the model: -DPS_LAMA_MODEL=<lama_any.onnx or lama.onnx> (with its LICENSE next to it)
+ set(PS_LAMA_MODEL "" CACHE FILEPATH "LaMa inpainting model (ONNX) for the AI Content-Aware Fill")
+ if(PS_LAMA_MODEL AND EXISTS "${PS_LAMA_MODEL}")
+-    install(FILES "${PS_LAMA_MODEL}" DESTINATION ${KDE_INSTALL_DATADIR}/krita/ps_models RENAME lama.onnx)
++    install(FILES "${PS_LAMA_MODEL}" DESTINATION ${KDE_INSTALL_DATADIR}/krita/ps_models)
+     get_filename_component(_ps_model_dir "${PS_LAMA_MODEL}" DIRECTORY)
+     if(EXISTS "${_ps_model_dir}/LICENSE")
+         install(FILES "${_ps_model_dir}/LICENSE" DESTINATION ${KDE_INSTALL_DATADIR}/krita/ps_models RENAME LICENSE-lama.txt)
+diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
+index 29ce5de..4e2d584 100644
+--- a/libs/image/KisPsAiInpaint.cpp
++++ b/libs/image/KisPsAiInpaint.cpp
+@@ -1,5 +1,5 @@
+ /*
+- *  ps_tools patch (0028): see KisPsAiInpaint.h
++ *  ps_tools patch (0028, 0030): see KisPsAiInpaint.h
+  *
+  *  SPDX-License-Identifier: GPL-2.0-or-later
+  */
+@@ -8,9 +8,12 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ #include <fstream>
+ #include <memory>
+ #include <mutex>
++#include <random>
+ #include <thread>
+ #include <vector>
+ 
+@@ -32,14 +35,32 @@ namespace KisPsAiInpaint {
+ namespace {
+ std::mutex s_mutex;
+ std::string s_modelPath;
++int s_maxCpu = 1024;            // the longest side the network sees (0030)
++int s_maxGpu = 2048;
+ 
+ #ifdef HAVE_ONNXRUNTIME
+-std::unique_ptr<Ort::Env> s_env;
+-std::unique_ptr<Ort::Session> s_session;
++// never destroyed: at exit ONNX Runtime's own state may be gone already
++Ort::Env *s_env = nullptr;
++struct SessionHolder {
++    Ort::Session *ptr = nullptr;
++    Ort::Session *get() const { return ptr; }
++    explicit operator bool() const { return ptr; }
++    void reset(Ort::Session *s = nullptr) { delete ptr; ptr = s; }
++    SessionHolder &operator=(std::unique_ptr<Ort::Session> &&s) { reset(s.release()); return *this; }
++    Ort::Session *operator->() const { return ptr; }
++};   // no destructor: the session outlives the program's static clean-up
++SessionHolder s_session;
+ bool s_failed = false;
++bool s_anySize = false;
++bool s_gpu = false;
+ 
+ bool s_apiTried = false;
+ bool s_apiOk = false;
++#ifdef _WIN32
++HMODULE s_lib = nullptr;
++#else
++void *s_lib = nullptr;
++#endif
+ 
+ /// loads ONNX Runtime (next to the executable on Windows) and its API
+ bool loadApi()
+@@ -53,12 +74,12 @@ bool loadApi()
+     const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+     std::wstring dir(exe, n);
+     dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+-    HMODULE lib = LoadLibraryExW((dir + L"onnxruntime.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+-    if (lib) getApiBase = reinterpret_cast<GetApiBase>(reinterpret_cast<void *>(GetProcAddress(lib, "OrtGetApiBase")));
++    s_lib = LoadLibraryExW((dir + L"onnxruntime.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
++    if (s_lib) getApiBase = reinterpret_cast<GetApiBase>(reinterpret_cast<void *>(GetProcAddress(s_lib, "OrtGetApiBase")));
+ #else
+-    void *lib = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
+-    if (!lib) lib = dlopen("libonnxruntime.so", RTLD_NOW | RTLD_LOCAL);
+-    if (lib) getApiBase = reinterpret_cast<GetApiBase>(dlsym(lib, "OrtGetApiBase"));
++    s_lib = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!s_lib) s_lib = dlopen("libonnxruntime.so", RTLD_NOW | RTLD_LOCAL);
++    if (s_lib) getApiBase = reinterpret_cast<GetApiBase>(dlsym(s_lib, "OrtGetApiBase"));
+ #endif
+     if (!getApiBase) return false;
+     const OrtApiBase *base = getApiBase();
+@@ -69,24 +90,64 @@ bool loadApi()
+     return true;
+ }
+ 
++/// the graphics card through DirectML (Windows, a DirectML build of ONNX Runtime)
++bool appendGpu(Ort::SessionOptions &options)
++{
++    if (getenv("KRITA_PS_AI_CPU")) return false;
++#ifdef _WIN32
++    typedef OrtStatus *(ORT_API_CALL *AppendDml)(OrtSessionOptions *, int);
++    AppendDml append = s_lib ? reinterpret_cast<AppendDml>(reinterpret_cast<void *>(
++        GetProcAddress(s_lib, "OrtSessionOptionsAppendExecutionProvider_DML"))) : nullptr;
++    if (!append) return false;
++    options.DisableMemPattern();
++    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
++    OrtStatus *status = append(options, 0);
++    if (status) {
++        Ort::GetApi().ReleaseStatus(status);
++        return false;
++    }
++    return true;
++#else
++    (void)options;
++    return false;
++#endif
++}
++
++std::unique_ptr<Ort::Session> createSession(bool gpu)
++{
++    Ort::SessionOptions options;
++    options.SetIntraOpNumThreads(int(std::max(1u, std::thread::hardware_concurrency())));
++    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
++    if (gpu && !appendGpu(options)) return nullptr;
++#ifdef _WIN32
++    const int len = MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, nullptr, 0);
++    std::wstring wpath(size_t(std::max(0, len)), L'\0');
++    MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, &wpath[0], len);
++    return std::unique_ptr<Ort::Session>(new Ort::Session(*s_env, wpath.c_str(), options));
++#else
++    return std::unique_ptr<Ort::Session>(new Ort::Session(*s_env, s_modelPath.c_str(), options));
++#endif
++}
++
+ Ort::Session *session()
+ {
+     if (s_session) return s_session.get();
+     if (s_failed || s_modelPath.empty()) return nullptr;
+     if (!loadApi()) { s_failed = true; return nullptr; }
+     try {
+-        if (!s_env) s_env.reset(new Ort::Env(ORT_LOGGING_LEVEL_ERROR, "KritaPS"));
+-        Ort::SessionOptions options;
+-        options.SetIntraOpNumThreads(int(std::max(1u, std::thread::hardware_concurrency())));
+-        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+-#ifdef _WIN32
+-        const int len = MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, nullptr, 0);
+-        std::wstring wpath(size_t(std::max(0, len)), L'\0');
+-        MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, &wpath[0], len);
+-        s_session.reset(new Ort::Session(*s_env, wpath.c_str(), options));
+-#else
+-        s_session.reset(new Ort::Session(*s_env, s_modelPath.c_str(), options));
+-#endif
++        if (!s_env) s_env = new Ort::Env(ORT_LOGGING_LEVEL_ERROR, "KritaPS");
++        s_gpu = false;
++        try {
++            s_session = createSession(true);
++            s_gpu = bool(s_session);
++        } catch (...) {
++            s_session.reset();
++        }
++        if (!s_session) s_session = createSession(false);
++        // a model for any size has free height and width
++        const std::vector<int64_t> shape =
++            s_session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
++        s_anySize = shape.size() == 4 && (shape[2] < 0 || shape[3] < 0);
+     } catch (...) {
+         s_failed = true;
+         s_session.reset();
+@@ -107,6 +168,85 @@ inline float sample(const std::vector<float> &img, int w, int h, int n, int c, f
+     const float d = img[(size_t(y1) * w + x0) * n + c], e = img[(size_t(y1) * w + x1) * n + c];
+     return (a * (1 - tx) + b * tx) * (1 - ty) + (d * (1 - tx) + e * tx) * ty;
+ }
++
++/// chamfer distance (px) of every pixel to the nearest pixel with \p src set
++std::vector<float> distanceTo(const std::vector<uint8_t> &src, int w, int h)
++{
++    std::vector<float> d(src.size(), 1e9f);
++    for (size_t i = 0; i < src.size(); i++) if (src[i]) d[i] = 0.0f;
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        float &v = d[size_t(y) * w + x];
++        if (x > 0) v = std::min(v, d[size_t(y) * w + x - 1] + 1.0f);
++        if (y > 0) {
++            v = std::min(v, d[size_t(y - 1) * w + x] + 1.0f);
++            if (x > 0) v = std::min(v, d[size_t(y - 1) * w + x - 1] + 1.414f);
++            if (x < w - 1) v = std::min(v, d[size_t(y - 1) * w + x + 1] + 1.414f);
++        }
++    }
++    for (int y = h - 1; y >= 0; y--) for (int x = w - 1; x >= 0; x--) {
++        float &v = d[size_t(y) * w + x];
++        if (x < w - 1) v = std::min(v, d[size_t(y) * w + x + 1] + 1.0f);
++        if (y < h - 1) {
++            v = std::min(v, d[size_t(y + 1) * w + x] + 1.0f);
++            if (x < w - 1) v = std::min(v, d[size_t(y + 1) * w + x + 1] + 1.414f);
++            if (x > 0) v = std::min(v, d[size_t(y + 1) * w + x - 1] + 1.414f);
++        }
++    }
++    return d;
++}
++
++/**
++ * A smooth field inside \p inside that takes the values \p value of the
++ * \p known pixels around it (the membrane / Laplace interpolation of
++ * seamless cloning), solved on a grid of at most ~200 cells a side and
++ * interpolated back. 3 channels.
++ */
++std::vector<float> membrane(const std::vector<float> &value, const std::vector<uint8_t> &known,
++                            const std::vector<uint8_t> &inside, int w, int h)
++{
++    const int f = std::max(1, int(std::ceil(std::max(w, h) / 200.0)));
++    const int gw = (w + f - 1) / f, gh = (h + f - 1) / f;
++    std::vector<float> g(size_t(gw) * gh * 3, 0.0f);
++    std::vector<uint8_t> fixedCell(size_t(gw) * gh, 0), active(size_t(gw) * gh, 0);
++    std::vector<float> wsum(size_t(gw) * gh, 0.0f);
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        const size_t i = size_t(y) * w + x, c = size_t(y / f) * gw + x / f;
++        if (known[i]) {
++            for (int k = 0; k < 3; k++) g[c * 3 + k] += value[i * 3 + k];
++            wsum[c] += 1.0f;
++        }
++        if (inside[i]) active[c] = 1;
++    }
++    for (size_t c = 0; c < wsum.size(); c++) {
++        if (wsum[c] > 0) { for (int k = 0; k < 3; k++) g[c * 3 + k] /= wsum[c]; fixedCell[c] = 1; }
++    }
++    // Gauss-Seidel with over-relaxation over the cells inside, from the fixed ones
++    const int iterations = 4 * std::max(gw, gh) + 50;
++    for (int it = 0; it < iterations; it++) {
++        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
++            const size_t c = size_t(y) * gw + x;
++            if (fixedCell[c] || !active[c]) continue;
++            float s[3] = {0, 0, 0}; int n = 0;
++            const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
++            for (int k = 0; k < 4; k++) {
++                if (nx[k] < 0 || ny[k] < 0 || nx[k] >= gw || ny[k] >= gh) continue;
++                const size_t o = size_t(ny[k]) * gw + nx[k];
++                if (!fixedCell[o] && !active[o]) continue;
++                for (int j = 0; j < 3; j++) s[j] += g[o * 3 + j];
++                n++;
++            }
++            if (!n) continue;
++            for (int j = 0; j < 3; j++) g[c * 3 + j] += 1.8f * (s[j] / n - g[c * 3 + j]);
++        }
++    }
++    std::vector<float> out(size_t(w) * h * 3, 0.0f);
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        const size_t i = size_t(y) * w + x;
++        if (!inside[i]) continue;
++        for (int k = 0; k < 3; k++) out[i * 3 + k] = sample(g, gw, gh, 3, k, (x + 0.5f) / f - 0.5f, (y + 0.5f) / f - 0.5f);
++    }
++    return out;
++}
+ } // namespace
+ 
+ void setModelPath(const std::string &path)
+@@ -127,6 +267,13 @@ std::string modelPath()
+     return s_modelPath;
+ }
+ 
++void setMaxSize(int cpu, int gpu)
++{
++    std::lock_guard<std::mutex> lock(s_mutex);
++    if (cpu >= 256) s_maxCpu = cpu;
++    if (gpu >= 256) s_maxGpu = gpu;
++}
++
+ bool available()
+ {
+ #ifdef HAVE_ONNXRUNTIME
+@@ -139,13 +286,23 @@ bool available()
+ #endif
+ }
+ 
++bool usesGpu()
++{
++#ifdef HAVE_ONNXRUNTIME
++    std::lock_guard<std::mutex> lock(s_mutex);
++    session();
++    return s_gpu;
++#else
++    return false;
++#endif
++}
++
+ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double *scaleOut)
+ {
+ #ifndef HAVE_ONNXRUNTIME
+     (void)rgba; (void)w; (void)h; (void)hole; (void)bgra; (void)scaleOut;
+     return false;
+ #else
+-    const int N = 512;
+     int x0 = w, y0 = h, x1 = -1, y1 = -1;
+     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+         if (!hole[size_t(y) * w + x]) continue;
+@@ -153,14 +310,36 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+     }
+     if (x1 < 0) return true;
+ 
++    bool anySize = false, gpu = false;
++    int maxSide = 512;
++    {
++        std::lock_guard<std::mutex> lock(s_mutex);
++        if (!session()) return false;
++        anySize = s_anySize; gpu = s_gpu;
++        maxSide = anySize ? (gpu ? s_maxGpu : s_maxCpu) : 512;
++    }
++
+     // the area the network sees: the hole and as much around it again
+     const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+-    const int m = std::max(32, std::max(bw, bh) * 3 / 4);
++    const int m = std::max(48, std::max(bw, bh) * 3 / 4);
+     const int cx0 = std::max(0, x0 - m), cy0 = std::max(0, y0 - m);
+     const int cx1 = std::min(w, x1 + 1 + m), cy1 = std::min(h, y1 + 1 + m);
+     const int cw = cx1 - cx0, ch = cy1 - cy0;
+-    const float sx = float(cw) / N, sy = float(ch) / N;
++
++    // the network's size: the area itself (rounded to 16) when it fits,
++    // else reduced; a fixed-size network: 512 x 512
++    int mw = 512, mh = 512;
++    if (anySize) {
++        // at least 512: the network was trained at 256-512 and makes up
++        // things (keeps the removed colours) on small images
++        const double longSide = std::max(cw, ch);
++        const double s = longSide / std::max(512.0, std::min(longSide, double(maxSide)));
++        mw = std::max(16, int(std::lround(cw / s / 16.0)) * 16);
++        mh = std::max(16, int(std::lround(ch / s / 16.0)) * 16);
++    }
++    const float sx = float(cw) / mw, sy = float(ch) / mh;
+     if (scaleOut) *scaleOut = std::max(sx, sy);
++    if (getenv("KRITA_PS_AI_DEBUG")) fprintf(stderr, "ai: any=%d gpu=%d crop %dx%d -> %dx%d\n", int(anySize), int(gpu), cw, ch, mw, mh);
+ 
+     const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
+     // the network knows no transparency
+@@ -169,50 +348,51 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+         if (!hole[i] && rgba[i * 4 + 3] < 250) return false;
+     }
+ 
+-    // to 512 x 512: area averages (down) or bilinear (up); the mask: any
+-    // hole pixel in the area, then a few pixels wider (no halo of what was there)
++    // the hole, wider: no remains of the removed object's edge for the
++    // network to continue (they make a "ghost" of it)
++    std::vector<uint8_t> cropHole(size_t(cw) * ch);
++    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++        cropHole[size_t(y) * cw + x] = hole[size_t(y + cy0) * w + x + cx0] ? 1 : 0;
++    }
++    const std::vector<float> dist = distanceTo(cropHole, cw, ch);
++    // wider for bigger objects (their rim, thin parts sticking out)
++    float grow = std::max(6.0f, std::min(64.0f, 3.0f + 0.045f * std::max(bw, bh))) + 2.0f * std::max(sx, sy);
++    if (getenv("KRITA_PS_AI_GROW")) grow = float(atof(getenv("KRITA_PS_AI_GROW")));
++
+     std::vector<float> crop(size_t(cw) * ch * 3);
+     for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
+         const uint8_t *p = rgba + (size_t(y + cy0) * w + x + cx0) * 4;
+         float *q = crop.data() + (size_t(y) * cw + x) * 3;
+-        q[0] = p[R] / 255.0f; q[1] = p[1] / 255.0f; q[2] = p[B] / 255.0f;
++        q[0] = p[R]; q[1] = p[1]; q[2] = p[B];
+     }
+-    std::vector<float> image(size_t(3) * N * N), mask(size_t(N) * N, 0.0f);
+-    for (int y = 0; y < N; y++) {
++
++    // to the network's size: area averages (down) or bilinear (up); the mask:
++    // any grown-hole pixel in the area
++    std::vector<float> image(size_t(3) * mw * mh), mask(size_t(mw) * mh, 0.0f);
++    for (int y = 0; y < mh; y++) {
+         const int ya = int(std::floor(y * sy)), yb = std::max(ya + 1, int(std::ceil((y + 1) * sy)));
+-        for (int x = 0; x < N; x++) {
++        for (int x = 0; x < mw; x++) {
+             const int xa = int(std::floor(x * sx)), xb = std::max(xa + 1, int(std::ceil((x + 1) * sx)));
+             float acc[3] = {0, 0, 0};
+             int count = 0;
+             bool inHole = false;
+-            if (sx >= 1.0f && sy >= 1.0f) {
+-                for (int yy = ya; yy < std::min(ch, yb); yy++) for (int xx = xa; xx < std::min(cw, xb); xx++) {
+-                    const float *q = crop.data() + (size_t(yy) * cw + xx) * 3;
+-                    acc[0] += q[0]; acc[1] += q[1]; acc[2] += q[2]; count++;
++            for (int yy = ya; yy < std::min(ch, yb); yy++) for (int xx = xa; xx < std::min(cw, xb); xx++) {
++                const size_t i = size_t(yy) * cw + xx;
++                if (sx >= 1.0f && sy >= 1.0f) {
++                    for (int k = 0; k < 3; k++) acc[k] += crop[i * 3 + k];
++                    count++;
+                 }
+-                for (int k = 0; k < 3; k++) acc[k] /= std::max(1, count);
++                if (dist[i] <= grow) inHole = true;
++            }
++            if (count) {
++                for (int k = 0; k < 3; k++) acc[k] /= count;
+             } else {
+                 for (int k = 0; k < 3; k++) acc[k] = sample(crop, cw, ch, 3, k, (x + 0.5f) * sx - 0.5f, (y + 0.5f) * sy - 0.5f);
+             }
+-            for (int yy = ya; yy < std::min(ch, yb) && !inHole; yy++) for (int xx = xa; xx < std::min(cw, xb); xx++) {
+-                if (hole[size_t(yy + cy0) * w + xx + cx0]) { inHole = true; break; }
+-            }
+-            for (int k = 0; k < 3; k++) image[size_t(k) * N * N + size_t(y) * N + x] = acc[k];
+-            mask[size_t(y) * N + x] = inHole ? 1.0f : 0.0f;
++            for (int k = 0; k < 3; k++) image[size_t(k) * mw * mh + size_t(y) * mw + x] = acc[k] / 255.0f;
++            mask[size_t(y) * mw + x] = inHole ? 1.0f : 0.0f;
+         }
+     }
+-    const int grow = 4;
+-    {
+-        std::vector<float> grown(mask.size(), 0.0f);
+-        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+-            if (mask[size_t(y) * N + x] == 0.0f) continue;
+-            for (int dy = -grow; dy <= grow; dy++) for (int dx = -grow; dx <= grow; dx++) {
+-                const int xx = x + dx, yy = y + dy;
+-                if (xx >= 0 && yy >= 0 && xx < N && yy < N) grown[size_t(yy) * N + xx] = 1.0f;
+-            }
+-        }
+-        mask.swap(grown);
+-    }
+ 
+     std::vector<float> output;
+     {
+@@ -221,7 +401,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+         if (!s) return false;
+         try {
+             Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+-            const int64_t imageShape[4] = {1, 3, N, N}, maskShape[4] = {1, 1, N, N};
++            const int64_t imageShape[4] = {1, 3, mh, mw}, maskShape[4] = {1, 1, mh, mw};
+             Ort::Value inputs[2] = {
+                 Ort::Value::CreateTensor<float>(info, image.data(), image.size(), imageShape, 4),
+                 Ort::Value::CreateTensor<float>(info, mask.data(), mask.size(), maskShape, 4)};
+@@ -230,49 +410,103 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+             std::vector<Ort::Value> out = s->Run(Ort::RunOptions{nullptr}, inNames, inputs, 2, outNames, 1);
+             if (out.empty()) return false;
+             const float *o = out[0].GetTensorData<float>();
+-            output.assign(o, o + size_t(3) * N * N);
++            output.assign(o, o + size_t(3) * mw * mh);
+         } catch (...) {
+             return false;
+         }
+     }
+ 
+-    // back to the image: the network's result where it repainted (the hole,
+-    // grown like its mask), faded out over the grown part
+-    std::vector<float> result(size_t(N) * N * 3);
+-    for (int i = 0; i < N * N; i++) for (int k = 0; k < 3; k++) result[size_t(i) * 3 + k] = output[size_t(k) * N * N + i];
+-    const float growPx = grow * std::max(sx, sy);
+-    // distance (chamfer) of every crop pixel to the hole, up to growPx
+-    std::vector<float> dist(size_t(cw) * ch, 1e9f);
++    // the network's result at the image's size
++    std::vector<float> result(size_t(mw) * mh * 3);
++    for (int i = 0; i < mw * mh; i++) for (int k = 0; k < 3; k++) result[size_t(i) * 3 + k] = output[size_t(k) * mw * mh + i];
++    std::vector<float> ai(size_t(cw) * ch * 3, 0.0f);
++    std::vector<uint8_t> inside(size_t(cw) * ch, 0), band(size_t(cw) * ch, 0);
+     for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
+-        if (hole[size_t(y + cy0) * w + x + cx0]) dist[size_t(y) * cw + x] = 0.0f;
++        const size_t i = size_t(y) * cw + x;
++        if (dist[i] > grow + 4.0f) continue;
++        const float fx = (x + 0.5f) / sx - 0.5f, fy = (y + 0.5f) / sy - 0.5f;
++        for (int k = 0; k < 3; k++) ai[i * 3 + k] = sample(result, mw, mh, 3, k, fx, fy);
++        if (dist[i] <= grow) inside[i] = 1;
++        else band[i] = 1;
+     }
+-    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
+-        float &v = dist[size_t(y) * cw + x];
+-        if (x > 0) v = std::min(v, dist[size_t(y) * cw + x - 1] + 1.0f);
+-        if (y > 0) v = std::min(v, dist[size_t(y - 1) * cw + x] + 1.0f);
+-        if (x > 0 && y > 0) v = std::min(v, dist[size_t(y - 1) * cw + x - 1] + 1.414f);
+-        if (x < cw - 1 && y > 0) v = std::min(v, dist[size_t(y - 1) * cw + x + 1] + 1.414f);
++
++    // seamless: the colour difference on the band around the repainted
++    // area, spread smoothly over it (so that it meets the photo exactly)
++    std::vector<float> diff(size_t(cw) * ch * 3, 0.0f);
++    for (size_t i = 0; i < band.size(); i++) {
++        if (!band[i]) continue;
++        for (int k = 0; k < 3; k++) diff[i * 3 + k] = crop[i * 3 + k] - ai[i * 3 + k];
+     }
+-    for (int y = ch - 1; y >= 0; y--) for (int x = cw - 1; x >= 0; x--) {
+-        float &v = dist[size_t(y) * cw + x];
+-        if (x < cw - 1) v = std::min(v, dist[size_t(y) * cw + x + 1] + 1.0f);
+-        if (y < ch - 1) v = std::min(v, dist[size_t(y + 1) * cw + x] + 1.0f);
+-        if (x < cw - 1 && y < ch - 1) v = std::min(v, dist[size_t(y + 1) * cw + x + 1] + 1.414f);
+-        if (x > 0 && y < ch - 1) v = std::min(v, dist[size_t(y + 1) * cw + x - 1] + 1.414f);
++    const std::vector<float> correction = membrane(diff, band, inside, cw, ch);
++
++    // the grain of the photo: the local strength of its finest detail around
++    // the hole (spread over the hole like the colour), against the result's
++    // own; what is missing is added as noise (flat sky gets little, grass none)
++    auto highPassMap = [cw, ch] (const std::vector<float> &img, const std::vector<uint8_t> &where) {
++        std::vector<float> hp(size_t(cw) * ch, 0.0f);
++        for (int y = 1; y < ch - 1; y++) for (int x = 1; x < cw - 1; x++) {
++            const size_t i = size_t(y) * cw + x;
++            if (!where[i]) continue;
++            float c = 0;
++            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
++                const size_t j = size_t(y + dy) * cw + x + dx;
++                c += img[j * 3] + img[j * 3 + 1] + img[j * 3 + 2];
++            }
++            const float v = (img[i * 3] + img[i * 3 + 1] + img[i * 3 + 2]) / 3.0f - c / 27.0f;
++            hp[i] = v * v;
++        }
++        return hp;
++    };
++    auto localMean = [cw, ch] (const std::vector<float> &v, const std::vector<uint8_t> &where, int r) {
++        std::vector<float> out(v.size(), 0.0f);
++        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++            const size_t i = size_t(y) * cw + x;
++            if (!where[i]) continue;
++            float s = 0; int n = 0;
++            for (int dy = -r; dy <= r; dy += 2) for (int dx = -r; dx <= r; dx += 2) {
++                const int xx = x + dx, yy = y + dy;
++                if (xx < 0 || yy < 0 || xx >= cw || yy >= ch) continue;
++                const size_t j = size_t(yy) * cw + xx;
++                if (!where[j]) continue;
++                s += v[j]; n++;
++            }
++            out[i] = n ? s / n : 0.0f;
++        }
++        return out;
++    };
++    std::vector<uint8_t> ring(size_t(cw) * ch, 0);
++    for (size_t i = 0; i < dist.size(); i++) ring[i] = dist[i] > grow && dist[i] <= grow + 12.0f;
++    const std::vector<float> photoLocal = localMean(highPassMap(crop, ring), ring, 6);
++    const std::vector<float> aiLocal = localMean(highPassMap(ai, inside), inside, 6);
++    // the sensor's noise: the quiet parts of the ring (a low percentile of
++    // the local strengths - grass and edges are detail, not noise)
++    std::vector<float> ringVar;
++    for (size_t i = 0; i < ring.size(); i++) if (ring[i]) ringVar.push_back(photoLocal[i]);
++    float noiseVar = 0.0f;
++    if (!ringVar.empty()) {
++        std::nth_element(ringVar.begin(), ringVar.begin() + ringVar.size() / 5, ringVar.end());
++        noiseVar = ringVar[ringVar.size() / 5];
+     }
+-    const float solid = std::max(1.0f, growPx * 0.4f), fade = std::max(solid + 1.0f, growPx * 0.9f);
++    std::mt19937 rng(12345);
++    std::normal_distribution<float> normal(0.0f, 1.0f);
++
++    // into the image: the result in the hole and half the widening, then
++    // fading to the photo at the edge of the widening
++    const int ch3[3] = {R, 1, B};
+     for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
+-        const float d = dist[size_t(y) * cw + x];
+-        if (d >= fade) continue;
+-        const float t = d <= solid ? 1.0f : 1.0f - (d - solid) / (fade - solid);
++        const size_t i = size_t(y) * cw + x;
++        if (!inside[i]) continue;
++        const float d = dist[i];
++        const float t = d <= 0.5f * grow ? 1.0f : std::max(0.0f, 1.0f - (d - 0.5f * grow) / (0.5f * grow));
++        if (t <= 0.0f) continue;
++        // white noise of variance s2 has a 3x3 high pass variance of s2 * 8/9
++        const float missing = std::max(0.0f, noiseVar - aiLocal[i]) * 9.0f / 8.0f;
++        const float noise = missing > 0.25f ? std::sqrt(missing) * normal(rng) : 0.0f;
+         uint8_t *p = rgba + (size_t(y + cy0) * w + x + cx0) * 4;
+-        const float fx = (x + 0.5f) / sx - 0.5f, fy = (y + 0.5f) / sy - 0.5f;
+-        const float v[3] = {sample(result, N, N, 3, 0, fx, fy), sample(result, N, N, 3, 1, fx, fy),
+-                            sample(result, N, N, 3, 2, fx, fy)};
+-        const int ch3[3] = {R, 1, B};
+         for (int k = 0; k < 3; k++) {
+-            const float o = p[ch3[k]];
+-            p[ch3[k]] = uint8_t(std::max(0.0f, std::min(255.0f, t * v[k] + (1.0f - t) * o + 0.5f)));
++            const float v = ai[i * 3 + k] + correction[i * 3 + k] + noise;
++            const float o = crop[i * 3 + k];
++            p[ch3[k]] = uint8_t(std::max(0.0f, std::min(255.0f, t * v + (1.0f - t) * o + 0.5f)));
+         }
+         if (d == 0.0f) p[3] = 255;
+     }
+diff --git a/libs/image/KisPsAiInpaint.h b/libs/image/KisPsAiInpaint.h
+index 482b82a..b83986f 100644
+--- a/libs/image/KisPsAiInpaint.h
++++ b/libs/image/KisPsAiInpaint.h
+@@ -18,13 +18,20 @@
+ 
+ namespace KisPsAiInpaint {
+ 
+-/// where the model is (lama.onnx: 1x3x512x512 image 0..1, 1x1x512x512 mask -> 0..255)
++/// where the model is (lama_any.onnx: 1x3xHxW image 0..1, 1x1xHxW mask -> 0..255,
++/// H and W multiples of 16; or lama.onnx: the same at 512 x 512 only)
+ KRITAIMAGE_EXPORT void setModelPath(const std::string &path);
+ KRITAIMAGE_EXPORT std::string modelPath();
+ 
+ /// built with ONNX Runtime and the model file is there
+ KRITAIMAGE_EXPORT bool available();
+ 
++/// ps_tools patch (0030): the longest side the network sees (a model for any
++/// size: lama_any.onnx) on the processor / the graphics card (DirectML)
++KRITAIMAGE_EXPORT void setMaxSize(int cpu, int gpu);
++/// the network runs on the graphics card (loads the model)
++KRITAIMAGE_EXPORT bool usesGpu();
++
+ /**
+  * Fills the pixels of \p rgba (4 bytes per pixel, \p bgra: B G R A order,
+  * else R G B A; \p width x \p height) where \p hole is non-zero. The area
+diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
+index a6e1060..dad94aa 100644
+--- a/libs/ui/KisPsContentAwareFillJob.cpp
++++ b/libs/ui/KisPsContentAwareFillJob.cpp
+@@ -7,6 +7,7 @@
+ #include "KisPsContentAwareFillJob.h"
+ 
+ #include <atomic>
++#include <cstring>
+ #include <thread>
+ #include <vector>
+ 
+@@ -84,9 +85,12 @@ bool aiAvailable()
+ {
+     if (KisPsAiInpaint::modelPath().empty()) {
+         // share/krita/ps_models/lama.onnx of the installation
+-        const QStringList candidates = {
+-            KoResourcePaths::getApplicationRoot() + "/share/krita/ps_models/lama.onnx",
+-            QCoreApplication::applicationDirPath() + "/../share/krita/ps_models/lama.onnx"};
++        // a model for any size first (ps_tools patch 0030), then the 512 x 512 one
++        QStringList candidates;
++        Q_FOREACH (const QString &name, QStringList({"lama_any.onnx", "lama.onnx"})) {
++            candidates << KoResourcePaths::getApplicationRoot() + "/share/krita/ps_models/" + name
++                       << QCoreApplication::applicationDirPath() + "/../share/krita/ps_models/" + name;
++        }
+         for (const QString &c : candidates) {
+             if (QFileInfo(c).isFile()) {
+                 KisPsAiInpaint::setModelPath(QFileInfo(c).absoluteFilePath().toUtf8().toStdString());
+@@ -94,6 +98,9 @@ bool aiAvailable()
+             }
+         }
+     }
++    const KConfigGroup cfg = KSharedConfig::openConfig()->group("KritaPS");
++    KisPsAiInpaint::setMaxSize(cfg.readEntry("contentAwareFillAiMaxCpu", 1024),
++                               cfg.readEntry("contentAwareFillAiMaxGpu", 2048));
+     return KisPsAiInpaint::available();
+ }
+ 
+@@ -199,9 +206,23 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+     const KUndo2MagicString name = r.name.isEmpty() ? kundo2_i18n("Content-Aware Fill") : r.name;
+     std::thread([viewPtr, weakNode, image, writeThrough, region, pixels = std::move(pixels),
+                  hole = std::move(hole), w, h, name, done, options] () mutable {
++        const std::vector<quint8> original(pixels);
+         const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data(), options);
++        // what the fill changed around the hole too (the AI fill blends into
++        // a ring around it): it goes in as well (ps_tools patch 0030)
++        std::vector<quint8> changed(size_t(w) * h, 0);
++        bool ringChanged = false;
++        if (ok) {
++            for (size_t i = 0; i < changed.size(); i++) {
++                if (memcmp(original.data() + i * 4, pixels.data() + i * 4, 4) != 0) {
++                    changed[i] = 255;
++                    ringChanged = ringChanged || !hole[i];
++                }
++            }
++        }
+         QMetaObject::invokeMethod(qApp, [viewPtr, weakNode, image, writeThrough, region, ok,
+-                                         pixels = std::move(pixels), name, done] () {
++                                         pixels = std::move(pixels), changed = std::move(changed),
++                                         ringChanged, name, done] () mutable {
+             QApplication::restoreOverrideCursor();
+             s_busy = false;
+             KisNodeSP node = weakNode;
+@@ -212,6 +233,15 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+                 if (done) done(false);
+                 return;
+             }
++            if (ringChanged) {
++                std::vector<quint8> through(changed.size());
++                writeThrough->projection()->readBytes(through.data(), region);
++                for (size_t i = 0; i < through.size(); i++) through[i] = qMax(through[i], changed[i]);
++                KisSelectionSP widened = new KisSelection();
++                widened->pixelSelection()->writeBytes(through.data(), region);
++                widened->updateProjection(region);
++                writeThrough = widened;
++            }
+             KisPaintDeviceSP device = node->paintDevice();
+             const KoColorSpace *cs = device->colorSpace();
+             const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();

@@ -56,6 +56,12 @@ jobs:
           key: ccache-${{ github.run_id }}
           restore-keys: ccache-
 
+      - name: AI model cache (Big-LaMa exported for any size)
+        uses: actions/cache@v4
+        with:
+          path: C:\kb\ai\model
+          key: lama-any-${{ hashFiles('.github/lama/export_lama.py') }}
+
       - name: Build
         id: build
         shell: pwsh

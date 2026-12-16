@@ -52,25 +52,47 @@ clang++ --version
 ninja --version
 ccache --version | Select-Object -First 1
 
-Step 'AI Content-Aware Fill: ONNX Runtime + LaMa model'
-# ONNX Runtime (MIT) is loaded by Krita at run time; LaMa (Apache-2.0) from
-# OpenCV's model zoo. Without them Content-Aware Fill uses its classic algorithm.
-$OrtName = 'onnxruntime-win-x64-1.20.1'
-$OrtUrl  = "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/$OrtName.zip"
-$LamaUrl = 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/inpainting_lama/inpainting_lama_2025jan.onnx'
-$LamaLicenseUrl = 'https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/inpainting_lama/LICENSE'
-New-Item -ItemType Directory -Force "$KB\ai" | Out-Null
-if (-not (Test-Path "$KB\ai\$OrtName\include\onnxruntime_cxx_api.h")) {
-    curl.exe -L --fail --retry 3 -o "$KB\ai\ort.zip" $OrtUrl
-    7z x "$KB\ai\ort.zip" "-o$KB\ai" -y | Out-Null
-    Remove-Item "$KB\ai\ort.zip"
+Step 'AI Content-Aware Fill: ONNX Runtime (DirectML) + Big-LaMa for any size'
+# ONNX Runtime (MIT) with DirectML (the graphics card through DirectX 12, any
+# vendor; falls back to the processor) is loaded by Krita at run time.
+# Big-LaMa (Apache-2.0) is exported to ONNX for any image size by
+# .github/lama/export_lama.py (cached: C:\kb\ai\model). Without them
+# Content-Aware Fill uses its classic algorithm.
+$OrtVer = '1.20.1'
+$DmlVer = '1.15.2'
+$Ort = "$KB\ai\ort-dml"
+New-Item -ItemType Directory -Force "$KB\ai", "$KB\ai\model" | Out-Null
+if (-not (Test-Path "$Ort\include\onnxruntime_cxx_api.h") -or -not (Test-Path "$Ort\lib\DirectML.dll")) {
+    Remove-Item -Recurse -Force $Ort -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force "$Ort\include", "$Ort\lib", "$KB\ai\nuget" | Out-Null
+    curl.exe -L --fail --retry 3 -o "$KB\ai\nuget\ort.zip" "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/$OrtVer"
+    curl.exe -L --fail --retry 3 -o "$KB\ai\nuget\dml.zip" "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/$DmlVer"
+    7z x "$KB\ai\nuget\ort.zip" "-o$KB\ai\nuget\ort" -y | Out-Null
+    7z x "$KB\ai\nuget\dml.zip" "-o$KB\ai\nuget\dml" -y | Out-Null
+    Copy-Item "$KB\ai\nuget\ort\build\native\include\*" "$Ort\include" -Recurse
+    Copy-Item "$KB\ai\nuget\ort\runtimes\win-x64\native\*.dll" "$Ort\lib"
+    Copy-Item "$KB\ai\nuget\dml\bin\x64-win\DirectML.dll" "$Ort\lib"
+    Get-ChildItem "$KB\ai\nuget\ort" -Filter 'LICENSE*' | Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName "$Ort\LICENSE" }
+    Get-ChildItem "$KB\ai\nuget\ort" -Filter 'ThirdPartyNotices*' | Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName "$Ort\ThirdPartyNotices.txt" }
+    Get-ChildItem "$KB\ai\nuget\dml" -Filter 'LICENSE*' | Select-Object -First 1 | ForEach-Object { Copy-Item $_.FullName "$Ort\LICENSE-DirectML.txt" }
+    Remove-Item -Recurse -Force "$KB\ai\nuget"
 }
-if (-not (Test-Path "$KB\ai\lama.onnx") -or (Get-Item "$KB\ai\lama.onnx").Length -lt 50MB) {
-    curl.exe -L --fail --retry 3 -o "$KB\ai\lama.onnx" $LamaUrl
+Get-ChildItem "$Ort\lib" | ForEach-Object { Write-Host "  $($_.Name) $($_.Length)" }
+
+$Model = "$KB\ai\model\lama_any.onnx"
+if (-not (Test-Path $Model) -or (Get-Item $Model).Length -lt 100MB) {
+    python -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+    if ($LASTEXITCODE -ne 0) { throw 'torch' }
+    python -m pip install --quiet onnx onnxruntime numpy
+    if (-not (Test-Path "$KB\ai\lama-src")) { git clone --depth 1 https://github.com/advimman/lama "$KB\ai\lama-src" }
+    curl.exe -L --fail --retry 3 -o "$KB\ai\big-lama.pt" 'https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt'
+    python -u "$Repo\.github\lama\export_lama.py" "$KB\ai\lama-src" "$KB\ai\big-lama.pt" $Model
+    if ($LASTEXITCODE -ne 0) { throw 'LaMa export failed' }
+    Copy-Item "$KB\ai\lama-src\LICENSE" "$KB\ai\model\LICENSE"
+    Remove-Item "$KB\ai\big-lama.pt"
 }
-curl.exe -L --fail --retry 3 -o "$KB\ai\LICENSE" $LamaLicenseUrl
-Write-Host "model: $((Get-Item "$KB\ai\lama.onnx").Length) bytes"
-$AiCmake = "-DONNXRUNTIME_DIR=$($KB -replace '\\','/')/ai/$OrtName -DPS_LAMA_MODEL=$($KB -replace '\\','/')/ai/lama.onnx"
+Write-Host "model: $((Get-Item $Model).Length) bytes"
+$AiCmake = "-DONNXRUNTIME_DIR=$($Ort -replace '\\','/') -DPS_LAMA_MODEL=$($Model -replace '\\','/')"
 
 Step "Krita source at $KritaSha"
 if (-not (Test-Path "$Src\CMakeLists.txt")) {
@@ -135,7 +157,7 @@ $zip = Get-ChildItem $Src -Filter 'krita-x64-*.zip' | Where-Object { $_.Name -no
 if (-not $zip) { throw 'package zip not found' }
 # the AI fill's files, if the packaging left them out, and the MSVC runtime
 # ONNX Runtime needs (app-local, as Microsoft allows)
-python -u "$Repo\ci\add_ai_to_package.py" $zip.FullName "$KB\ai\$OrtName\lib" "$KB\ai\lama.onnx" "$KB\ai\LICENSE"
+python -u "$Repo\ci\add_ai_to_package.py" $zip.FullName "$Ort\lib" $Model "$KB\ai\model\LICENSE"
 Pop-Location
 New-Item -ItemType Directory -Force "$KB\out" | Out-Null
 Copy-Item $zip.FullName "$KB\out\"

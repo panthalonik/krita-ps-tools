@@ -12,7 +12,7 @@ execution provider (CPU, DirectML).
 Inputs:  image [1,3,H,W] RGB 0..1, mask [1,1,H,W] (1 = fill); H, W multiples of 8.
 Output:  output [1,3,H,W] RGB 0..255 (the whole image as the network made it).
 
-usage: export_lama.py <lama repo> <big-lama dir (config.yaml, models/best.ckpt)> <out.onnx>
+usage: export_lama.py <lama repo> <big-lama.pt (TorchScript) | big-lama dir (config.yaml, models/best.ckpt)> <out.onnx>
 """
 import math
 import sys
@@ -117,20 +117,32 @@ class Inpaint(nn.Module):
         return self.generator(x) * 255.0
 
 
+# Big-LaMa's generator (configs/training/big-lama: ffc_resnet_075 with 18 blocks)
+BIG_LAMA = dict(input_nc=4, output_nc=3, ngf=64, n_downsampling=3, n_blocks=18, add_out_act="sigmoid",
+                init_conv_kwargs=dict(ratio_gin=0, ratio_gout=0, enable_lfu=False),
+                downsample_conv_kwargs=dict(ratio_gin=0, ratio_gout=0, enable_lfu=False),
+                resnet_conv_kwargs=dict(ratio_gin=0.75, ratio_gout=0.75, enable_lfu=False))
+
+
 def main():
-    lama_repo, model_dir, out = sys.argv[1:4]
+    lama_repo, model_src, out = sys.argv[1:4]
     sys.path.insert(0, lama_repo)
     stub_modules()
-    from omegaconf import OmegaConf
     from saicinpainting.training.modules import ffc
 
-    # the generator as trained
-    cfg = OmegaConf.load(model_dir + "/config.yaml")
-    gen_cfg = OmegaConf.to_container(cfg.generator, resolve=True)
-    gen_cfg.pop("kind")
+    # the generator as trained: from the TorchScript release of Big-LaMa
+    # (its weights, the same network), or from the original checkpoint
+    if model_src.endswith(".pt"):
+        gen_cfg = dict(BIG_LAMA)
+        weights = torch.jit.load(model_src, map_location="cpu").state_dict()
+    else:
+        from omegaconf import OmegaConf
+        cfg = OmegaConf.load(model_src + "/config.yaml")
+        gen_cfg = OmegaConf.to_container(cfg.generator, resolve=True)
+        gen_cfg.pop("kind")
+        weights = torch.load(model_src + "/models/best.ckpt", map_location="cpu", weights_only=False)["state_dict"]
     generator = ffc.FFCResNetGenerator(**gen_cfg)
-    ckpt = torch.load(model_dir + "/models/best.ckpt", map_location="cpu", weights_only=False)
-    state = {k[len("generator."):]: v for k, v in ckpt["state_dict"].items() if k.startswith("generator.")}
+    state = {k[len("generator."):]: v for k, v in weights.items() if k.startswith("generator.")}
     generator.load_state_dict(state)
     generator.eval()
     model = Inpaint(generator).eval()

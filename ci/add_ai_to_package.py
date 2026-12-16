@@ -18,15 +18,17 @@ def main():
     root = next(iter(roots)) + "/" if len(roots) == 1 else ""
 
     wanted = []
-    for dll in ("onnxruntime.dll", "onnxruntime_providers_shared.dll"):
+    for dll in ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll"):
         path = os.path.join(ort_lib, dll)
         if os.path.isfile(path):
             wanted.append((path, root + "bin/" + dll))
-    ort_license = os.path.join(os.path.dirname(ort_lib.rstrip("\\/")), "LICENSE")
-    if os.path.isfile(ort_license):
-        wanted.append((ort_license, root + "share/krita/ps_models/LICENSE-onnxruntime.txt"))
+    ort_root = os.path.dirname(ort_lib.rstrip("\\/"))
+    for src, dst in (("LICENSE", "LICENSE-onnxruntime.txt"), ("ThirdPartyNotices.txt", "ThirdPartyNotices-onnxruntime.txt"),
+                     ("LICENSE-DirectML.txt", "LICENSE-DirectML.txt")):
+        if os.path.isfile(os.path.join(ort_root, src)):
+            wanted.append((os.path.join(ort_root, src), root + "share/krita/ps_models/" + dst))
     if os.path.isfile(model):
-        wanted.append((model, root + "share/krita/ps_models/lama.onnx"))
+        wanted.append((model, root + "share/krita/ps_models/" + os.path.basename(model)))
     if os.path.isfile(model_license):
         wanted.append((model_license, root + "share/krita/ps_models/LICENSE-lama.txt"))
     system32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
