@@ -167,7 +167,7 @@ class Probe(object):
                   self.c_quick_selection, self.c_select_and_mask, self.c_adjustment_stack_added,
                   self.c_caf_railing, self.c_object_selection_lasso, self.c_remove_selected,
                   self.c_crop_snap, self.c_clarity_dehaze, self.c_group_toggle,
-                  self.c_sampler_below_filters]
+                  self.c_sampler_below_filters, self.c_sampler_group_mask]
         only = os.environ.get("PROBE_ONLY")
         if only:        # (local runs) a comma-separated list of check names
             checks = [c for c in checks if c.__name__[2:] in only.split(",")]
@@ -1949,6 +1949,78 @@ class Probe(object):
         yield 0.5
         near = min((max(abs(a - b) for a, b in zip(got, s[:3])) for s in shown), default=999) if got else 999
         check("sampler_below_filters", got is not None and near <= 3, sampled=got, image_row=shown, diff=near)
+    def c_sampler_group_mask(self, view):
+        """Current & Below on a layer above adjustment layers, in a group
+        with a mask (isolated and Pass Through): the colour the image shows"""
+        results = {}
+        for passthrough in (False, True):
+            yield from self.fresh()
+            got = {}
+            yield from self._sampler_group_mask(passthrough, got)
+            results["pass_through" if passthrough else "isolated"] = got
+        check("sampler_group_mask", all(r.get("ok") for r in results.values()), **results)
+
+    def _sampler_group_mask(self, passthrough, res):
+        import importlib
+        k = Krita.instance()
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        self.paint("BG", (30, 60, 90))
+        group = self.doc.createGroupLayer("G")
+        self.root.addChildNode(group, self.find("BG"))
+        if passthrough:
+            group.setPassThroughMode(True)
+        base = self.paint("Photo", (120, 160, 200), parent=group)
+        yield from self.wait_idle()
+        yield self.activate(group)
+        act("add_new_transparency_mask")
+        yield from self.wait_idle()
+        gm = [c for c in group.childNodes() if c.type() == "transparencymask"]
+        if gm:      # the right half hidden
+            data = bytearray(b"\xff" * (W * H))
+            for y in range(H):
+                for x in range(W // 2 + 8, W):
+                    data[y * W + x] = 0
+            gm[0].setPixelData(bytes(data), 0, 0, W, H)
+            yield from self.wait_idle()
+        yield self.activate(base)
+        adjustments.create("levels", dict(adjustments.defaults("levels"), in_black=40))
+        yield from self.wait_idle()
+        adjustments.create("hue_saturation", dict(adjustments.defaults("hue_saturation"), hue=30))
+        yield from self.wait_idle()
+        top = self.doc.createNode("Top", "paintlayer")
+        group.addChildNode(top, None)
+        yield from self.wait_idle()
+        yield self.activate(top)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        shown = pixel(self.doc, W // 2, H // 2)
+        qwin = k.activeWindow().qwindow()
+        k.action("KritaSelected/KisToolColorSampler").trigger()
+        yield 1.0
+        bar = qwin.findChild(QWidget, "psColorSamplerOptionsBar")
+        canvas = None
+        for w in qwin.findChildren(QWidget):
+            cls = w.metaObject().className()
+            if "Canvas" in cls and w.isVisible() and ("OpenGL" in cls or "QPainter" in cls):
+                if canvas is None or w.width() * w.height() > canvas.width() * canvas.height():
+                    canvas = w
+        combos = bar.findChildren(QComboBox) if bar else []
+        got = None
+        if canvas is not None and len(combos) > 1:
+            i = combos[1].findData(2)
+            combos[1].setCurrentIndex(i)
+            combos[1].activated[int].emit(i)
+            c = canvas.rect().center()
+            for t, b in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+                QApplication.sendEvent(canvas, QMouseEvent(t, QPointF(c), Qt.LeftButton, b, Qt.NoModifier))
+            yield from self.wait_idle()
+            yield 0.5
+            comps = k.activeWindow().activeView().foregroundColor().componentsOrdered()
+            got = [int(round(v * 255)) for v in comps[:3]]
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.5
+        diff = max(abs(a - b) for a, b in zip(got, shown[:3])) if got else 999
+        res.update(ok=got is not None and diff <= 2, sampled=got, image=shown, stack=names(group))
 
 class LayersProbeExtension(Extension):
     def setup(self):

@@ -1,5 +1,5 @@
 diff --git a/libs/image/KisContentAwareFill.cpp b/libs/image/KisContentAwareFill.cpp
-index 661a06a..269c406 100644
+index 661a06a..00582e4 100644
 --- a/libs/image/KisContentAwareFill.cpp
 +++ b/libs/image/KisContentAwareFill.cpp
 @@ -10,6 +10,7 @@
@@ -10,7 +10,64 @@ index 661a06a..269c406 100644
  #include <cstring>
  #include <limits>
  #include <vector>
-@@ -901,6 +902,82 @@ double edgeContinuation(const uint8_t *rgba, int w, int h, const uint8_t *hole)
+@@ -131,13 +132,11 @@ struct Field {
+     std::vector<long long> dist;
+ };
+ 
+-void improve(const Level &l, Field &f, int r, int iterations, Rng &rng)
++void improveRange(const Level &l, Field &f, int r, bool forward, int begin, int end, Rng &rng)
+ {
+-    const int nt = int(l.targets.size());
+-    for (int it = 0; it < iterations; it++) {
+-        const bool forward = (it % 2) == 0;
+-        for (int k = 0; k < nt; k++) {
+-            const int t = forward ? k : nt - 1 - k;
++    {
++        for (int k = begin; k < end; k++) {
++            const int t = forward ? k : begin + end - 1 - k;
+             const int p = l.targets[t];
+             const int px = p % l.w, py = p / l.w;
+             int best = f.nn[t];
+@@ -182,6 +181,38 @@ void improve(const Level &l, Field &f, int r, int iterations, Rng &rng)
+     }
+ }
+ 
++/**
++ * PatchMatch passes. ps_tools patch (0033): big holes in bands on all the
++ * processor's cores - first the even bands, then the odd ones, so a band
++ * only reads the propagated matches of neighbours that are not being
++ * written at the time.
++ */
++void improve(const Level &l, Field &f, int r, int iterations, Rng &rng)
++{
++    const int nt = int(l.targets.size());
++    const int cores = std::max(1, std::min(32, int(std::thread::hardware_concurrency())));
++    if (nt < 40000 || cores < 2) {
++        for (int it = 0; it < iterations; it++) improveRange(l, f, r, (it % 2) == 0, 0, nt, rng);
++        return;
++    }
++    const int bands = 2 * cores;
++    for (int it = 0; it < iterations; it++) {
++        const bool forward = (it % 2) == 0;
++        for (int phase = 0; phase < 2; phase++) {
++            std::vector<std::thread> threads;
++            for (int b = phase; b < bands; b += 2) {
++                const int begin = int(int64_t(nt) * b / bands), end = int(int64_t(nt) * (b + 1) / bands);
++                const uint32_t seed = rng.next() ^ uint32_t(b * 2654435761u);
++                threads.emplace_back([&l, &f, r, forward, begin, end, seed] () {
++                    Rng own(seed);
++                    improveRange(l, f, r, forward, begin, end, own);
++                });
++            }
++            for (std::thread &t : threads) t.join();
++        }
++    }
++}
++
+ void randomField(const Level &l, Field &f, int r, Rng &rng)
+ {
+     const int nt = int(l.targets.size());
+@@ -901,6 +932,82 @@ double edgeContinuation(const uint8_t *rgba, int w, int h, const uint8_t *hole)
      return total ? double(continued) / total : 1.0;
  }
  
@@ -93,7 +150,7 @@ index 661a06a..269c406 100644
  } // namespace
  
  bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
-@@ -919,7 +996,32 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+@@ -919,7 +1026,32 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
      if (options.useAi && KisPsAiInpaint::available()) {
          std::vector<uint8_t> byAi(rgba, rgba + bytes);
          if (progress && !progress(5)) return false;
@@ -149,6 +206,68 @@ index 4e2d584..56f9b68 100644
          mw = std::max(16, int(std::lround(cw / s / 16.0)) * 16);
          mh = std::max(16, int(std::lround(ch / s / 16.0)) * 16);
      }
+diff --git a/libs/image/kis_ps_adjustment_inplace.h b/libs/image/kis_ps_adjustment_inplace.h
+index 34b402a..926fdf2 100644
+--- a/libs/image/kis_ps_adjustment_inplace.h
++++ b/libs/image/kis_ps_adjustment_inplace.h
+@@ -28,6 +28,7 @@
+ #include "filter/kis_filter_registry.h"
+ #include "filter/kis_filter_configuration.h"
+ #include "kis_ps_clipping.h"
++#include <KoCompositeOpRegistry.h>
+ #include "kis_global.h"
+ #include "filter/kis_color_transformation_filter.h"
+ #include "filter/kis_color_transformation_configuration.h"
+@@ -282,17 +283,44 @@ inline bool drawLevel(Level &l, KisNodeSP parent, KisNodeSP stop, bool includeSt
+         if (!child->inherits("KisLayer")) continue;            // masks
+ 
+         const bool holdsStop = child != stop && contains(child, stop);
+-        if (child != stop && !holdsStop && !child->projectionLeaf()->visible()) continue;
+-        if ((child == stop || holdsStop) && !child->projectionLeaf()->visible()) {
++        // ps_tools patch (0033): the projection leaf of a Pass Through group
++        // is never "visible" (its layers are drawn at its parent's level):
++        // the group's own switch (and its parents') decides
++        const bool passThrough = psClip::isPassThroughGroup(child.data());
++        const bool shown = passThrough
++            ? child->visible(false) && child->projectionLeaf()->opacity() > 0
++            : child->projectionLeaf()->visible();
++        if (child != stop && !holdsStop && !shown) continue;
++        if ((child == stop || holdsStop) && !shown) {
+             return true;                                        // hidden: nothing of it shows
+         }
+         if (child == stop && !includeStop) {
+             return true;
+         }
+ 
+-        if (holdsStop && psClip::isPassThroughGroup(child.data())) {
+-            // its layers belong to this level
+-            if (drawLevel(l, child, stop, includeStop, rect)) return true;
++        if (passThrough) {
++            // its layers belong to this level; its masks limit what they
++            // change (like KisAsyncMerger does): the level before the group
++            // and after it, mixed by the masks
++            KisLayer *group = qobject_cast<KisLayer*>(child.data());
++            const QList<KisEffectMaskSP> masks = group ? group->effectMasks() : QList<KisEffectMaskSP>();
++            if (masks.isEmpty()) {
++                if (drawLevel(l, child, stop, includeStop, rect)) return true;
++                continue;
++            }
++            closeStack(l, rect);
++            KisPaintDeviceSP before = new KisPaintDevice(*l.dst);
++            const bool met = drawLevel(l, child, stop, includeStop, rect);
++            closeStack(l, rect);
++            KisPaintDeviceSP after = l.dst;
++            Q_FOREACH (KisEffectMaskSP mask, masks) {
++                mask->apply(after, rect, rect, KisNode::N_FILTHY, KisRenderPassFlags());
++            }
++            KisPainter gc(before);
++            gc.setCompositeOpId(COMPOSITE_OVER);
++            gc.bitBlt(rect.topLeft(), after, rect);
++            l.dst = before;
++            if (met) return true;
+             continue;
+         }
+ 
 diff --git a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
 index 4e6a811..8430afc 100644
 --- a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
