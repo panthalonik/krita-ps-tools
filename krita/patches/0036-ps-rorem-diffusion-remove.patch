@@ -1,5 +1,5 @@
 diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
-index 56f9b68..e6fcb28 100644
+index 56f9b68..23ff107 100644
 --- a/libs/image/KisPsAiInpaint.cpp
 +++ b/libs/image/KisPsAiInpaint.cpp
 @@ -17,6 +17,12 @@
@@ -304,21 +304,28 @@ index 56f9b68..e6fcb28 100644
  
      const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
      // the network knows no transparency
-@@ -404,7 +622,17 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -404,7 +622,24 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
  
      std::vector<float> output;
 -    {
 +    if (rorem) {
-+        std::lock_guard<std::mutex> lock(s_mutex);
-+        try {
-+            if (!roremLoad() || !roremRun(image, mask, mw, mh, output)) return false;
-+        } catch (const std::exception &e) {
-+            fprintf(stderr, "Krita PS: RORem failed: %s\n", e.what());
-+            return false;
-+        } catch (...) {
-+            return false;
++        bool ok = false;
++        {
++            std::lock_guard<std::mutex> lock(s_mutex);
++            try {
++                ok = roremLoad() && roremRun(image, mask, mw, mh, output);
++            } catch (const std::exception &e) {
++                fprintf(stderr, "Krita PS: RORem failed: %s\n", e.what());
++            } catch (...) {
++            }
++            if (!ok) {
++                // (the graphics card's memory, a driver): LaMa from now on
++                s_unet.reset(); s_encoder.reset(); s_decoder.reset();
++                s_roremFailed = true;
++            }
 +        }
++        if (!ok) return inpaint(rgba, w, h, hole, bgra, scaleOut);
 +    } else {
          std::lock_guard<std::mutex> lock(s_mutex);
          Ort::Session *s = session();
