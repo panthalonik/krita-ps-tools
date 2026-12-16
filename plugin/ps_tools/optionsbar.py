@@ -324,6 +324,22 @@ class PSField(QWidget):
 
 
 # ---------------------------------------------------------- the strip
+_HOSTS = {}
+
+
+def tool_bar_host(qwin):
+    """Krita PS's options-bar host of a main window (KisPaintopBox), found
+    once - a search through the whole window costs ~20 ms"""
+    key = id(qwin)
+    host = _HOSTS.get(key)
+    if host is not None and not sip.isdeleted(host):
+        return host
+    host = qwin.findChild(QWidget, "psToolOptionsBar")
+    if host is not None:
+        _HOSTS[key] = host
+    return host
+
+
 class OptionsStrip(QWidget):
     def __init__(self, parent=None):
         super(OptionsStrip, self).__init__(parent)
@@ -460,6 +476,7 @@ class _Slot(object):
     def __init__(self, qwin):
         self.qwin = qwin
         self.strip = None
+        self.strip_action = None
         self.native = None
 
 
@@ -488,19 +505,37 @@ class OptionsBar(object):
         idx = acts.index(act)
         before = acts[idx + 1] if idx + 1 < len(acts) else None
         strip = OptionsStrip()
+        # Krita PS (engine 15): hidden with the brush controls while a tool
+        # with a Photoshop-style options bar (Color Sampler) is active
+        strip.setProperty("psHideWithBrushControls", True)
         if before is not None:
-            tb.insertWidget(before, strip)
+            strip_action = tb.insertWidget(before, strip)
         else:
-            tb.addWidget(strip)
+            strip_action = tb.addWidget(strip)
+        slot.strip_action = strip_action
+        self._follow_tool_bar(slot)
         slot.strip, slot.native = strip, act
         self.apply_native_visibility()
         strip.sync()
         _log("installed in toolbar '%s'" % tb.objectName())
         return True
 
+    def _follow_tool_bar(self, slot):
+        """Krita PS: no brush fields while the active tool shows its own
+        options bar (KisPaintopBox::psUpdateToolOptionsBar hides them too)"""
+        if not self._alive(slot.strip_action):
+            return
+        host = tool_bar_host(slot.qwin)
+        tool_bar = host is not None and not host.isHidden()
+        if slot.strip_action.isVisible() == tool_bar:
+            slot.strip_action.setVisible(not tool_bar)
+
     def apply_native_visibility(self):
         hide = _get("optsHideKritaSlider", "true") == "true"
         for s in self.slots:
+            host = tool_bar_host(s.qwin) if self._alive(s.qwin) else None
+            if host is not None and not host.isHidden():
+                continue                # Krita PS: a tool's own options bar is shown
             if self._alive(s.native) and s.native.isVisible() == hide:
                 s.native.setVisible(not hide)
 
@@ -523,6 +558,8 @@ class OptionsBar(object):
             self.slots = [s for s in self.slots if self._alive(s.qwin)]
             self.apply_native_visibility()
         for s in self.slots:
+            if self._alive(s.qwin):
+                self._follow_tool_bar(s)
             if self._alive(s.strip) and s.strip.isVisible():
                 try:
                     s.strip.sync()

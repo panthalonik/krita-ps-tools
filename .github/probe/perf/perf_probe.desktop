@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=perf_probe
+X-Python-2-Compatible=false
+Name=Performance probe (CI)
+Comment=Measures adjustment sliders, visibility, opacity and the Move tool on a big document, then quits

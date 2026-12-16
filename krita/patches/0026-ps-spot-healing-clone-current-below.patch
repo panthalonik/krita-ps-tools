@@ -1,0 +1,1022 @@
+diff --git a/libs/ui/CMakeLists.txt b/libs/ui/CMakeLists.txt
+index c93efd8..ff86895 100644
+--- a/libs/ui/CMakeLists.txt
++++ b/libs/ui/CMakeLists.txt
+@@ -144,6 +144,7 @@ set(kritaui_LIB_SRCS
+     kis_painting_assistant.cc
+     kis_painting_assistants_decoration.cpp
+     kis_selection_actions_panel.cpp
++    KisPsContentAwareFillJob.cpp
+     kis_selection_actions_panel_handle.cpp
+     kis_selection_actions_panel_button.cpp
+     KisDecorationsManager.cpp
+diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
+new file mode 100644
+index 0000000..340fb05
+--- /dev/null
++++ b/libs/ui/KisPsContentAwareFillJob.cpp
+@@ -0,0 +1,205 @@
++/*
++ *  ps_tools patch (0026): see KisPsContentAwareFillJob.h
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisPsContentAwareFillJob.h"
++
++#include <atomic>
++#include <thread>
++#include <vector>
++
++#include <QApplication>
++#include <QPointer>
++#include <klocalizedstring.h>
++
++#include <KoColorSpaceRegistry.h>
++#include <KoColorConversionTransformation.h>
++#include <KoCompositeOpRegistry.h>
++
++#include "KisViewManager.h"
++#include "KisContentAwareFill.h"
++#include "kis_image.h"
++#include "kis_node.h"
++#include "kis_paint_device.h"
++#include "kis_selection.h"
++#include "kis_pixel_selection.h"
++#include "kis_painter.h"
++#include "kis_transaction.h"
++#include "kis_processing_applicator.h"
++#include "kis_command_utils.h"
++#include "kis_ps_adjustment_inplace.h"
++
++namespace KisPsContentAwareFillJob {
++
++namespace {
++std::atomic<bool> s_busy {false};
++
++std::vector<quint8> toRgba8(KisPaintDeviceSP device, const QRect &rect)
++{
++    const size_t n = size_t(rect.width()) * rect.height();
++    const KoColorSpace *cs = device->colorSpace();
++    const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
++    std::vector<quint8> pixels(n * 4);
++    if (*cs == *rgba8) {
++        device->readBytes(pixels.data(), rect);
++    } else {
++        std::vector<quint8> raw(n * cs->pixelSize());
++        device->readBytes(raw.data(), rect);
++        cs->convertPixelsTo(raw.data(), pixels.data(), rgba8, quint32(n),
++                            KoColorConversionTransformation::internalRenderingIntent(),
++                            KoColorConversionTransformation::internalConversionFlags());
++    }
++    return pixels;
++}
++
++std::vector<quint8> readMask(KisPaintDeviceSP device, const QRect &rect)
++{
++    const size_t n = size_t(rect.width()) * rect.height();
++    std::vector<quint8> mask(n);
++    const KoColorSpace *cs = device->colorSpace();
++    if (cs->pixelSize() == 1) {
++        device->readBytes(mask.data(), rect);
++    } else {
++        std::vector<quint8> raw(n * cs->pixelSize());
++        device->readBytes(raw.data(), rect);
++        for (size_t i = 0; i < n; i++) mask[i] = cs->opacityU8(raw.data() + i * cs->pixelSize());
++    }
++    return mask;
++}
++} // namespace
++
++bool busy()
++{
++    return s_busy;
++}
++
++bool start(KisViewManager *view, const Request &r, std::function<void(bool)> done)
++{
++    KisImageSP image = r.image;
++    KisNodeSP node = r.node;
++    if (!image || !node || !node->paintDevice() || !r.hole) return false;
++    if (s_busy) return false;
++
++    const QRect bounds = image->bounds();
++    QRect holeRect = r.hole->exactBounds() & bounds;
++    if (r.limit) holeRect &= r.limit->selectedExactRect();
++    if (holeRect.isEmpty()) return false;
++
++    // the area to sample: around the hole
++    const int margin = qMax(64, qMax(holeRect.width(), holeRect.height()));
++    const QRect region = holeRect.adjusted(-margin, -margin, margin, margin) & bounds;
++    const int w = region.width(), h = region.height();
++    const size_t n = size_t(w) * h;
++
++    KisPaintDeviceSP source;
++    switch (r.sample) {
++    case CurrentAndBelow:
++        image->waitForDone();
++        source = psInPlace::renderUpTo(image, node, region, true);
++        break;
++    case AllLayers:
++        image->waitForDone();
++        source = image->projection();
++        break;
++    default:
++        source = node->paintDevice();
++    }
++    std::vector<quint8> pixels = toRgba8(source, region);
++
++    // the hole, grown (no halo of what was there), limited to the selection
++    std::vector<quint8> in = readMask(r.hole, region);
++    if (r.limit) {
++        std::vector<quint8> limit = readMask(r.limit->projection(), region);
++        for (size_t i = 0; i < n; i++) if (!limit[i]) in[i] = 0;
++    }
++    std::vector<quint8> hole(n, 0);
++    const int g = qMax(0, r.grow);
++    bool any = false;
++    for (int y = 0; y < h; y++) {
++        for (int x = 0; x < w; x++) {
++            if (!in[size_t(y) * w + x]) continue;
++            any = true;
++            for (int dy = -g; dy <= g; dy++) for (int dx = -g; dx <= g; dx++) {
++                const int xx = x + dx, yy = y + dy;
++                if (xx >= 0 && yy >= 0 && xx < w && yy < h) hole[size_t(yy) * w + xx] = 1;
++            }
++        }
++    }
++    if (!any) return false;
++
++    // what the result goes in through
++    KisSelectionSP writeThrough = r.writeThrough;
++    if (!writeThrough) {
++        writeThrough = new KisSelection();
++        std::vector<quint8> soft(n);
++        for (size_t i = 0; i < n; i++) soft[i] = hole[i] ? (in[i] ? 255 : 0) : 0;
++        // inside the painted area fully; the grown ring blends from 255 to 64
++        for (int y = 0; y < h; y++) {
++            for (int x = 0; x < w; x++) {
++                const size_t i = size_t(y) * w + x;
++                if (!hole[i] || soft[i]) continue;
++                int best = g + 1;
++                for (int dy = -g; dy <= g; dy++) for (int dx = -g; dx <= g; dx++) {
++                    const int xx = x + dx, yy = y + dy;
++                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
++                    if (in[size_t(yy) * w + xx]) best = qMin(best, qMax(qAbs(dx), qAbs(dy)));
++                }
++                soft[i] = quint8(255 - (best - 1) * 191 / qMax(1, g));
++            }
++        }
++        writeThrough->pixelSelection()->writeBytes(soft.data(), region);
++        writeThrough->updateProjection(region);
++    }
++
++    s_busy = true;
++    if (view) view->showFloatingMessage(i18n("Content-Aware Fill…"), QIcon(), 2000);
++    QApplication::setOverrideCursor(Qt::BusyCursor);
++
++    QPointer<KisViewManager> viewPtr(view);
++    KisNodeWSP weakNode(node);
++    const KUndo2MagicString name = r.name.isEmpty() ? kundo2_i18n("Content-Aware Fill") : r.name;
++    std::thread([viewPtr, weakNode, image, writeThrough, region, pixels = std::move(pixels),
++                 hole = std::move(hole), w, h, name, done] () mutable {
++        const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data());
++        QMetaObject::invokeMethod(qApp, [viewPtr, weakNode, image, writeThrough, region, ok,
++                                         pixels = std::move(pixels), name, done] () {
++            QApplication::restoreOverrideCursor();
++            s_busy = false;
++            KisNodeSP node = weakNode;
++            if (!ok || !node || !node->paintDevice()) {
++                if (viewPtr) {
++                    viewPtr->showFloatingMessage(i18n("Content-Aware Fill: nothing around the area to fill it with"), QIcon());
++                }
++                if (done) done(false);
++                return;
++            }
++            KisPaintDeviceSP device = node->paintDevice();
++            const KoColorSpace *cs = device->colorSpace();
++            const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
++            KisPaintDeviceSP filled = new KisPaintDevice(rgba8);
++            filled->writeBytes(pixels.data(), region);
++            if (!(*cs == *rgba8)) filled->convertTo(cs);
++
++            KisProcessingApplicator applicator(image, node, KisProcessingApplicator::NONE,
++                                               KisImageSignalVector(), name);
++            applicator.applyCommand(new KisCommandUtils::LambdaCommand(
++                [device, filled, writeThrough, region, node] () mutable -> KUndo2Command* {
++                    KisTransaction transaction(device);
++                    KisPainter gc(device);
++                    gc.setSelection(writeThrough);
++                    gc.setCompositeOpId(COMPOSITE_COPY);
++                    gc.bitBlt(region.topLeft(), filled, region);
++                    gc.end();
++                    node->setDirty(region);
++                    return transaction.endAndTake();
++                }), KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++            applicator.end();
++            if (done) done(true);
++        }, Qt::QueuedConnection);
++    }).detach();
++    return true;
++}
++
++} // namespace KisPsContentAwareFillJob
+diff --git a/libs/ui/KisPsContentAwareFillJob.h b/libs/ui/KisPsContentAwareFillJob.h
+new file mode 100644
+index 0000000..0275830
+--- /dev/null
++++ b/libs/ui/KisPsContentAwareFillJob.h
+@@ -0,0 +1,54 @@
++/*
++ *  ps_tools patch (0026): Content-Aware Fill of an area of a paint layer,
++ *  in the background, as one undo step - used by the Content-Aware Fill
++ *  action (selection) and the Spot Healing Brush (painted area).
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_PS_CONTENT_AWARE_FILL_JOB_H
++#define KIS_PS_CONTENT_AWARE_FILL_JOB_H
++
++#include <functional>
++
++#include <kundo2magicstring.h>
++
++#include "kis_types.h"
++#include "kritaui_export.h"
++
++class KisViewManager;
++
++namespace KisPsContentAwareFillJob {
++
++/// where the pixels to fill with come from (like Photoshop's "Sample")
++enum Sample {
++    CurrentLayer = 0,
++    CurrentAndBelow = 1,
++    AllLayers = 2
++};
++
++struct Request {
++    KisImageSP image;
++    KisNodeSP node;                 // an editable paint layer
++    KisPaintDeviceSP hole;          // alpha8 (or any): non-zero = fill
++    int grow = 2;                   // the hole is this much wider
++    KisSelectionSP writeThrough;    // the result goes in through it; none = the (grown) hole
++    KisSelectionSP limit;           // the hole is limited to it (an active selection)
++    Sample sample = CurrentLayer;
++    KUndo2MagicString name;
++};
++
++/// true while a fill runs (one at a time)
++KRITAUI_EXPORT bool busy();
++
++/**
++ * Starts the fill; returns false (nothing started) if another one runs or
++ * the request can't be filled. \p done is called on the GUI thread with
++ * the result (true = applied).
++ */
++KRITAUI_EXPORT bool start(KisViewManager *view, const Request &request,
++                          std::function<void(bool)> done = std::function<void(bool)>());
++
++} // namespace KisPsContentAwareFillJob
++
++#endif // KIS_PS_CONTENT_AWARE_FILL_JOB_H
+diff --git a/libs/ui/kis_selection_manager.cc b/libs/ui/kis_selection_manager.cc
+index af8c43a..cd6b254 100644
+--- a/libs/ui/kis_selection_manager.cc
++++ b/libs/ui/kis_selection_manager.cc
+@@ -16,7 +16,7 @@
+ #include <KoColorSpaceRegistry.h>
+ #include <KoColorConversionTransformation.h>
+ #include <KoCompositeOpRegistry.h>
+-#include "KisContentAwareFill.h"
++#include "KisPsContentAwareFillJob.h"
+ #include "kis_transaction.h"
+ #include "kis_painter.h"
+ #include "kis_processing_applicator.h"
+@@ -563,86 +563,16 @@ void KisSelectionManager::contentAwareFill()
+         m_view->showFloatingMessage(i18n("Content-Aware Fill works on an editable paint layer"), QIcon());
+         return;
+     }
+-    if (m_psFillBusy) return;
+-
+-    const QRect selected = selection->selectedExactRect() & image->bounds();
+-    if (selected.isEmpty()) return;
+-
+-    // the area to sample: around the selection
+-    const int margin = qMax(64, qMax(selected.width(), selected.height()));
+-    const QRect region = selected.adjusted(-margin, -margin, margin, margin) & image->bounds();
+-    const int w = region.width(), h = region.height();
+-    const size_t n = size_t(w) * h;
+-
+-    KisPaintDeviceSP device = node->paintDevice();
+-    const KoColorSpace *cs = device->colorSpace();
+-    const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
+-    std::vector<quint8> raw(n * cs->pixelSize());
+-    device->readBytes(raw.data(), region);
+-    std::vector<quint8> pixels(n * 4);
+-    if (*cs == *rgba8) {
+-        memcpy(pixels.data(), raw.data(), n * 4);
+-    } else {
+-        cs->convertPixelsTo(raw.data(), pixels.data(), rgba8, quint32(n),
+-                            KoColorConversionTransformation::internalRenderingIntent(),
+-                            KoColorConversionTransformation::internalConversionFlags());
+-    }
+-    raw.clear();
+-
+-    // the hole: the selection, 2 px wider (no halo of what was there)
+-    std::vector<quint8> sel(n);
+-    selection->projection()->readBytes(sel.data(), region);
+-    std::vector<quint8> hole(n, 0);
+-    for (int y = 0; y < h; y++) {
+-        for (int x = 0; x < w; x++) {
+-            if (!sel[size_t(y) * w + x]) continue;
+-            for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+-                const int xx = x + dx, yy = y + dy;
+-                if (xx >= 0 && yy >= 0 && xx < w && yy < h) hole[size_t(yy) * w + xx] = 1;
+-            }
+-        }
+-    }
+-
+-    m_psFillBusy = true;
+-    m_view->showFloatingMessage(i18n("Content-Aware Fill…"), QIcon(), 2000);
+-    QApplication::setOverrideCursor(Qt::BusyCursor);
+-
+-    QPointer<KisSelectionManager> self(this);
+-    KisNodeWSP weakNode(node);
+-    std::thread([self, weakNode, image, selection, region, pixels = std::move(pixels), hole = std::move(hole), w, h, cs] () mutable {
+-        const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data());
+-        QMetaObject::invokeMethod(qApp, [self, weakNode, image, selection, region, ok, pixels = std::move(pixels), cs] () {
+-            QApplication::restoreOverrideCursor();
+-            if (!self) return;
+-            self->m_psFillBusy = false;
+-            KisNodeSP node = weakNode;
+-            if (!ok || !node || !node->paintDevice()) {
+-                self->m_view->showFloatingMessage(i18n("Content-Aware Fill: nothing around the selection to fill it with"), QIcon());
+-                return;
+-            }
+-            // the result in the layer's colour space, put in through the
+-            // selection (soft edges blend)
+-            const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
+-            KisPaintDeviceSP filled = new KisPaintDevice(rgba8);
+-            filled->writeBytes(pixels.data(), region);
+-            if (!(*cs == *rgba8)) filled->convertTo(cs);
+-
+-            KisPaintDeviceSP device = node->paintDevice();
+-            KisProcessingApplicator applicator(image, node, KisProcessingApplicator::NONE,
+-                                               KisImageSignalVector(), kundo2_i18n("Content-Aware Fill"));
+-            applicator.applyCommand(new KisCommandUtils::LambdaCommand(
+-                [device, filled, selection, region, node] () mutable -> KUndo2Command* {
+-                    KisTransaction transaction(device);
+-                    KisPainter gc(device);
+-                    gc.setSelection(selection);
+-                    gc.setCompositeOpId(COMPOSITE_COPY);
+-                    gc.bitBlt(region.topLeft(), filled, region);
+-                    node->setDirty(region);
+-                    return transaction.endAndTake();
+-                }), KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
+-            applicator.end();
+-        }, Qt::QueuedConnection);
+-    }).detach();
++    if (KisPsContentAwareFillJob::busy()) return;
++
++    KisPsContentAwareFillJob::Request request;
++    request.image = image;
++    request.node = node;
++    request.hole = selection->projection();
++    request.grow = 2;
++    request.writeThrough = selection;           // soft edges of the selection blend
++    request.name = kundo2_i18n("Content-Aware Fill");
++    KisPsContentAwareFillJob::start(m_view, request);
+ }
+ 
+ void KisSelectionManager::fillForegroundColor()
+diff --git a/libs/ui/kis_selection_manager.h b/libs/ui/kis_selection_manager.h
+index ca43d67..1be0133 100644
+--- a/libs/ui/kis_selection_manager.h
++++ b/libs/ui/kis_selection_manager.h
+@@ -132,7 +132,6 @@ public:
+     bool canReselectDeactivatedSelection();
+ 
+ private:
+-    bool m_psFillBusy {false};      // ps_tools patch (0024)
+     void fill(const KoColor& color, bool fillWithPattern, const QString& transactionText);
+     void updateStatusBar();
+ 
+diff --git a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.cpp b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.cpp
+index cd256ef..60dc370 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.cpp
++++ b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.cpp
+@@ -15,6 +15,7 @@ bool KisDuplicateOptionData::read(const KisPropertiesConfiguration *setting)
+     moveSourcePoint = setting->getBool(DUPLICATE_MOVE_SOURCE_POINT, true);
+     resetSourcePoint = setting->getBool(DUPLICATE_RESET_SOURCE_POINT, false);
+     cloneFromProjection = setting->getBool(DUPLICATE_CLONE_FROM_PROJECTION, false);
++    psCurrentAndBelow = setting->getBool(DUPLICATE_PS_CURRENT_AND_BELOW, false);
+ 
+     return true;
+ }
+@@ -26,4 +27,5 @@ void KisDuplicateOptionData::write(KisPropertiesConfiguration *setting) const
+     setting->setProperty(DUPLICATE_MOVE_SOURCE_POINT, moveSourcePoint);
+     setting->setProperty(DUPLICATE_RESET_SOURCE_POINT, resetSourcePoint);
+     setting->setProperty(DUPLICATE_CLONE_FROM_PROJECTION, cloneFromProjection);
++    setting->setProperty(DUPLICATE_PS_CURRENT_AND_BELOW, psCurrentAndBelow);
+ }
+diff --git a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.h b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.h
+index 0f9a7d7..cf35dcf 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.h
++++ b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionData.h
+@@ -18,6 +18,8 @@ const QString DUPLICATE_CORRECT_PERSPECTIVE = "Duplicateop/CorrectPerspective";
+ const QString DUPLICATE_MOVE_SOURCE_POINT = "Duplicateop/MoveSourcePoint";
+ const QString DUPLICATE_RESET_SOURCE_POINT = "Duplicateop/ResetSourcePoint";
+ const QString DUPLICATE_CLONE_FROM_PROJECTION = "Duplicateop/CloneFromProjection";
++// ps_tools patch (0026): Photoshop's Sample "Current & Below"
++const QString DUPLICATE_PS_CURRENT_AND_BELOW = "Duplicateop/PsCurrentAndBelow";
+ 
+ class KisPropertiesConfiguration;
+ 
+@@ -26,7 +28,8 @@ struct KisDuplicateOptionData : boost::equality_comparable<KisDuplicateOptionDat
+     {
+         return lhs.healing == rhs.healing && lhs.correctPerspective == rhs.correctPerspective
+             && lhs.moveSourcePoint == rhs.moveSourcePoint && lhs.resetSourcePoint == rhs.resetSourcePoint
+-            && lhs.cloneFromProjection == rhs.cloneFromProjection;
++            && lhs.cloneFromProjection == rhs.cloneFromProjection
++            && lhs.psCurrentAndBelow == rhs.psCurrentAndBelow;
+     }
+ 
+     bool read(const KisPropertiesConfiguration *setting);
+@@ -37,6 +40,7 @@ struct KisDuplicateOptionData : boost::equality_comparable<KisDuplicateOptionDat
+     bool moveSourcePoint     {true};
+     bool resetSourcePoint    {false};
+     bool cloneFromProjection {false};
++    bool psCurrentAndBelow {false};
+ };
+ 
+ #endif // __KISDUPLICATEOPTIONDATA_H_
+diff --git a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.cpp b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.cpp
+index 8d7ecdb..ec4dd30 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.cpp
++++ b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.cpp
+@@ -13,5 +13,6 @@ KisDuplicateOptionModel::KisDuplicateOptionModel(lager::cursor<KisDuplicateOptio
+     , LAGER_QT(moveSourcePoint) {optionData[&KisDuplicateOptionData::moveSourcePoint]}
+     , LAGER_QT(resetSourcePoint) {optionData[&KisDuplicateOptionData::resetSourcePoint]}
+     , LAGER_QT(cloneFromProjection) {optionData[&KisDuplicateOptionData::cloneFromProjection]}
++    , LAGER_QT(psCurrentAndBelow) {optionData[&KisDuplicateOptionData::psCurrentAndBelow]}
+ {
+ }
+diff --git a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.h b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.h
+index c619290..a94988e 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.h
++++ b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionModel.h
+@@ -27,6 +27,7 @@ public:
+     LAGER_QT_CURSOR(bool, moveSourcePoint);
+     LAGER_QT_CURSOR(bool, resetSourcePoint);
+     LAGER_QT_CURSOR(bool, cloneFromProjection);
++    LAGER_QT_CURSOR(bool, psCurrentAndBelow);
+ };
+ 
+ #endif // __KISDUPLICATEOPTIONMODEL_H_
+diff --git a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionWidget.cpp b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionWidget.cpp
+index 3dfd4d7..8b13a85 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionWidget.cpp
++++ b/plugins/paintops/defaultpaintops/duplicate/KisDuplicateOptionWidget.cpp
+@@ -49,7 +49,15 @@ KisDuplicateOptionWidget::KisDuplicateOptionWidget(lager::cursor<KisDuplicateOpt
+         connectControl(page->cbSourcePoint, &m_d->model, "moveSourcePoint");
+         connectControl(page->cbResetSourcePoint, &m_d->model, "resetSourcePoint");
+         connectControl(page->chkCloneProjection, &m_d->model, "cloneFromProjection");
++        connectControl(page->chkPsCurrentAndBelow, &m_d->model, "psCurrentAndBelow");
+     }
++    // ps_tools patch (0026): one of the two samples at a time
++    QObject::connect(page->chkPsCurrentAndBelow, &QCheckBox::toggled, page, [page] (bool on) {
++        if (on) page->chkCloneProjection->setChecked(false);
++    });
++    QObject::connect(page->chkCloneProjection, &QCheckBox::toggled, page, [page] (bool on) {
++        if (on) page->chkPsCurrentAndBelow->setChecked(false);
++    });
+ 
+     // This pushes our model into the setting.
+     m_d->model.optionData.bind(std::bind(&KisDuplicateOptionWidget::emitSettingChanged, this));
+diff --git a/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.cpp b/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.cpp
+index 1c87838..cadef71 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.cpp
++++ b/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.cpp
+@@ -47,6 +47,8 @@
+ #include "kis_duplicateop_settings.h"
+ #include "kis_duplicateop_settings_widget.h"
+ #include <KisDuplicateOptionData.h>
++#include <kis_ps_adjustment_inplace.h>
++#include <kis_image.h>
+ 
+ KisDuplicateOp::KisDuplicateOp(const KisPaintOpSettingsSP settings, KisPainter *painter, KisNodeSP node, KisImageSP image)
+     : KisBrushBasedPaintOp(settings, painter)
+@@ -70,6 +72,28 @@ KisDuplicateOp::~KisDuplicateOp()
+ 
+ #define CLAMP(x,l,u) ((x)<(l)?(l):((x)>(u)?(u):(x)))
+ 
++void KisDuplicateOp::psEnsureCached(const QRect &rect)
++{
++    const QRect bounds = m_image->bounds();
++    const QRect r = rect & bounds;
++    if (r.isEmpty()) return;
++
++    // in 128 px cells, so that a stroke renders a few bigger rects
++    const int cell = 128;
++    auto down = [cell] (int v) { return v >= 0 ? v / cell * cell : -((-v + cell - 1) / cell) * cell; };
++    const QPoint tl(down(r.left()), down(r.top()));
++    const QPoint br(down(r.right()) + cell - 1, down(r.bottom()) + cell - 1);
++    const QRect aligned = QRect(tl, br) & bounds;
++
++    const QRegion missing = QRegion(aligned) - m_psCached;
++    if (missing.isEmpty()) return;
++    for (const QRect &part : missing) {
++        KisPaintDeviceSP rendered = psInPlace::renderUpTo(m_image, m_node, part, true);
++        KisPainter::copyAreaOptimized(part.topLeft(), rendered, m_psSource, part);
++    }
++    m_psCached |= aligned;
++}
++
+ KisSpacingInformation KisDuplicateOp::paintAt(const KisPaintInformation& info)
+ {
+     if (!painter()->device()) return KisSpacingInformation(1.0);
+@@ -88,7 +112,18 @@ KisSpacingInformation KisDuplicateOp::paintAt(const KisPaintInformation& info)
+ 
+     KisPaintDeviceSP realSourceDevice;
+ 
+-    if (m_duplicateOptionData.cloneFromProjection && m_image) {
++    const bool psCurrentAndBelow = m_duplicateOptionData.psCurrentAndBelow && m_image && m_node &&
++        m_node->inherits("KisLayer") && m_node->graphListener();
++
++    if (psCurrentAndBelow) {
++        if (!m_psSource) {
++            m_psSource = new KisPaintDevice(m_image->colorSpace());
++            KisNodeSP root = m_image->root();
++            if (root && root->original()) m_psSource->setDefaultPixel(root->original()->defaultPixel());
++        }
++        realSourceDevice = m_psSource;
++    }
++    else if (m_duplicateOptionData.cloneFromProjection && m_image) {
+         realSourceDevice = m_image->projection();
+     }
+     else {
+@@ -141,6 +176,13 @@ KisSpacingInformation KisDuplicateOp::paintAt(const KisPaintInformation& info)
+     qint32 sw = dstRect.width();
+     qint32 sh = dstRect.height();
+ 
++    if (psCurrentAndBelow) {
++        // the destination before it is painted (healing reads it; a later
++        // dab may take it as its source) and the source
++        psEnsureCached(dstRect.adjusted(-1, -1, 1, 1));
++        psEnsureCached(QRect(srcPoint, QSize(sw, sh)));
++    }
++
+     // Perspective correction ?
+ 
+ 
+diff --git a/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.h b/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.h
+index c7653a3..32ad526 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.h
++++ b/plugins/paintops/defaultpaintops/duplicate/kis_duplicateop.h
+@@ -12,6 +12,7 @@
+ #define KIS_DUPLICATEOP_H_
+ 
+ #include "kis_brush_based_paintop.h"
++#include <QRegion>
+ 
+ #include <klocalizedstring.h>
+ 
+@@ -58,6 +59,12 @@ private:
+     KisDuplicateOptionData m_duplicateOptionData;
+     KisDuplicateOpSettingsSP m_settings;
+     KisPaintDeviceSP m_srcdev;
++
++    // ps_tools patch (0026): "Current & Below" - the layers up to the
++    // painted one as they were before the stroke, rendered when first needed
++    void psEnsureCached(const QRect &rect);
++    KisPaintDeviceSP m_psSource;
++    QRegion m_psCached;
+     KisPaintDeviceSP m_target;
+     QPointF m_duplicateStart {QPointF(0.0, 0.0)};
+     bool m_duplicateStartIsSet {false};
+diff --git a/plugins/paintops/defaultpaintops/duplicate/wdgduplicateop.ui b/plugins/paintops/defaultpaintops/duplicate/wdgduplicateop.ui
+index e7ca0da..444d8a9 100644
+--- a/plugins/paintops/defaultpaintops/duplicate/wdgduplicateop.ui
++++ b/plugins/paintops/defaultpaintops/duplicate/wdgduplicateop.ui
+@@ -75,6 +75,16 @@
+          </property>
+         </widget>
+        </item>
++       <item>
++        <widget class="QCheckBox" name="chkPsCurrentAndBelow">
++         <property name="toolTip">
++          <string>When checked, clone and heal from the active layer and the visible layers below it (like Photoshop's Sample: Current &amp; Below). Works on an empty layer too.</string>
++         </property>
++         <property name="text">
++          <string>Clone From Current &amp;&amp; Below</string>
++         </property>
++        </widget>
++       </item>
+        <item>
+         <spacer name="verticalSpacer_2">
+          <property name="orientation">
+diff --git a/plugins/tools/tool_smart_patch/CMakeLists.txt b/plugins/tools/tool_smart_patch/CMakeLists.txt
+index a2175b8..d20cd84 100644
+--- a/plugins/tools/tool_smart_patch/CMakeLists.txt
++++ b/plugins/tools/tool_smart_patch/CMakeLists.txt
+@@ -3,8 +3,11 @@ set(kritatoolSmartPatch_SOURCES
+     kis_tool_smart_patch.cpp
+     kis_tool_smart_patch_options_widget.cpp
+     kis_inpaint.cpp
++    KisToolSpotHealing.cpp
+     )
+ 
++qt_add_resources(kritatoolSmartPatch_SOURCES spothealing.qrc)
++
+ ki18n_wrap_ui(kritatoolSmartPatch_SOURCES kis_tool_smart_patch_options_widget.ui)
+ 
+ kis_add_library(kritatoolSmartPatch MODULE ${kritatoolSmartPatch_SOURCES})
+diff --git a/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp b/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp
+new file mode 100644
+index 0000000..280e5d4
+--- /dev/null
++++ b/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp
+@@ -0,0 +1,243 @@
++/*
++ *  ps_tools patch (0026): see KisToolSpotHealing.h
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisToolSpotHealing.h"
++
++#include <QComboBox>
++#include <QFormLayout>
++#include <QLabel>
++#include <QPainter>
++#include <QVBoxLayout>
++
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <KoColor.h>
++#include <KoColorSpaceRegistry.h>
++#include <KoPointerEvent.h>
++#include <KoViewConverter.h>
++
++#include "KisViewManager.h"
++#include "kis_canvas2.h"
++#include "kis_cursor.h"
++#include "kis_image.h"
++#include "kis_painter.h"
++#include "kis_paint_device.h"
++#include "kis_paintop_preset.h"
++#include "kis_paintop_settings.h"
++#include "kis_algebra_2d.h"
++#include "kis_coordinates_converter.h"
++#include "kis_resources_snapshot.h"
++#include "kis_selection.h"
++#include "KisPsContentAwareFillJob.h"
++
++KisToolSpotHealing::KisToolSpotHealing(KoCanvasBase *canvas)
++    : KisToolPaint(canvas, KisCursor::blankCursor())
++{
++    setSupportOutline(true);
++    setObjectName("tool_SpotHealing");
++    m_mask = new KisPaintDevice(KoColorSpaceRegistry::instance()->alpha8());
++    m_sample = KSharedConfig::openConfig()->group("KritaPS").readEntry("spotHealingSample", 1);
++}
++
++KisToolSpotHealing::~KisToolSpotHealing()
++{
++}
++
++void KisToolSpotHealing::activatePrimaryAction()
++{
++    setOutlineVisible(true);
++    KisToolPaint::activatePrimaryAction();
++}
++
++void KisToolSpotHealing::deactivatePrimaryAction()
++{
++    setOutlineVisible(false);
++    KisToolPaint::deactivatePrimaryAction();
++}
++
++QPainterPath KisToolSpotHealing::outlineAt(const QPointF &imagePos) const
++{
++    QPainterPath outline;
++    outline.addEllipse(imagePos, 0.5 * m_diameter, 0.5 * m_diameter);
++    return outline;
++}
++
++void KisToolSpotHealing::addDab(const QPointF &documentPos)
++{
++    const QPointF pos = currentImage()->documentToPixel(documentPos);
++    KisPainter gc(m_mask);
++    gc.setPaintColor(KoColor(Qt::white, m_mask->colorSpace()));
++    gc.setFillStyle(KisPainter::FillStyleForegroundColor);
++    gc.setAntiAliasPolygonFill(true);
++
++    // dabs along the way, a quarter of the diameter apart
++    QPointF from = m_hasLast ? m_lastPos : pos;
++    const qreal step = qMax<qreal>(1.0, 0.25 * m_diameter);
++    const qreal length = QLineF(from, pos).length();
++    const int steps = qMax(1, int(std::ceil(length / step)));
++    QRectF dirty;
++    for (int i = 1; i <= steps || (!m_hasLast && i == 1); i++) {
++        const QPointF p = m_hasLast ? from + (pos - from) * (qreal(i) / steps) : pos;
++        const QPainterPath dab = outlineAt(p);
++        gc.fillPainterPath(dab);
++        dirty |= dab.boundingRect();
++        if (!m_hasLast) break;
++    }
++    gc.end();
++    m_lastPos = pos;
++    m_hasLast = true;
++    canvas()->updateCanvas(currentImage()->pixelToDocument(dirty.adjusted(-2, -2, 2, 2)));
++}
++
++void KisToolSpotHealing::beginPrimaryAction(KoPointerEvent *event)
++{
++    KisNodeSP node = currentNode();
++    if (!node || !node->inherits("KisPaintLayer") || nodePaintAbility() != NodePaintAbility::PAINT) {
++        KisCanvas2 *kiscanvas = static_cast<KisCanvas2*>(canvas());
++        kiscanvas->viewManager()->showFloatingMessage(
++            i18n("Select a paint layer to use the Spot Healing Brush"), QIcon(), 2000,
++            KisFloatingMessage::Medium, Qt::AlignCenter);
++        event->ignore();
++        return;
++    }
++    if (KisPsContentAwareFillJob::busy()) {
++        event->ignore();
++        return;
++    }
++    m_mask->clear();
++    m_hasLast = false;
++    addDab(event->point);
++    setMode(KisTool::PAINT_MODE);
++    KisToolPaint::beginPrimaryAction(event);
++}
++
++void KisToolSpotHealing::continuePrimaryAction(KoPointerEvent *event)
++{
++    CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
++    addDab(event->point);
++    KisToolPaint::continuePrimaryAction(event);
++}
++
++void KisToolSpotHealing::endPrimaryAction(KoPointerEvent *event)
++{
++    CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
++    addDab(event->point);
++    KisToolPaint::endPrimaryAction(event);
++    setMode(KisTool::HOVER_MODE);
++    finish();
++}
++
++void KisToolSpotHealing::finish()
++{
++    KisCanvas2 *kiscanvas = dynamic_cast<KisCanvas2*>(canvas());
++    KisNodeSP node = currentNode();
++    if (!kiscanvas || !node) return;
++
++    KisResourcesSnapshotSP resources =
++        new KisResourcesSnapshot(image(), node, canvas()->resourceManager());
++
++    KisPsContentAwareFillJob::Request request;
++    request.image = image();
++    request.node = node;
++    request.hole = m_mask;
++    request.grow = 2;
++    request.limit = resources->activeSelection();
++    request.sample = KisPsContentAwareFillJob::Sample(m_sample);
++    request.name = kundo2_i18n("Spot Healing Brush");
++
++    // the painted area stays on screen until the result is in
++    KisPaintDeviceSP mask = m_mask;
++    QPointer<KisToolSpotHealing> self(this);
++    const QRectF shown = image()->pixelToDocument(m_mask->exactBounds()).adjusted(-2, -2, 2, 2);
++    auto clear = [self, mask, shown] (bool) mutable {
++        mask->clear();
++        if (self && self->canvas()) self->canvas()->updateCanvas(shown);
++    };
++    if (!KisPsContentAwareFillJob::start(kiscanvas->viewManager(), request, clear)) {
++        clear(false);
++    }
++}
++
++void KisToolSpotHealing::requestUpdateOutline(const QPointF &outlineDocPoint, const KoPointerEvent *event)
++{
++    Q_UNUSED(event);
++    if (currentPaintOpPreset() && currentPaintOpPreset()->settings()) {
++        m_diameter = qMax<qreal>(1.0, currentPaintOpPreset()->settings()->paintOpSize());
++    }
++    KisCanvas2 *canvas2 = dynamic_cast<KisCanvas2*>(canvas());
++    if (!canvas2 || !currentImage()) return;
++    const KisCoordinatesConverter *converter = canvas2->coordinatesConverter();
++    const QPointF imagePos = currentImage()->documentToPixel(outlineDocPoint);
++    m_outline = outlineAt(KisAlgebra2D::alignForZoom(imagePos, converter->effectivePhysicalZoom()));
++
++    QRectF outlineDocRect = currentImage()->pixelToDocument(m_outline.boundingRect());
++    qreal zoomX, zoomY;
++    canvas()->viewConverter()->zoom(&zoomX, &zoomY);
++    if (!outlineDocRect.isEmpty()) {
++        outlineDocRect.adjust(-2.0 / zoomX, -2.0 / zoomY, 2.0 / zoomX, 2.0 / zoomY);
++    }
++    if (!m_oldOutlineRect.isEmpty()) canvas()->updateCanvas(m_oldOutlineRect);
++    if (!outlineDocRect.isEmpty()) canvas()->updateCanvas(outlineDocRect);
++    m_oldOutlineRect = outlineDocRect;
++}
++
++void KisToolSpotHealing::paint(QPainter &painter, const KoViewConverter &converter)
++{
++    Q_UNUSED(converter);
++
++    // the painted area: dark and see-through, like in Photoshop
++    const QRect bounds = m_mask->exactBounds();
++    if (!bounds.isEmpty()) {
++        QImage alpha = m_mask->convertToQImage(0, bounds.x(), bounds.y(), bounds.width(), bounds.height());
++        QImage shown(alpha.size(), QImage::Format_ARGB32_Premultiplied);
++        shown.fill(Qt::transparent);
++        for (int y = 0; y < alpha.height(); y++) {
++            const QRgb *src = reinterpret_cast<const QRgb*>(alpha.constScanLine(y));
++            QRgb *dst = reinterpret_cast<QRgb*>(shown.scanLine(y));
++            for (int x = 0; x < alpha.width(); x++) {
++                const int a = qGray(src[x]) * 150 / 255;
++                dst[x] = qRgba(0, 0, 0, a);
++            }
++        }
++        painter.save();
++        painter.drawImage(pixelToView(QRectF(bounds)), shown);
++        painter.restore();
++    }
++
++    painter.save();
++    paintToolOutline(&painter, pixelToView(m_outline));
++    painter.restore();
++}
++
++QWidget *KisToolSpotHealing::createOptionWidget()
++{
++    QWidget *widget = new QWidget();
++    widget->setObjectName(toolId() + " option widget");
++    QFormLayout *layout = new QFormLayout(widget);
++    layout->setContentsMargins(0, 0, 0, 0);
++
++    QComboBox *sample = new QComboBox(widget);
++    sample->setObjectName("psSpotHealingSample");
++    sample->addItem(i18n("Current Layer"));
++    sample->addItem(i18n("Current & Below"));
++    sample->addItem(i18n("All Layers"));
++    sample->setCurrentIndex(qBound(0, m_sample, 2));
++    sample->setToolTip(i18n("Which layers the spot is filled from. With \"Current & Below\" or \"All Layers\" you can heal on an empty layer."));
++    connect(sample, SIGNAL(currentIndexChanged(int)), this, SLOT(slotSampleChanged(int)));
++    layout->addRow(i18n("Sample:"), sample);
++    m_sampleBox = sample;
++
++    QLabel *hint = new QLabel(i18n("Paint over a spot; it is filled from its surroundings when you release. Brush size sets the size."), widget);
++    hint->setWordWrap(true);
++    layout->addRow(hint);
++    return widget;
++}
++
++void KisToolSpotHealing::slotSampleChanged(int index)
++{
++    m_sample = qBound(0, index, 2);
++    KSharedConfig::openConfig()->group("KritaPS").writeEntry("spotHealingSample", m_sample);
++}
+diff --git a/plugins/tools/tool_smart_patch/KisToolSpotHealing.h b/plugins/tools/tool_smart_patch/KisToolSpotHealing.h
+new file mode 100644
+index 0000000..5dbb28b
+--- /dev/null
++++ b/plugins/tools/tool_smart_patch/KisToolSpotHealing.h
+@@ -0,0 +1,82 @@
++/*
++ *  ps_tools patch (0026): Spot Healing Brush - paint over a spot, it is
++ *  filled from its surroundings when the mouse is released (like
++ *  Photoshop's Spot Healing Brush, "Content-Aware").
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_TOOL_SPOT_HEALING_H
++#define KIS_TOOL_SPOT_HEALING_H
++
++#include "kis_tool_paint.h"
++#include "KisToolPaintFactoryBase.h"
++
++#include <QPainterPath>
++#include <QPointer>
++#include <QRectF>
++
++#include <flake/kis_node_shape.h>
++#include <kis_icon.h>
++#include <klocalizedstring.h>
++
++class QComboBox;
++class KoCanvasBase;
++
++class KisToolSpotHealing : public KisToolPaint
++{
++    Q_OBJECT
++public:
++    KisToolSpotHealing(KoCanvasBase *canvas);
++    ~KisToolSpotHealing() override;
++
++    QWidget *createOptionWidget() override;
++
++    void activatePrimaryAction() override;
++    void deactivatePrimaryAction() override;
++
++    void beginPrimaryAction(KoPointerEvent *event) override;
++    void continuePrimaryAction(KoPointerEvent *event) override;
++    void endPrimaryAction(KoPointerEvent *event) override;
++    void paint(QPainter &painter, const KoViewConverter &converter) override;
++    int flags() const override { return KisTool::FLAG_USES_CUSTOM_SIZE | KisTool::FLAG_USES_CUSTOM_PRESET; }
++
++private Q_SLOTS:
++    void slotSampleChanged(int index);
++
++private:
++    void requestUpdateOutline(const QPointF &outlineDocPoint, const KoPointerEvent *event) override;
++    QPainterPath outlineAt(const QPointF &imagePos) const;
++    void addDab(const QPointF &documentPos);
++    void finish();
++
++    KisPaintDeviceSP m_mask;
++    qreal m_diameter {20.0};
++    QPainterPath m_outline;
++    QRectF m_oldOutlineRect;
++    QPointF m_lastPos;
++    bool m_hasLast {false};
++    int m_sample {1};
++    QPointer<QComboBox> m_sampleBox;
++};
++
++class KisToolSpotHealingFactory : public KisToolPaintFactoryBase
++{
++public:
++    KisToolSpotHealingFactory()
++        : KisToolPaintFactoryBase("KritaShape/KisToolSpotHealing")
++    {
++        setToolTip(i18n("Spot Healing Brush"));
++        setSection(ToolBoxSection::Fill);
++        setIconName(koIconNameCStr("tool_spot_healing"));
++        setPriority(3);
++        setActivationShapeId(KRITA_TOOL_ACTIVATION_ID);
++    }
++
++    KoToolBase *createTool(KoCanvasBase *canvas) override
++    {
++        return new KisToolSpotHealing(canvas);
++    }
++};
++
++#endif // KIS_TOOL_SPOT_HEALING_H
+diff --git a/plugins/tools/tool_smart_patch/dark_tool_spot_healing.svg b/plugins/tools/tool_smart_patch/dark_tool_spot_healing.svg
+new file mode 100644
+index 0000000..8e48f67
+--- /dev/null
++++ b/plugins/tools/tool_smart_patch/dark_tool_spot_healing.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g transform="rotate(-45 8 8)"><rect x="1" y="5" width="14" height="6" rx="3" style="fill:none;stroke:#373737;stroke-width:1.2"/><rect x="5.5" y="5" width="5" height="6" style="fill:#373737"/></g><circle cx="12.5" cy="12.5" r="1" style="fill:#373737"/><circle cx="14.5" cy="10" r=".7" style="fill:#373737"/></svg>
+diff --git a/plugins/tools/tool_smart_patch/light_tool_spot_healing.svg b/plugins/tools/tool_smart_patch/light_tool_spot_healing.svg
+new file mode 100644
+index 0000000..b06f509
+--- /dev/null
++++ b/plugins/tools/tool_smart_patch/light_tool_spot_healing.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g transform="rotate(-45 8 8)"><rect x="1" y="5" width="14" height="6" rx="3" style="fill:none;stroke:#d2d2d2;stroke-width:1.2"/><rect x="5.5" y="5" width="5" height="6" style="fill:#dadada"/></g><circle cx="12.5" cy="12.5" r="1" style="fill:#dadada"/><circle cx="14.5" cy="10" r=".7" style="fill:#dadada"/></svg>
+diff --git a/plugins/tools/tool_smart_patch/spothealing.qrc b/plugins/tools/tool_smart_patch/spothealing.qrc
+new file mode 100644
+index 0000000..72590f6
+--- /dev/null
++++ b/plugins/tools/tool_smart_patch/spothealing.qrc
+@@ -0,0 +1,10 @@
++<!--
++  SPDX-FileCopyrightText: none
++  SPDX-License-Identifier: CC0-1.0
++-->
++<RCC>
++    <qresource prefix="/">
++        <file>dark_tool_spot_healing.svg</file>
++        <file>light_tool_spot_healing.svg</file>
++    </qresource>
++</RCC>
+diff --git a/plugins/tools/tool_smart_patch/tool_smartpatch.cpp b/plugins/tools/tool_smart_patch/tool_smartpatch.cpp
+index 5d4fb51..5c356ef 100644
+--- a/plugins/tools/tool_smart_patch/tool_smartpatch.cpp
++++ b/plugins/tools/tool_smart_patch/tool_smartpatch.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "kis_paint_device.h"
+ #include "kis_tool_smart_patch.h"
++#include "KisToolSpotHealing.h"
+ 
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(DefaultToolsFactory, "kritatoolsmartpatch.json", registerPlugin<ToolSmartPatch>();)
+@@ -23,6 +24,7 @@ ToolSmartPatch::ToolSmartPatch(QObject *parent, const QVariantList &)
+     : QObject(parent)
+ {
+     KoToolRegistry::instance()->add(new KisToolSmartPatchFactory());
++    KoToolRegistry::instance()->add(new KisToolSpotHealingFactory());   // ps_tools patch (0026)
+ }
+ 
+ ToolSmartPatch::~ToolSmartPatch()

@@ -1,0 +1,402 @@
+diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
+index 1b1456b..f4999df 100644
+--- a/libs/libkis/Node.cpp
++++ b/libs/libkis/Node.cpp
+@@ -39,6 +39,8 @@
+ #include <commands/kis_image_layer_remove_command.h>
+ #include <commands_new/kis_set_layer_style_command.h>
+ #include <kis_processing_applicator.h>
++#include <kis_command_utils.h>
++#include <kis_pixel_selection.h>
+ #include <kis_asl_layer_style_serializer.h>
+ 
+ #include <kis_raster_keyframe_channel.h>
+@@ -285,6 +287,42 @@ bool Node::addChildNode(Node *child, Node *above)
+     return true;
+ }
+ 
++Node *Node::psAddChildNodeWithMask(Node *child, Node *above, const QString &maskName,
++                                   QByteArray maskPixels, int x, int y, int w, int h,
++                                   const QString &undoName, const QString &blendingMode)
++{
++    // ps_tools patch (0021)
++    if (!d->node || !d->image || !child) return 0;
++    KisLayerSP layer = qobject_cast<KisLayer*>(child->node().data());
++    if (!layer || layer->parent()) return 0;
++
++    if (!blendingMode.isEmpty()) layer->setCompositeOpId(blendingMode);   // not in the image yet
++
++    KisTransparencyMaskSP mask = new KisTransparencyMask(d->image, maskName);
++    mask->initSelection(layer);         // white, no pixels stored
++    if (w > 0 && h > 0) {
++        if (maskPixels.size() < w * h) return 0;
++        KisPixelSelectionSP ps = mask->selection()->pixelSelection();
++        ps->setDefaultPixel(KoColor::createTransparent(ps->colorSpace()));
++        ps->clear();
++        ps->writeBytes(reinterpret_cast<const quint8*>(maskPixels.constData()), x, y, w, h);
++    }
++
++    KisCommandUtils::CompositeCommand *cmd = new KisCommandUtils::CompositeCommand();
++    cmd->setText(undoName.isEmpty() ? kundo2_i18n("New Adjustment Layer") : kundo2_noi18n(undoName));
++    if (above && above->node()) {
++        cmd->addCommand(new KisImageLayerAddCommand(d->image, layer, d->node, above->node()));
++    } else {
++        cmd->addCommand(new KisImageLayerAddCommand(d->image, layer, d->node, d->node->childCount()));
++    }
++    cmd->addCommand(new KisImageLayerAddCommand(d->image, mask, layer, 0u));
++
++    KisProcessingApplicator::runSingleCommandStroke(d->image, cmd);
++    d->image->waitForDone();
++
++    return Node::createNode(d->image, mask);
++}
++
+ bool Node::removeChildNode(Node *child)
+ {
+     if (!d->node) return false;
+diff --git a/libs/libkis/Node.h b/libs/libkis/Node.h
+index 5fbb7c1..5b28537 100644
+--- a/libs/libkis/Node.h
++++ b/libs/libkis/Node.h
+@@ -98,6 +98,22 @@ public Q_SLOTS:
+      */
+     bool addChildNode(Node *child, Node *above);
+ 
++    /**
++     * @brief psAddChildNodeWithMask (Krita PS) adds \p child above \p above
++     * like addChildNode() together with a layer mask (a transparency mask
++     * named \p maskName), in one undo step - like a new adjustment layer in
++     * Photoshop. The mask is white (hides nothing, stores no pixels) unless
++     * \p maskPixels holds w * h bytes of gray (0 = hidden) for the rectangle
++     * x, y, w, h; outside it the mask is black then. \p undoName is the
++     * name of the step ("New Adjustment Layer" if empty); \p blendingMode,
++     * if given, is set on \p child in the same step.
++     * @return the mask, or 0 if adding failed
++     */
++    Node *psAddChildNodeWithMask(Node *child, Node *above, const QString &maskName,
++                                 QByteArray maskPixels = QByteArray(), int x = 0, int y = 0,
++                                 int w = 0, int h = 0, const QString &undoName = QString(),
++                                 const QString &blendingMode = QString());
++
+     /**
+      * @brief removeChildNode removes the given node from the list of children.
+      * @param child the node to be removed
+diff --git a/libs/psd/psd_layer_record.cpp b/libs/psd/psd_layer_record.cpp
+index 885e001..956b902 100644
+--- a/libs/psd/psd_layer_record.cpp
++++ b/libs/psd/psd_layer_record.cpp
+@@ -6,6 +6,8 @@
+  */
+ #include "psd_layer_record.h"
+ 
++#include <KoProperties.h>
++
+ #include <QtEndian>
+ 
+ #include <KoColor.h>
+@@ -325,7 +327,9 @@ bool PSDLayerRecord::readImpl(QIODevice &io)
+             layerMask.positionedRelativeToLayer = (flags & 1) != 0;
+             layerMask.disabled = (flags & 2) != 0;
+             layerMask.invertLayerMaskWhenBlending = (flags & 4) != 0;
+-            const bool hasMaskParameters = (flags & 8) != 0;
++            // ps_tools patch (0021): bit 4 says that mask parameters follow
++            // (bit 3 is "the mask came from rendering other data")
++            const bool hasMaskParameters = (flags & 16) != 0;
+ 
+             dbgFile << "\tLayer mask info (original): position relative" << layerMask.positionedRelativeToLayer
+                     << ", disabled" << layerMask.disabled << ", invert" << layerMask.invertLayerMaskWhenBlending
+@@ -355,39 +359,35 @@ bool PSDLayerRecord::readImpl(QIODevice &io)
+                             << remainingBlockLength;
+ 
+                     if (flags & 1) {
+-                        quint8 dummy = 0;
+-                        if (!psdread<byteOrder>(io, dummy)) {
++                        if (!psdread<byteOrder>(io, layerMask.userMaskDensity)) {
+                             error = "could not read user mask density";
+                             return false;
+                         }
+-                        remainingBlockLength -= sizeof(dummy);
++                        remainingBlockLength -= sizeof(layerMask.userMaskDensity);
+                     }
+ 
+                     if (flags & 2) {
+-                        double dummy = 0;
+-                        if (!psdread<byteOrder>(io, dummy)) {
++                        if (!psdread<byteOrder>(io, layerMask.userMaskFeather)) {
+                             error = "could not read user mask feather";
+                             return false;
+                         }
+-                        remainingBlockLength -= sizeof(dummy);
++                        remainingBlockLength -= sizeof(layerMask.userMaskFeather);
+                     }
+ 
+                     if (flags & 4) {
+-                        quint8 dummy = 0;
+-                        if (!psdread<byteOrder>(io, dummy)) {
++                        if (!psdread<byteOrder>(io, layerMask.vectorMaskDensity)) {
+                             error = "could not read vector mask density";
+                             return false;
+                         }
+-                        remainingBlockLength -= sizeof(dummy);
++                        remainingBlockLength -= sizeof(layerMask.vectorMaskDensity);
+                     }
+ 
+                     if (flags & 8) {
+-                        double dummy = 0;
+-                        if (!psdread<byteOrder>(io, dummy)) {
++                        if (!psdread<byteOrder>(io, layerMask.vectorMaskFeather)) {
+                             error = "could not read vector mask feather";
+                             return false;
+                         }
+-                        remainingBlockLength -= sizeof(dummy);
++                        remainingBlockLength -= sizeof(layerMask.vectorMaskFeather);
+                     }
+                 }
+ 
+@@ -400,7 +400,7 @@ bool PSDLayerRecord::readImpl(QIODevice &io)
+                     layerMask.positionedRelativeToLayer = (flags & 1) != 0;
+                     layerMask.disabled = (flags & 2) != 0;
+                     layerMask.invertLayerMaskWhenBlending = (flags & 4) != 0;
+-                    const bool hasMaskParameters = (flags & 8) != 0;
++                    const bool hasMaskParameters = (flags & 16) != 0;
+ 
+                     dbgFile << "\t\tLayer mask info (real): position relative" << layerMask.positionedRelativeToLayer
+                             << ", disabled" << layerMask.disabled << ", invert" << layerMask.invertLayerMaskWhenBlending
+@@ -623,31 +623,67 @@ void PSDLayerRecord::writeImpl(QIODevice &io,
+             KisAslWriterUtils::OffsetStreamPusher<quint32, byteOrder> extraDataSizeTag(io);
+ 
+             if (m_onlyTransparencyMask) {
++                /**
++                 * ps_tools patch (0021): a disabled mask (hidden) and the mask
++                 * Density / Feather (node properties, see kis_mask.cc) are
++                 * written like Photoshop: flags bit 1, mask parameters (flags
++                 * bit 4) followed by the "real" mask record
++                 */
++                // (a fill layer writes its own selection as the mask: not a mask node)
++                const bool isMaskNode = m_onlyTransparencyMask->inherits("KisMask");
++                const int densityPercent = !isMaskNode ? 100 : qBound(0, m_onlyTransparencyMask->nodeProperties()
++                                                  .intProperty(QStringLiteral("ps-mask-density"), 100), 100);
++                const double feather = !isMaskNode ? 0.0 : qBound(0.0, m_onlyTransparencyMask->nodeProperties()
++                                              .doubleProperty(QStringLiteral("ps-mask-feather"), 0.0), 1000.0);
++                const bool hasDensity = densityPercent < 100;
++                const bool hasFeather = feather > 0.0;
++                const bool hasParameters = hasDensity || hasFeather;
++
+                 {
+-                    const quint32 layerMaskDataSize = 20; // support simple case only
++                    const quint32 layerMaskDataSize = !hasParameters ? 20
++                        : 18 + 1 + (hasDensity ? 1 : 0) + (hasFeather ? 8 : 0) + 18;
+                     SAFE_WRITE_EX(byteOrder, io, layerMaskDataSize);
+                 }
+ 
+                 KisAslWriterUtils::writeRect<byteOrder>(m_onlyTransparencyMaskRect, io);
+ 
+-                {
+-                    // NOTE: in PSD the default color of the mask is stored in 1 byte value!
+-                    //       Even when the mask is actually 16/32 bit! I have no idea how it is
+-                    //       actually treated in this case.
+-                    KIS_ASSERT_RECOVER_NOOP(m_onlyTransparencyMask->paintDevice()->pixelSize() == 1);
+-                    const quint8 defaultPixel = *m_onlyTransparencyMask->paintDevice()->defaultPixel().data();
+-                    SAFE_WRITE_EX(byteOrder, io, defaultPixel);
+-                }
++                // NOTE: in PSD the default color of the mask is stored in 1 byte value!
++                //       Even when the mask is actually 16/32 bit! I have no idea how it is
++                //       actually treated in this case.
++                KIS_ASSERT_RECOVER_NOOP(m_onlyTransparencyMask->paintDevice()->pixelSize() == 1);
++                const quint8 defaultPixel = *m_onlyTransparencyMask->paintDevice()->defaultPixel().data();
++                SAFE_WRITE_EX(byteOrder, io, defaultPixel);
+ 
+-                {
+-                    quint8 maskFlags = 0; // nothing serious
+-                    if (!vectorMask.path.subPaths.isEmpty()) {
+-                        maskFlags |= 8; // bit 3 = indicates that the user mask actually came from rendering other data
+-                    }
+-                    SAFE_WRITE_EX(byteOrder, io, maskFlags);
++                quint8 maskFlags = 0;
++                if (isMaskNode && !m_onlyTransparencyMask->visible()) {
++                    maskFlags |= 2; // bit 1 = layer mask disabled
++                }
++                if (!vectorMask.path.subPaths.isEmpty()) {
++                    maskFlags |= 8; // bit 3 = indicates that the user mask actually came from rendering other data
++                }
++                if (hasParameters) {
++                    maskFlags |= 16; // bit 4 = the user and/or vector masks have parameters applied to them
++                }
++                SAFE_WRITE_EX(byteOrder, io, maskFlags);
+ 
++                if (!hasParameters) {
+                     const quint16 padding = 0; // 2-byte padding
+                     SAFE_WRITE_EX(byteOrder, io, padding);
++                } else {
++                    const quint8 parameterFlags = (hasDensity ? 1 : 0) | (hasFeather ? 2 : 0);
++                    SAFE_WRITE_EX(byteOrder, io, parameterFlags);
++                    if (hasDensity) {
++                        const quint8 density = quint8(qRound(densityPercent * 255 / 100.0));
++                        SAFE_WRITE_EX(byteOrder, io, density);
++                    }
++                    if (hasFeather) {
++                        SAFE_WRITE_EX(byteOrder, io, feather);
++                    }
++                    // the "real" mask record: the same mask
++                    const quint8 realFlags = maskFlags & ~quint8(16);
++                    SAFE_WRITE_EX(byteOrder, io, realFlags);
++                    SAFE_WRITE_EX(byteOrder, io, defaultPixel);
++                    KisAslWriterUtils::writeRect<byteOrder>(m_onlyTransparencyMaskRect, io);
+                 }
+             } else {
+                 const quint32 nullLayerMaskDataSize = 0;
+diff --git a/libs/psd/psd_layer_record.h b/libs/psd/psd_layer_record.h
+index 37d3f2a..8e2a256 100644
+--- a/libs/psd/psd_layer_record.h
++++ b/libs/psd/psd_layer_record.h
+@@ -150,9 +150,11 @@ public:
+         bool positionedRelativeToLayer {false};
+         bool disabled {false};
+         bool invertLayerMaskWhenBlending {false};
+-        quint8 userMaskDensity {0};
++        // ps_tools patch (0021): read from / written to the mask parameters
++        // (255 = full density, Photoshop's default)
++        quint8 userMaskDensity {255};
+         double userMaskFeather {0.0};
+-        quint8 vectorMaskDensity {0};
++        quint8 vectorMaskDensity {255};
+         double vectorMaskFeather {0.0};
+     };
+ 
+diff --git a/libs/psd/psd_layer_section.cpp b/libs/psd/psd_layer_section.cpp
+index e0232d4..2c65bab 100644
+--- a/libs/psd/psd_layer_section.cpp
++++ b/libs/psd/psd_layer_section.cpp
+@@ -580,6 +580,14 @@ KisNodeSP findOnlyTransparencyMask(KisNodeSP node, FlattenedNode::Type type)
+     KisLayer *layer = qobject_cast<KisLayer *>(node.data());
+     QList<KisEffectMaskSP> masks = layer->effectMasks();
+ 
++    // ps_tools patch (0021): a disabled (hidden) layer mask is still the
++    // layer's mask, written as disabled (see PSDLayerRecord::writeImpl)
++    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
++        if (!child->visible() && child->inherits("KisTransparencyMask")) {
++            masks.append(KisEffectMaskSP(qobject_cast<KisEffectMask*>(child.data())));
++        }
++    }
++
+     // ps_tools patch: a Blend If mask holds settings, not a mask
+     for (int i = masks.size() - 1; i >= 0; i--) {
+         if (psBlendIf::isSettingsMask(masks[i].data())) masks.removeAt(i);
+diff --git a/libs/ui/opengl/KisGpuAdjustmentPreview.cpp b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
+index bc7a8e6..d0b878e 100644
+--- a/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
++++ b/libs/ui/opengl/KisGpuAdjustmentPreview.cpp
+@@ -28,6 +28,9 @@
+ #include "kis_node.h"
+ #include "kis_adjustment_layer.h"
+ #include "kis_mask.h"
++#include "kis_ps_blend_if.h"
++#include "kis_selection.h"
++#include "kis_pixel_selection.h"
+ #include "kis_selection.h"
+ #include "kis_pixel_selection.h"
+ #include "kis_paint_device.h"
+@@ -178,7 +181,11 @@ bool KisGpuAdjustmentPreview::nodeIsEligible(KisImageSP image, KisNodeSP node, Q
+     }
+     if (layer->alphaChannelDisabled()) return no(QStringLiteral("clipped"));       // clipped (Krita PS)
+     if (layer->layerStyle() && layer->layerStyle()->isEnabled()) return no(QStringLiteral("layer style"));
+-    if (node->childCount() > 0) return no(QStringLiteral("has masks"));             // masks, Blend If
++    // ps_tools patch (0021): Blend If is a property of the layer (0020)
++    {
++        psBlendIf::Settings blendIf;
++        if (psBlendIf::findSettings(node.data(), blendIf)) return no(QStringLiteral("Blend If"));
++    }
+ 
+     if (image->colorSpace()->colorModelId() != RGBAColorModelID) return no(QStringLiteral("not RGB"));
+ 
+@@ -203,9 +210,8 @@ bool KisGpuAdjustmentPreview::nodeIsEligible(KisImageSP image, KisNodeSP node, Q
+         return no(QStringLiteral("hard steps: ") + config->name());
+     }
+ 
+-    KisSelectionSP selection = layer->internalSelection();
+-    if (selection) {
+-        KisPixelSelectionSP ps = selection->pixelSelection();
++    // the whole image fully selected (white)?
++    auto allWhite = [&image] (KisPixelSelectionSP ps) {
+         const QRect bounds = image->bounds();
+ 
+         static QMutex cacheMutex;
+@@ -233,7 +239,27 @@ bool KisGpuAdjustmentPreview::nodeIsEligible(KisImageSP image, KisNodeSP node, Q
+                 cache.insert(key, qMakePair(seq, full));
+             }
+         }
+-        if (!full) return no(QStringLiteral("not the whole image"));
++        return full;
++    };
++
++    KisSelectionSP selection = layer->internalSelection();
++    if (selection && !allWhite(selection->pixelSelection())) {
++        return no(QStringLiteral("not the whole image"));
++    }
++
++    /**
++     * ps_tools patch (0021): like in Photoshop a new adjustment layer has a
++     * white layer mask - one that hides nothing changes nothing, so the
++     * preview still fits. Any other (visible) mask does not.
++     */
++    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
++        if (!child->visible()) continue;
++        if (!child->inherits("KisTransparencyMask")) return no(QStringLiteral("has masks"));
++        KisMask *mask = qobject_cast<KisMask*>(child.data());
++        KisSelectionSP maskSelection = mask ? mask->selection() : KisSelectionSP();
++        if (!maskSelection || !allWhite(maskSelection->pixelSelection())) {
++            return no(QStringLiteral("has a mask"));
++        }
+     }
+ 
+     return true;
+@@ -265,7 +291,12 @@ bool KisGpuAdjustmentPreview::filterChanged(KisImageSP image, KisNodeSP node)
+     }
+     if (!capable) {
+         if (exists) commitNow(image);
+-        note("ps_gpu_preview", QStringLiteral("off: the canvas can not"));
++        // ps_tools patch (0021): also whether the layer itself would do, for
++        // the tests on machines without a usable graphics card
++        QString why;
++        const bool eligible = nodeIsEligible(image, node, &why);
++        note("ps_gpu_preview", QStringLiteral("off: the canvas can not; layer: ")
++             + (eligible ? QStringLiteral("eligible") : why));
+         return false;
+     }
+     QString why;
+diff --git a/plugins/extensions/pykrita/sip/krita/Node.sip b/plugins/extensions/pykrita/sip/krita/Node.sip
+index 3656d18..3498348 100644
+--- a/plugins/extensions/pykrita/sip/krita/Node.sip
++++ b/plugins/extensions/pykrita/sip/krita/Node.sip
+@@ -31,6 +31,7 @@ public Q_SLOTS:
+     QList<Node *> childNodes() const /Factory/;
+     QList<Node *> findChildNodes(const QString &name = QString(), bool recursive = false, bool partialMatch = false, const QString &type = QString(), int colorLabelIndex = 0) const /Factory/;
+     bool addChildNode(Node *child, Node *above);
++    Node *psAddChildNodeWithMask(Node *child, Node *above, const QString &maskName, QByteArray maskPixels = QByteArray(), int x = 0, int y = 0, int w = 0, int h = 0, const QString &undoName = QString(), const QString &blendingMode = QString()) /Factory/;
+     bool removeChildNode(Node *child);
+     void setChildNodes(QList<Node *> nodes);
+     QString colorDepth() const;
+diff --git a/plugins/impex/psd/psd_loader.cpp b/plugins/impex/psd/psd_loader.cpp
+index 93154f7..81ce9ca 100644
+--- a/plugins/impex/psd/psd_loader.cpp
++++ b/plugins/impex/psd/psd_loader.cpp
+@@ -614,6 +614,19 @@ KisImportExportErrorCode PSDLoader::decode(QIODevice &io)
+                             shapeSelection->addShape(vectorMask);
+                             mask->selection()->updateProjection();
+                         }
++                        // ps_tools patch (0021): a disabled mask, Density and Feather
++                        const PSDLayerRecord::LayerMaskData &md = layerRecord->layerMask;
++                        if (md.disabled) {
++                            mask->setVisible(false);
++                        }
++                        if (md.userMaskDensity < 255) {
++                            mask->setNodeProperty(QStringLiteral("ps-mask-density"),
++                                                  qRound(md.userMaskDensity * 100 / 255.0));
++                        }
++                        if (md.userMaskFeather > 0.0) {
++                            mask->setNodeProperty(QStringLiteral("ps-mask-feather"),
++                                                  qBound(0.0, md.userMaskFeather, 1000.0));
++                        }
+                         m_image->addNode(mask, newLayer);
+                     }
+                 }

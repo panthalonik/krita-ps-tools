@@ -1,0 +1,517 @@
+diff --git a/libs/image/kis_async_merger.cpp b/libs/image/kis_async_merger.cpp
+index e819c5c..06bd9ac 100644
+--- a/libs/image/kis_async_merger.cpp
++++ b/libs/image/kis_async_merger.cpp
+@@ -34,12 +34,19 @@
+ #include "kis_abstract_projection_plane.h"
+ 
+ #include <QHash>
++#include <QPair>
++#include <QRegion>
++#include <QMutex>
+ #include <KoColor.h>
+ #include "kis_effect_mask.h"
+ #include "kis_transparency_mask.h"
+ #include "kis_pixel_selection.h"
+ #include "kis_ps_clipping.h"
+ #include "kis_ps_adjustment_inplace.h"
++#include <vector>
++#include <QVector>
++#include "kis_ps_blend_if.h"
++#include <KoCompositeOp.h>
+ 
+ 
+ //#define DEBUG_MERGER
+@@ -336,6 +343,145 @@ void closeClipStack(ClipStack &s, KisPaintDeviceSP &projection)
+ /*                     KisAsyncMerger                                */
+ /*********************************************************************/
+ 
++/*********************************************************************/
++/*      ps_tools patch (0025): the image under the active layer       */
++/*********************************************************************/
++
++/**
++ * Painting on a layer makes Krita compose its whole level again for every
++ * dab: all the layers under it (in-place adjustments filtered again), the
++ * layer, the layers above. Like Photoshop, the image under the layer being
++ * painted on (its "level": the parent's projection right before the layer)
++ * is kept and reused while only that layer changes.
++ *
++ * Per level (parent node and level of detail): the child the updates go
++ * through ("path") and a device with the composite of everything below it,
++ * valid where it was captured. An update whose path in the level is another
++ * child resets it - a change below always goes through the changed node.
++ * Only plain levels: no pass-through flattening, no clipping stack around
++ * the path, all rects alike. KRITA_PS_BELOW_CACHE=0 turns it off.
++ */
++namespace psBelowCache {
++
++struct Entry {
++    KisNodeWSP path;
++    KisPaintDeviceSP device;
++    QRegion valid;
++};
++
++typedef QPair<const KisNode*, int> Key;
++
++QMutex s_mutex;
++QHash<Key, Entry> s_entries;
++
++bool enabled()
++{
++    static const bool on = qgetenv("KRITA_PS_BELOW_CACHE") != "0";
++    return on;
++}
++
++/// the entry of a level for \p path (reset if it was another path)
++Entry &entryFor(const KisNode *parent, int lod, KisNodeSP path)
++{
++    Key key(parent, lod);
++    if (!s_entries.contains(key) && s_entries.size() >= 16) {
++        s_entries.clear();                  // stale levels: start again
++    }
++    Entry &e = s_entries[key];
++    KisNodeSP current = e.path;
++    if (current != path) {
++        e.path = path;
++        e.device = 0;
++        e.valid = QRegion();
++        if (lod == 0) {
++            // the lower levels of detail are synced from level 0 without
++            // updates of their own: a change here makes them stale too
++            for (auto it = s_entries.begin(); it != s_entries.end(); ++it) {
++                if (it.key().first == parent && it.key().second > 0) {
++                    it.value().device = 0;
++                    it.value().valid = QRegion();
++                }
++            }
++        }
++    }
++    return e;
++}
++
++bool plainPath(KisNodeSP node)
++{
++    return node && !node->inherits("KisMask") && !psClip::isClipped(node.data());
++}
++
++} // namespace psBelowCache
++
++/*********************************************************************/
++/*   ps_tools patch (0025): adjustment layers one after another       */
++/*********************************************************************/
++
++/**
++ * Several in-place colour adjustments one over another (Levels, Curves,
++ * Hue/Saturation...) are applied in one pass: the pixels under them are
++ * read once, every adjustment transforms them in a plain buffer (mixed by
++ * its opacity, selection and masks), the result is written once - instead
++ * of reading and writing the image for each of them.
++ */
++namespace psFusedAdjustments {
++
++bool fusable(KisProjectionLeafSP leaf)
++{
++    if (!leaf || !leaf->visible() || !leaf->shouldBeRendered()) return false;
++    KisAdjustmentLayer *layer = qobject_cast<KisAdjustmentLayer*>(leaf->node().data());
++    if (!layer || !psInPlace::isInPlace(layer)) return false;
++    if (layer->compositeOpId() != COMPOSITE_COPY) return false;
++    if (psClip::isClipped(layer) || psClip::opensStack(layer)) return false;
++    const QBitArray flags = leaf->channelFlags();
++    if (!flags.isEmpty() && flags.count(true) != flags.size()) return false;
++    psBlendIf::Settings blendIf;
++    if (psBlendIf::findSettings(layer, blendIf)) return false;
++    return true;
++}
++
++void apply(const QVector<KisProjectionLeafSP> &chain, KisPaintDeviceSP device, const QRect &rect)
++{
++    const KoColorSpace *cs = device->colorSpace();
++    const int n = rect.width() * rect.height();
++    const int pixelSize = cs->pixelSize();
++    std::vector<quint8> image(size_t(n) * pixelSize);
++    std::vector<quint8> adjusted;
++    device->readBytes(image.data(), rect);
++    const KoCompositeOp *copy = cs->compositeOp(COMPOSITE_COPY);
++
++    Q_FOREACH (KisProjectionLeafSP leaf, chain) {
++        KisAdjustmentLayer *layer = qobject_cast<KisAdjustmentLayer*>(leaf->node().data());
++        psInPlace::FastStep step;
++        if (!psInPlace::prepareFastStep(layer, cs, rect, step)) continue;   // checked before
++        const quint8 opacity = leaf->opacity();
++        if (opacity == 0) continue;
++
++        if (step.weight.isEmpty() && opacity == OPACITY_OPAQUE_U8) {
++            step.transformation->transform(image.data(), image.data(), n);
++        } else {
++            adjusted = image;
++            step.transformation->transform(adjusted.data(), adjusted.data(), n);
++            KoCompositeOp::ParameterInfo params;
++            params.dstRowStart = image.data();
++            params.dstRowStride = rect.width() * pixelSize;
++            params.srcRowStart = adjusted.data();
++            params.srcRowStride = rect.width() * pixelSize;
++            params.maskRowStart = step.weight.isEmpty() ? nullptr : step.weight.constData();
++            params.maskRowStride = step.weight.isEmpty() ? 0 : rect.width();
++            params.rows = rect.height();
++            params.cols = rect.width();
++            params.flow = 1.0f;
++            params.setOpacityAndAverage(opacity / 255.0f, opacity / 255.0f);
++            copy->composite(params);
++        }
++    }
++    device->writeBytes(image.data(), rect);
++}
++
++} // namespace psFusedAdjustments
++
+ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+     KisMergeWalker::LeafStack &leafStack = walker.leafStack();
+ 
+@@ -343,6 +489,12 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+     PassThroughScopes passThroughScopes;
+     ClipStack clipStack;
+ 
++    // ps_tools patch (0025): see psBelowCache
++    const bool belowCache = psBelowCache::enabled() && !useTempProjections;
++    bool levelPathSeen = false;
++    bool levelUniform = true;
++    QRect levelRect;
++
+     while(!leafStack.isEmpty()) {
+         KisMergeWalker::JobItem item = leafStack.pop();
+         KisProjectionLeafSP currentLeaf = item.m_leaf;
+@@ -378,8 +530,62 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+         }
+ 
+ 
++        bool levelStart = false;
+         if (!m_currentProjection) {
+             setupProjection(currentLeaf, applyRect, useTempProjections);
++            levelStart = true;
++            levelPathSeen = false;
++            levelUniform = true;
++            levelRect = applyRect;
++        } else if (applyRect != levelRect) {
++            levelUniform = false;
++        }
++
++        /**
++         * ps_tools patch (0025): the start of a level whose layers below the
++         * path are unchanged and kept: put them in at once
++         */
++        if (belowCache && levelStart && m_currentProjection &&
++            !(item.m_position & (KisMergeWalker::N_FILTHY | KisMergeWalker::N_ABOVE_FILTHY |
++                                 KisMergeWalker::N_FILTHY_PROJECTION | KisMergeWalker::N_EXTRA)) &&
++            passThroughScopes.isEmpty() && !clipStack.base) {
++
++            KisProjectionLeafSP parentLeaf = currentLeaf->parent();
++            KisNodeSP parentNode = parentLeaf ? parentLeaf->node() : KisNodeSP();
++            bool eligible = parentNode && currentLeaf->node()->parent() == parentNode;
++            int below = 1;              // the current item
++            int i = leafStack.size() - 1;
++            KisNodeSP pathNode;
++            while (eligible && i >= 0) {
++                const KisMergeWalker::JobItem &next = leafStack.at(i);
++                if (!next.m_leaf || !next.m_leaf->node() || next.m_leaf->node()->parent() != parentNode ||
++                    next.m_applyRect != applyRect || (next.m_position & KisMergeWalker::N_EXTRA)) {
++                    eligible = false;
++                    break;
++                }
++                if (next.m_position & (KisMergeWalker::N_FILTHY | KisMergeWalker::N_ABOVE_FILTHY |
++                                       KisMergeWalker::N_FILTHY_PROJECTION)) {
++                    pathNode = next.m_leaf->node();
++                    break;
++                }
++                below++;
++                i--;
++            }
++            if (eligible && pathNode && psBelowCache::plainPath(pathNode)) {
++                bool restored = false;
++                {
++                    QMutexLocker l(&psBelowCache::s_mutex);
++                    psBelowCache::Entry &e = psBelowCache::entryFor(parentNode.data(), walker.levelOfDetail(), pathNode);
++                    if (e.device && (e.valid & applyRect) == QRegion(applyRect)) {
++                        KisPainter::copyAreaOptimized(applyRect.topLeft(), e.device, m_currentProjection, applyRect);
++                        restored = true;
++                    }
++                }
++                if (restored) {
++                    for (int k = 1; k < below; k++) leafStack.pop();
++                    continue;           // the next item is the path
++                }
++            }
+         }
+ 
+         // ps_tools patch: the clipping stack ends at the first layer that is
+@@ -394,6 +600,34 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+                                   passThroughScopes, item.m_renderFlags);
+         }
+ 
++        /**
++         * ps_tools patch (0025): the first changed layer of a level - keep
++         * what is under it (see psBelowCache)
++         */
++        if (belowCache && !levelPathSeen && m_currentProjection &&
++            (item.m_position & (KisMergeWalker::N_FILTHY | KisMergeWalker::N_ABOVE_FILTHY |
++                                KisMergeWalker::N_FILTHY_PROJECTION))) {
++            levelPathSeen = true;
++            KisProjectionLeafSP parentLeaf = currentLeaf->parent();
++            KisNodeSP parentNode = parentLeaf ? parentLeaf->node() : KisNodeSP();
++            KisNodeSP pathNode = currentLeaf->node();
++            if (levelUniform && applyRect == levelRect && passThroughScopes.isEmpty() && !clipStack.base &&
++                parentNode && pathNode->parent() == parentNode && psBelowCache::plainPath(pathNode)) {
++                QMutexLocker l(&psBelowCache::s_mutex);
++                psBelowCache::Entry &e = psBelowCache::entryFor(parentNode.data(), walker.levelOfDetail(), pathNode);
++                if (!e.device) {
++                    e.device = new KisPaintDevice(m_currentProjection->colorSpace());
++                    e.device->prepareClone(m_currentProjection);
++                }
++                if ((e.valid & applyRect) != QRegion(applyRect)) {
++                    KisPainter::copyAreaOptimized(applyRect.topLeft(), m_currentProjection, e.device, applyRect);
++                    e.valid |= applyRect;
++                }
++            }
++        } else if (!(item.m_position & KisMergeWalker::N_BELOW_FILTHY)) {
++            levelPathSeen = true;
++        }
++
+         KisUpdateOriginalVisitor originalVisitor(applyRect,
+                                                  m_currentProjection);
+ 
+@@ -433,6 +667,43 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+             openClipStack(clipStack, currentLeaf->node(), applyRect, m_currentProjection);
+         }
+ 
++        /**
++         * ps_tools patch (0025): in-place colour adjustments one after
++         * another above the changed layer - one pass (psFusedAdjustments)
++         */
++        if (levelPathSeen && m_currentProjection && !clipStack.base && passThroughScopes.isEmpty() &&
++            !(item.m_position & KisMergeWalker::N_TOPMOST) &&
++            psFusedAdjustments::fusable(currentLeaf)) {
++
++            KisProjectionLeafSP parentLeaf = currentLeaf->parent();
++            KisNodeSP parentNode = parentLeaf ? parentLeaf->node() : KisNodeSP();
++            QVector<KisProjectionLeafSP> chain;
++            chain << currentLeaf;
++            bool topmost = false;
++            int i = leafStack.size() - 1;
++            while (i >= 0) {
++                const KisMergeWalker::JobItem &next = leafStack.at(i);
++                if (!next.m_leaf || !next.m_leaf->node() || next.m_leaf->node()->parent() != parentNode ||
++                    next.m_applyRect != applyRect || !(next.m_position & KisMergeWalker::N_ABOVE_FILTHY) ||
++                    (next.m_position & KisMergeWalker::N_EXTRA) || !psFusedAdjustments::fusable(next.m_leaf)) {
++                    break;
++                }
++                chain << next.m_leaf;
++                i--;
++                if (next.m_position & KisMergeWalker::N_TOPMOST) { topmost = true; break; }
++            }
++            if (chain.size() >= 2) {
++                psFusedAdjustments::apply(chain, m_currentProjection, applyRect);
++                for (int k = 1; k < chain.size(); k++) leafStack.pop();
++                if (topmost) {
++                    closeClipStack(clipStack, m_currentProjection);
++                    writeProjection(chain.last(), useTempProjections, applyRect);
++                    resetProjection();
++                }
++                continue;
++            }
++        }
++
+         compositeWithProjection(currentLeaf, applyRect);
+ 
+         if(item.m_position & KisMergeWalker::N_TOPMOST) {
+diff --git a/libs/image/kis_layer_projection_plane.cpp b/libs/image/kis_layer_projection_plane.cpp
+index 2374adb..2022b50 100644
+--- a/libs/image/kis_layer_projection_plane.cpp
++++ b/libs/image/kis_layer_projection_plane.cpp
+@@ -44,78 +44,26 @@ namespace {
+ bool psApplyInPlaceFast(KisPainter *painter, KisAdjustmentLayer *layer, const QRect &rect)
+ {
+     KisPaintDeviceSP dst = painter->device();
+-    KisFilterConfigurationSP config = layer->filter();
+-    if (!dst || !config || rect.isEmpty()) return false;
+-
+-    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
+-    const KisColorTransformationFilter *transformationFilter =
+-        dynamic_cast<const KisColorTransformationFilter*>(filter.data());
+-    if (!transformationFilter) return false;
+-
+-    const QBitArray channelFlags = config->channelFlags();
+-    if (!channelFlags.isEmpty() && channelFlags.count(true) != channelFlags.size()) return false;
+-
+-    const QList<KisEffectMaskSP> masks = layer->effectMasks();
+-    Q_FOREACH (KisEffectMaskSP mask, masks) {
+-        if (!mask->inherits("KisTransparencyMask")) return false;
+-        const KoProperties &props = mask->nodeProperties();
+-        if (props.intProperty(QStringLiteral("ps-mask-density"), 100) < 100) return false;
+-        if (props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0) > 0.0) return false;
+-        if (!mask->selection()) return false;
+-    }
+-
++    if (!dst) return false;
+     const KoColorSpace *cs = dst->colorSpace();
+-    KoColorTransformation *transformation = 0;
+-    QScopedPointer<KoColorTransformation> owned;
+-    KisColorTransformationConfigurationSP cached(dynamic_cast<KisColorTransformationConfiguration*>(
+-        const_cast<KisFilterConfiguration*>(config.data())));
+-    if (cached) {
+-        transformation = cached->colorTransformation(cs, transformationFilter);   // owned by the config
+-    } else {
+-        owned.reset(transformationFilter->createTransformation(cs, config));
+-        transformation = owned.data();
+-    }
+-    if (!transformation) return false;
+ 
+-    const int n = rect.width() * rect.height();
+-
+-    // the built-in selection and the masks, multiplied; none if all white
+-    QVector<quint8> weight;
+-    QVector<quint8> buffer;
+-    auto multiply = [&] (KisPaintDeviceSP selectionDevice) {
+-        if (!selectionDevice) return;
+-        buffer.resize(n);
+-        selectionDevice->readBytes(buffer.data(), rect);
+-        const quint8 *b = buffer.constData();
+-        int i = 0;
+-        while (i < n && b[i] == MAX_SELECTED) i++;
+-        if (i == n) return;                                   // all white
+-        if (weight.isEmpty()) {
+-            weight = buffer;
+-        } else {
+-            quint8 *w = weight.data();
+-            for (int j = 0; j < n; j++) w[j] = UINT8_MULT(w[j], b[j]);
+-        }
+-    };
+-    KisSelectionSP internal = layer->fetchComposedInternalSelection(rect);
+-    if (internal) multiply(internal->projection());
+-    Q_FOREACH (KisEffectMaskSP mask, masks) {
+-        multiply(mask->selection()->projection());
+-    }
++    psInPlace::FastStep step;
++    if (!psInPlace::prepareFastStep(layer, cs, rect, step)) return false;
+ 
++    const int n = rect.width() * rect.height();
+     KisFixedPaintDeviceSP adjusted = new KisFixedPaintDevice(cs);
+     adjusted->setRect(rect);
+     adjusted->lazyGrowBufferWithoutInitialization();
+     dst->readBytes(adjusted->data(), rect);
+-    transformation->transform(adjusted->data(), adjusted->data(), n);
++    step.transformation->transform(adjusted->data(), adjusted->data(), n);
+ 
+-    if (weight.isEmpty()) {
++    if (step.weight.isEmpty()) {
+         painter->bltFixed(rect.x(), rect.y(), adjusted, rect.x(), rect.y(), rect.width(), rect.height());
+     } else {
+         KisFixedPaintDeviceSP selection = new KisFixedPaintDevice(KoColorSpaceRegistry::instance()->alpha8());
+         selection->setRect(rect);
+         selection->lazyGrowBufferWithoutInitialization();
+-        memcpy(selection->data(), weight.constData(), n);
++        memcpy(selection->data(), step.weight.constData(), n);
+         painter->bltFixedWithFixedSelection(rect.x(), rect.y(), adjusted, selection,
+                                             rect.x(), rect.y(), rect.x(), rect.y(),
+                                             rect.width(), rect.height());
+diff --git a/libs/image/kis_ps_adjustment_inplace.h b/libs/image/kis_ps_adjustment_inplace.h
+index 6c476f0..34b402a 100644
+--- a/libs/image/kis_ps_adjustment_inplace.h
++++ b/libs/image/kis_ps_adjustment_inplace.h
+@@ -28,6 +28,14 @@
+ #include "filter/kis_filter_registry.h"
+ #include "filter/kis_filter_configuration.h"
+ #include "kis_ps_clipping.h"
++#include "kis_global.h"
++#include "filter/kis_color_transformation_filter.h"
++#include "filter/kis_color_transformation_configuration.h"
++#include <KoColorTransformation.h>
++#include <KoProperties.h>
++#include <QBitArray>
++#include <QVector>
++#include <memory>
+ 
+ /**
+  * Photoshop-style adjustment layers.
+@@ -131,6 +139,82 @@ inline void renderLayerPixels(KisAdjustmentLayer *layer, KisPaintDeviceSP below,
+     }
+ }
+ 
++/*********************************************************************/
++/*   The fast way: plain buffers (colour transformations)            */
++/*********************************************************************/
++
++/**
++ * What the fast way needs of an in-place adjustment layer for a rect: its
++ * colour transformation (Levels, Curves, Hue/Saturation...:
++ * KisColorTransformationFilter) and where it applies - the built-in
++ * selection and the layer masks multiplied into one weight per pixel
++ * (none when all white). False when the layer needs the general way
++ * (another filter, a mask with Density / Feather, per-channel filtering).
++ */
++struct FastStep {
++    KoColorTransformation *transformation = nullptr;
++    std::unique_ptr<KoColorTransformation> owned;
++    QVector<quint8> weight;
++};
++
++inline bool prepareFastStep(KisAdjustmentLayer *layer, const KoColorSpace *cs,
++                            const QRect &rect, FastStep &step)
++{
++    KisFilterConfigurationSP config = layer->filter();
++    if (!config || rect.isEmpty()) return false;
++
++    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
++    const KisColorTransformationFilter *transformationFilter =
++        dynamic_cast<const KisColorTransformationFilter*>(filter.data());
++    if (!transformationFilter) return false;
++
++    const QBitArray channelFlags = config->channelFlags();
++    if (!channelFlags.isEmpty() && channelFlags.count(true) != channelFlags.size()) return false;
++
++    const QList<KisEffectMaskSP> masks = layer->effectMasks();
++    Q_FOREACH (KisEffectMaskSP mask, masks) {
++        if (!mask->inherits("KisTransparencyMask")) return false;
++        const KoProperties &props = mask->nodeProperties();
++        if (props.intProperty(QStringLiteral("ps-mask-density"), 100) < 100) return false;
++        if (props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0) > 0.0) return false;
++        if (!mask->selection()) return false;
++    }
++
++    KisColorTransformationConfigurationSP cached(dynamic_cast<KisColorTransformationConfiguration*>(
++        const_cast<KisFilterConfiguration*>(config.data())));
++    if (cached) {
++        step.transformation = cached->colorTransformation(cs, transformationFilter);   // owned by the config
++    } else {
++        step.owned.reset(transformationFilter->createTransformation(cs, config));
++        step.transformation = step.owned.get();
++    }
++    if (!step.transformation) return false;
++
++    const int n = rect.width() * rect.height();
++    QVector<quint8> buffer;
++    auto multiply = [&] (KisPaintDeviceSP selectionDevice) {
++        if (!selectionDevice) return;
++        buffer.resize(n);
++        selectionDevice->readBytes(buffer.data(), rect);
++        const quint8 *b = buffer.constData();
++        int i = 0;
++        while (i < n && b[i] == MAX_SELECTED) i++;
++        if (i == n) return;                                   // all white
++        if (step.weight.isEmpty()) {
++            step.weight = buffer;
++        } else {
++            quint8 *w = step.weight.data();
++            for (int j = 0; j < n; j++) w[j] = UINT8_MULT(w[j], b[j]);
++        }
++    };
++    KisSelectionSP internal = layer->fetchComposedInternalSelection(rect);
++    if (internal) multiply(internal->projection());
++    Q_FOREACH (KisEffectMaskSP mask, masks) {
++        multiply(mask->selection()->projection());
++    }
++    return true;
++}
++
+ /*********************************************************************/
+ /*   The image up to a layer, for a small or one-off rect            */
+ /*********************************************************************/

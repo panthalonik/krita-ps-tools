@@ -854,7 +854,19 @@ def json_copy(d):
     return json.loads(json.dumps(d))
 
 
+def _is_layer_mask(node):
+    """Krita PS (engine level 13): a layer mask has Density and Feather."""
+    return (node is not None and node.type() == "transparencymask"
+            and not core.is_blendif_mask(node) and core.engine_level() >= 13
+            and hasattr(node, "psMaskDensity"))
+
+
 def make_editor(kind):
+    if kind == "layer_mask":
+        # Photoshop's Properties panel of a layer mask (Krita PS, engine 13)
+        return SlidersEditor([("density", u"Density:", 0, 100, 0,
+                               {"gradient": ["#ffffff", "#000000"]}),
+                              ("feather", u"Feather (px):", 0, 250, 1)])
     if kind == "camera_raw":
         return CameraRawEditor()
     if kind == "levels":
@@ -983,6 +995,12 @@ class PropertiesDocker(DockWidget):
         self.blend_timer.setSingleShot(True)
         self.blend_timer.setInterval(700)
         self.blend_timer.timeout.connect(self._update_blendif)
+        # layer mask Density / Feather: one undo step per pause in editing
+        self.mask_initial = None
+        self.mask_commit_timer = QTimer(self)
+        self.mask_commit_timer.setSingleShot(True)
+        self.mask_commit_timer.setInterval(800)
+        self.mask_commit_timer.timeout.connect(self._commit_mask)
 
         self.b_clip.clicked.connect(self._clip)
         self.b_blend.clicked.connect(self._blendif)
@@ -1016,6 +1034,8 @@ class PropertiesDocker(DockWidget):
 
     def _snap(self, node):
         try:
+            if _is_layer_mask(node):
+                return "mask|%s|%s" % (node.psMaskDensity(), node.psMaskFeather())
             if node.type() == "filterlayer" and node.filter().name() == "pscolorlookup":
                 # the "lut" property is a (megabytes long) table: compare its id
                 cfg = node.filter().configuration()
@@ -1061,6 +1081,9 @@ class PropertiesDocker(DockWidget):
         self.apply_timer.stop()
         if self.pending is not None:
             self._apply_pending()
+        if self.mask_commit_timer.isActive():
+            self.mask_commit_timer.stop()
+            self._commit_mask()
         if self.blend_timer.isActive():
             self.blend_timer.stop()
             self._update_blendif()
@@ -1071,6 +1094,8 @@ class PropertiesDocker(DockWidget):
         self.node = None
         self.node_key = core.node_key(node) if node is not None else None
         kind = A.kind_of(doc, node) if doc is not None else None
+        if kind is None and doc is not None and _is_layer_mask(node):
+            kind = "layer_mask"
         self.kind = kind
         if kind is None:
             self.title.setText(u"Properties")
@@ -1084,8 +1109,13 @@ class PropertiesDocker(DockWidget):
             self.stack.addWidget(ed)
         ed = self.editors[kind]
         title = A.KINDS[kind][0] if kind in A.KINDS else node.name()
+        if kind == "layer_mask":
+            title = u"Layer Mask — %s" % node.parentNode().name()
         self.title.setText(title)
-        if kind in A.KINDS:
+        if kind == "layer_mask":
+            params = {"density": node.psMaskDensity(), "feather": node.psMaskFeather()}
+            self.mask_initial = dict(params)
+        elif kind in A.KINDS:
             params = A.params_from_node(doc, node, kind)
             if kind in ("brightness_contrast", "exposure") and not keep_hist:
                 # layers made by older versions of the plugin used Levels
@@ -1188,7 +1218,12 @@ class PropertiesDocker(DockWidget):
         if baked_node:
             QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            if kind in A.KINDS:
+            if kind == "layer_mask":
+                # live; after a pause the change becomes one undo step
+                node.setPsMaskDensity(int(params.get("density", 100)))
+                node.setPsMaskFeather(float(params.get("feather", 0.0)))
+                self.mask_commit_timer.start()
+            elif kind in A.KINDS:
                 ok = A.apply(doc, node, kind, params)
                 if kind == "curves":
                     self.editors[kind].show_unsupported(not ok)
@@ -1227,7 +1262,33 @@ class PropertiesDocker(DockWidget):
             cfg.setProperty(k, v)
         f.setConfiguration(cfg)
         node.setFilter(f)
-        doc.refreshProjection()
+        if core.engine_level() < 2:
+            # Krita PS: setFilter() redraws the layer by itself (in the
+            # background; engine 7: Instant Preview, whole frames)
+            doc.refreshProjection()
+
+    def _commit_mask(self):
+        """The live Density / Feather changes since the last pause become one
+        step of Krita's undo history (back to the start, then once more,
+        undoable)."""
+        node = self.node
+        start = self.mask_initial
+        if node is None or start is None or not _is_layer_mask(node):
+            return
+        now = {"density": node.psMaskDensity(), "feather": node.psMaskFeather()}
+        if now == start:
+            return
+        try:
+            if now["density"] != start["density"]:
+                node.setPsMaskDensity(int(start["density"]))
+                node.setPsMaskDensity(int(now["density"]), True)
+            if now["feather"] != start["feather"]:
+                node.setPsMaskFeather(float(start["feather"]))
+                node.setPsMaskFeather(float(now["feather"]), True)
+        except Exception:
+            traceback.print_exc()
+        self.mask_initial = now
+        self.snapshot = self._snap(node)
 
     def _update_blendif(self):
         node, doc = self.node, self.doc
@@ -1281,12 +1342,14 @@ class PropertiesDocker(DockWidget):
     def _eye(self):
         if self.node is not None:
             self.node.setVisible(not self.node.visible())
-            self.doc.refreshProjection()
+            if not core.live_refresh():
+                self.doc.refreshProjection()
 
     def _delete(self):
         if self.node is not None:
             n = self.node
             self.node = None
             n.remove()
-            self.doc.refreshProjection()
+            if not core.live_refresh():     # Remove Layer redraws by itself
+                self.doc.refreshProjection()
             self.node_key = None

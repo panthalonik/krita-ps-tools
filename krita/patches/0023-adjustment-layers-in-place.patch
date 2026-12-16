@@ -1,0 +1,782 @@
+diff --git a/libs/image/kis_async_merger.cpp b/libs/image/kis_async_merger.cpp
+index 946d2c6..e819c5c 100644
+--- a/libs/image/kis_async_merger.cpp
++++ b/libs/image/kis_async_merger.cpp
+@@ -39,6 +39,7 @@
+ #include "kis_transparency_mask.h"
+ #include "kis_pixel_selection.h"
+ #include "kis_ps_clipping.h"
++#include "kis_ps_adjustment_inplace.h"
+ 
+ 
+ //#define DEBUG_MERGER
+@@ -80,6 +81,19 @@ public:
+             layer->projectionPlane()->needRectForOriginal(m_updateRect);
+ 
+         KisPaintDeviceSP originalDevice = layer->original();
++
++        /**
++         * ps_tools patch (0023): an in-place adjustment layer is filtered
++         * while it is composited (kis_ps_adjustment_inplace.h): no copy of
++         * the image to make; one left from before is dropped
++         */
++        if (psInPlace::isInPlace(layer)) {
++            if (!originalDevice->extent().isEmpty()) {
++                originalDevice->clear();
++            }
++            return true;
++        }
++
+         originalDevice->clear(originalUpdateRect);
+ 
+         const QRect applyRect = originalUpdateRect & m_projection->extent();
+diff --git a/libs/image/kis_layer_projection_plane.cpp b/libs/image/kis_layer_projection_plane.cpp
+index 5c8d864..2374adb 100644
+--- a/libs/image/kis_layer_projection_plane.cpp
++++ b/libs/image/kis_layer_projection_plane.cpp
+@@ -15,8 +15,116 @@
+ #include "kis_cached_paint_device.h"
+ #include "kis_sequential_iterator.h"
+ #include "kis_ps_blend_if.h"
++#include "kis_ps_adjustment_inplace.h"
++#include "kis_global.h"
++#include <KoColorSpaceMaths.h>
++#include <KoColorTransformation.h>
++#include <KoColorSpaceRegistry.h>
++#include "filter/kis_color_transformation_configuration.h"
++#include "filter/kis_color_transformation_filter.h"
++#include "kis_effect_mask.h"
++#include "kis_adjustment_layer.h"
++#include "kis_fixed_paint_device.h"
+ 
+ 
++namespace {
++
++/**
++ * ps_tools patch (0023): the fast way of an in-place adjustment layer - no
++ * paint devices at all. The pixels under it are read into a plain buffer,
++ * transformed by the filter's colour transformation (Levels, Curves,
++ * Hue/Saturation...: KisColorTransformationFilter), and composited back
++ * with the layer's blending mode and opacity, weighted by its built-in
++ * selection and its layer masks (one mask buffer; a selection or mask that
++ * is fully white in the rect is skipped). Making temporary paint devices
++ * for every rect costs tile allocations (shared by all threads); this
++ * costs two buffers. Returns false when the layer needs the general way
++ * (other filters, a mask with Density / Feather, per-channel filtering).
++ */
++bool psApplyInPlaceFast(KisPainter *painter, KisAdjustmentLayer *layer, const QRect &rect)
++{
++    KisPaintDeviceSP dst = painter->device();
++    KisFilterConfigurationSP config = layer->filter();
++    if (!dst || !config || rect.isEmpty()) return false;
++
++    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
++    const KisColorTransformationFilter *transformationFilter =
++        dynamic_cast<const KisColorTransformationFilter*>(filter.data());
++    if (!transformationFilter) return false;
++
++    const QBitArray channelFlags = config->channelFlags();
++    if (!channelFlags.isEmpty() && channelFlags.count(true) != channelFlags.size()) return false;
++
++    const QList<KisEffectMaskSP> masks = layer->effectMasks();
++    Q_FOREACH (KisEffectMaskSP mask, masks) {
++        if (!mask->inherits("KisTransparencyMask")) return false;
++        const KoProperties &props = mask->nodeProperties();
++        if (props.intProperty(QStringLiteral("ps-mask-density"), 100) < 100) return false;
++        if (props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0) > 0.0) return false;
++        if (!mask->selection()) return false;
++    }
++
++    const KoColorSpace *cs = dst->colorSpace();
++    KoColorTransformation *transformation = 0;
++    QScopedPointer<KoColorTransformation> owned;
++    KisColorTransformationConfigurationSP cached(dynamic_cast<KisColorTransformationConfiguration*>(
++        const_cast<KisFilterConfiguration*>(config.data())));
++    if (cached) {
++        transformation = cached->colorTransformation(cs, transformationFilter);   // owned by the config
++    } else {
++        owned.reset(transformationFilter->createTransformation(cs, config));
++        transformation = owned.data();
++    }
++    if (!transformation) return false;
++
++    const int n = rect.width() * rect.height();
++
++    // the built-in selection and the masks, multiplied; none if all white
++    QVector<quint8> weight;
++    QVector<quint8> buffer;
++    auto multiply = [&] (KisPaintDeviceSP selectionDevice) {
++        if (!selectionDevice) return;
++        buffer.resize(n);
++        selectionDevice->readBytes(buffer.data(), rect);
++        const quint8 *b = buffer.constData();
++        int i = 0;
++        while (i < n && b[i] == MAX_SELECTED) i++;
++        if (i == n) return;                                   // all white
++        if (weight.isEmpty()) {
++            weight = buffer;
++        } else {
++            quint8 *w = weight.data();
++            for (int j = 0; j < n; j++) w[j] = UINT8_MULT(w[j], b[j]);
++        }
++    };
++    KisSelectionSP internal = layer->fetchComposedInternalSelection(rect);
++    if (internal) multiply(internal->projection());
++    Q_FOREACH (KisEffectMaskSP mask, masks) {
++        multiply(mask->selection()->projection());
++    }
++
++    KisFixedPaintDeviceSP adjusted = new KisFixedPaintDevice(cs);
++    adjusted->setRect(rect);
++    adjusted->lazyGrowBufferWithoutInitialization();
++    dst->readBytes(adjusted->data(), rect);
++    transformation->transform(adjusted->data(), adjusted->data(), n);
++
++    if (weight.isEmpty()) {
++        painter->bltFixed(rect.x(), rect.y(), adjusted, rect.x(), rect.y(), rect.width(), rect.height());
++    } else {
++        KisFixedPaintDeviceSP selection = new KisFixedPaintDevice(KoColorSpaceRegistry::instance()->alpha8());
++        selection->setRect(rect);
++        selection->lazyGrowBufferWithoutInitialization();
++        memcpy(selection->data(), weight.constData(), n);
++        painter->bltFixedWithFixedSelection(rect.x(), rect.y(), adjusted, selection,
++                                            rect.x(), rect.y(), rect.x(), rect.y(),
++                                            rect.width(), rect.height());
++    }
++    return true;
++}
++
++} // namespace
++
+ struct KisLayerProjectionPlane::Private
+ {
+     KisLayer *layer;
+@@ -36,6 +144,18 @@ KisLayerProjectionPlane::~KisLayerProjectionPlane()
+ 
+ QRect KisLayerProjectionPlane::recalculate(const QRect& rect, KisNodeSP filthyNode, KisRenderPassFlags flags)
+ {
++    /**
++     * ps_tools patch (0023): an in-place adjustment layer has no projection
++     * to update (see kis_ps_adjustment_inplace.h); a copy left from before
++     * is dropped
++     */
++    if (psInPlace::isInPlace(m_d->layer)) {
++        KisPaintDeviceSP projection = m_d->layer->projection();
++        if (projection && !projection->extent().isEmpty()) {
++            projection->clear();
++        }
++        return rect;
++    }
+     return m_d->layer->updateProjection(rect, filthyNode, flags);
+ }
+ 
+@@ -46,6 +166,33 @@ void KisLayerProjectionPlane::applyImpl(KisPainter *painter, const QRect &rect,
+ 
+     QRect needRect = rect;
+ 
++    /**
++     * ps_tools patch (0023): an in-place adjustment layer filters the
++     * pixels under it in the painter's device (the image composited so
++     * far) - like Photoshop, without a copy of the image per layer
++     */
++    QScopedPointer<KisCachedPaintDevice::Guard> inPlacePixels;
++    QScopedPointer<KisCachedPaintDevice::Guard> inPlaceScratch;
++    if (painter->device() && psInPlace::isInPlace(m_d->layer)) {
++        KisAdjustmentLayer *adjustment = qobject_cast<KisAdjustmentLayer*>(m_d->layer);
++
++        psBlendIf::Settings blendIfSettings;
++        if (thresholdMode == KritaUtils::ThresholdNone && !painter->selection() &&
++            !psBlendIf::findSettings(m_d->layer, blendIfSettings)) {
++
++            painter->setChannelFlags(m_d->layer->projectionLeaf()->channelFlags());
++            painter->setCompositeOpId(m_d->layer->compositeOpId());
++            painter->setOpacityU8(m_d->layer->projectionLeaf()->opacity());
++            if (psApplyInPlaceFast(painter, adjustment, rect)) return;
++        }
++        KisPaintDeviceSP below = painter->device();
++        inPlacePixels.reset(new KisCachedPaintDevice::Guard(below, m_d->cachedDevice));
++        inPlaceScratch.reset(new KisCachedPaintDevice::Guard(below, m_d->cachedDevice));
++        psInPlace::renderLayerPixels(adjustment, below, inPlacePixels->device(), rect,
++                                     inPlaceScratch->device());
++        device = inPlacePixels->device();
++    }
++
+     /**
+      * ps_tools patch: an adjustment layer composites with "Copy" (its
+      * pixels already are the filtered image below it). A transparency mask
+diff --git a/libs/image/kis_layer_utils.cpp b/libs/image/kis_layer_utils.cpp
+index 3f5842a..5bca08d 100644
+--- a/libs/image/kis_layer_utils.cpp
++++ b/libs/image/kis_layer_utils.cpp
+@@ -55,6 +55,7 @@
+ #include "KisFutureUtils.h"
+ #include "KisBatchUpdateLayerModificationCommand.h"
+ #include "commands_new/KisChangeCloneLayersCommand.h"
++#include "kis_ps_adjustment_inplace.h"
+ 
+ 
+ namespace KisLayerUtils {
+@@ -193,9 +194,14 @@ namespace Private {
+             m_pinnedToTimeline = node->isPinnedToTimeline();
+ 
+             m_sourcePaintDevice =
+-                    m_sourceNode->paintDevice() ? m_sourceNode->projection() : m_sourceNode->original();
++                    m_sourceNode->paintDevice() ? psInPlace::projectionOrPixels(m_sourceNode) : m_sourceNode->original();   // ps_tools patch (0023)
+ 
+             m_compositeOp = m_sourceNode->projectionLeaf()->isLayer() ? m_sourceNode->compositeOpId() : COMPOSITE_OVER;
++            // ps_tools patch (0023): the rendered pixels of an in-place
++            // adjustment carry its masks in their alpha: "Copy" would punch holes
++            if (psInPlace::isInPlace(qobject_cast<KisLayer*>(m_sourceNode.data()))) {
++                m_compositeOp = COMPOSITE_OVER;
++            }
+ 
+             KisColorizeMask *colorizeMask = dynamic_cast<KisColorizeMask*>(m_sourceNode.data());
+             if (colorizeMask) {
+diff --git a/libs/image/kis_ps_adjustment_inplace.h b/libs/image/kis_ps_adjustment_inplace.h
+new file mode 100644
+index 0000000..6c476f0
+--- /dev/null
++++ b/libs/image/kis_ps_adjustment_inplace.h
+@@ -0,0 +1,285 @@
++/*
++ *  ps_tools patch (0023): adjustment layers without a copy of the image
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_PS_ADJUSTMENT_INPLACE_H
++#define KIS_PS_ADJUSTMENT_INPLACE_H
++
++#include <QRect>
++
++#include <KSharedConfig>
++#include <KConfigGroup>
++
++#include "kis_types.h"
++#include "kis_image.h"
++#include "kis_node.h"
++#include "kis_layer.h"
++#include "kis_adjustment_layer.h"
++#include "kis_group_layer.h"
++#include "kis_paint_device.h"
++#include "kis_painter.h"
++#include "kis_selection.h"
++#include "kis_effect_mask.h"
++#include "kis_projection_leaf.h"
++#include "kis_abstract_projection_plane.h"
++#include "filter/kis_filter.h"
++#include "filter/kis_filter_registry.h"
++#include "filter/kis_filter_configuration.h"
++#include "kis_ps_clipping.h"
++
++/**
++ * Photoshop-style adjustment layers.
++ *
++ * Krita keeps a full copy of the image for every adjustment layer: its
++ * original() is "the image below, filtered", filled by the merger
++ * (KisUpdateOriginalVisitor), and the layer composites it with "Copy".
++ * A layer mask adds one more full copy (the layer's projection).
++ *
++ * Photoshop applies an adjustment while it composites the image: there is
++ * nothing to store. An adjustment layer "in place" does the same - its
++ * projection plane filters the pixels that are right under it in the
++ * device being composited (the parent's projection or a clipping stack),
++ * the built-in selection and the layer's masks limit it, and the result is
++ * composited like before. The layer's original() and projection() stay
++ * empty.
++ *
++ * Only filters that work pixel by pixel (needed rect == changed rect ==
++ * the rect itself: Levels, Curves, Hue/Saturation, Color Balance...) go in
++ * place; others (blurs, Camera Raw's clarity) keep the copy. A layer with
++ * a layer style, clones or masks other than transparency masks keeps the
++ * copy too, as those read the layer's own pixels.
++ *
++ * Config: [KritaPS] inPlaceAdjustmentLayers=true (read once at start),
++ * the environment variable KRITA_PS_INPLACE=0/1 overrides it.
++ */
++namespace psInPlace {
++
++inline bool enabled()
++{
++    // KRITA_PS_INPLACE=0 in the environment overrides the setting (tests)
++    static const bool on = [] {
++        const QByteArray env = qgetenv("KRITA_PS_INPLACE");
++        if (!env.isEmpty()) return env != "0";
++        return KSharedConfig::openConfig()->group("KritaPS").readEntry("inPlaceAdjustmentLayers", true);
++    }();
++    return on;
++}
++
++inline bool isPointFilter(KisFilterConfigurationSP config)
++{
++    if (!config) return false;
++    KisFilterSP filter = KisFilterRegistry::instance()->value(config->name());
++    if (!filter) return false;
++    const QRect probe(0, 0, 64, 64);
++    return filter->neededRect(probe, config.data(), 0) == probe &&
++           filter->changedRect(probe, config.data(), 0) == probe;
++}
++
++/// does \p layer apply its adjustment while compositing (no copy)
++inline bool isInPlace(const KisLayer *layer)
++{
++    if (!enabled() || !layer) return false;
++    const KisAdjustmentLayer *adjustment = qobject_cast<const KisAdjustmentLayer*>(layer);
++    if (!adjustment) return false;
++    if (adjustment->layerStyle() || adjustment->hasClones()) return false;
++
++    for (KisNodeSP child = adjustment->firstChild(); child; child = child->nextSibling()) {
++        if (child->inherits("KisTransparencyMask") || child->inherits("KisSelectionMask")) continue;
++        if (child->visible()) return false;
++    }
++    return isPointFilter(adjustment->filter());
++}
++
++/**
++ * The pixels the layer's projection used to hold, for \p rect: \p below
++ * filtered inside the built-in selection, \p below elsewhere, then the
++ * layer's masks. Written to \p dst (empty, \p below's colour space);
++ * \p scratch is an empty device for the selection case (or null).
++ */
++inline void renderLayerPixels(KisAdjustmentLayer *layer, KisPaintDeviceSP below,
++                              KisPaintDeviceSP dst, const QRect &rect,
++                              KisPaintDeviceSP scratch = KisPaintDeviceSP())
++{
++    KisFilterConfigurationSP config = layer->filter();
++    KisFilterSP filter = config ? KisFilterRegistry::instance()->value(config->name()) : KisFilterSP();
++
++    if (!filter) {
++        KisPainter::copyAreaOptimized(rect.topLeft(), below, dst, rect);
++    } else {
++        KisSelectionSP selection = layer->fetchComposedInternalSelection(rect);
++        if (!selection) {
++            filter->process(below, dst, KisSelectionSP(), rect, config, 0);
++        } else {
++            KisPainter::copyAreaOptimized(rect.topLeft(), below, dst, rect);
++            const QRect filterRect = rect & selection->selectedRect();
++            if (!filterRect.isEmpty()) {
++                KisPaintDeviceSP filtered = scratch;
++                if (!filtered) {
++                    filtered = new KisPaintDevice(below->colorSpace());
++                    filtered->prepareClone(below);
++                }
++                filter->process(below, filtered, KisSelectionSP(), filterRect, config, 0);
++                KisPainter::copyAreaOptimized(filterRect.topLeft(), filtered, dst, filterRect, selection);
++            }
++        }
++    }
++
++    Q_FOREACH (KisEffectMaskSP mask, layer->effectMasks()) {
++        mask->apply(dst, rect, rect, KisNode::N_ABOVE_FILTHY, KisRenderPassFlags());
++    }
++}
++
++/*********************************************************************/
++/*   The image up to a layer, for a small or one-off rect            */
++/*********************************************************************/
++
++/**
++ * The image as if every layer above \p stop were hidden, in \p rect;
++ * \p stop itself is included or not. The layers below \p stop and \p stop
++ * are drawn with their own projection planes (their projections do not
++ * depend on the layers above; an in-place adjustment reads the device it
++ * is drawn on), groups that contain \p stop are drawn again from their
++ * children. Clipping stacks work like in the merger (kis_async_merger.cpp);
++ * a Pass Through group adds its layers straight to its parent's level.
++ * Used by the Color Sampler ("Current & Below") and wherever an in-place
++ * adjustment layer's pixels are needed outside of the merger.
++ */
++namespace detail {
++
++struct Level {
++    KisPaintDeviceSP dst;
++    KisNodeSP stackBase;
++    KisPaintDeviceSP below;         // the level's device while a stack is open
++};
++
++inline void closeStack(Level &l, const QRect &rect)
++{
++    if (!l.stackBase) return;
++    KisPaintDeviceSP stack = l.dst;
++    l.dst = l.below;
++    if (l.stackBase->projectionLeaf()->visible()) {
++        KisPainter gc(l.dst);
++        gc.setCompositeOpId(l.stackBase->compositeOpId());
++        gc.setOpacityU8(OPACITY_OPAQUE_U8);
++        gc.setChannelFlags(l.stackBase->projectionLeaf()->channelFlags());
++        gc.bitBlt(rect.topLeft(), stack, rect);
++    }
++    l.stackBase = 0;
++    l.below = 0;
++}
++
++inline void beforeLayer(Level &l, KisNodeSP node, const QRect &rect)
++{
++    if (l.stackBase && !psClip::inStackOf(node.data(), l.stackBase)) {
++        closeStack(l, rect);
++    }
++    if (!l.stackBase && psClip::opensStack(node.data())) {
++        l.stackBase = node;
++        l.below = l.dst;
++        l.dst = new KisPaintDevice(l.below->colorSpace());
++        l.dst->prepareClone(l.below);
++    }
++}
++
++inline bool contains(KisNodeSP group, KisNodeSP node)
++{
++    for (KisNodeSP n = node; n; n = n->parent()) {
++        if (n == group) return true;
++    }
++    return false;
++}
++
++/// draws the children of \p parent into \p l up to \p stop; true if \p stop was met
++inline bool drawLevel(Level &l, KisNodeSP parent, KisNodeSP stop, bool includeStop, const QRect &rect)
++{
++    for (KisNodeSP child = parent->firstChild(); child; child = child->nextSibling()) {
++        if (!child->inherits("KisLayer")) continue;            // masks
++
++        const bool holdsStop = child != stop && contains(child, stop);
++        if (child != stop && !holdsStop && !child->projectionLeaf()->visible()) continue;
++        if ((child == stop || holdsStop) && !child->projectionLeaf()->visible()) {
++            return true;                                        // hidden: nothing of it shows
++        }
++        if (child == stop && !includeStop) {
++            return true;
++        }
++
++        if (holdsStop && psClip::isPassThroughGroup(child.data())) {
++            // its layers belong to this level
++            if (drawLevel(l, child, stop, includeStop, rect)) return true;
++            continue;
++        }
++
++        beforeLayer(l, child, rect);
++
++        if (holdsStop) {
++            // an isolated group with the stop inside: its content up to the
++            // stop, its masks, then composited like the group
++            Level inner;
++            inner.dst = new KisPaintDevice(l.dst->colorSpace());
++            inner.dst->prepareClone(l.dst);
++            drawLevel(inner, child, stop, includeStop, rect);
++            closeStack(inner, rect);
++            KisLayer *group = qobject_cast<KisLayer*>(child.data());
++            if (group) {
++                Q_FOREACH (KisEffectMaskSP mask, group->effectMasks()) {
++                    mask->apply(inner.dst, rect, rect, KisNode::N_FILTHY, KisRenderPassFlags());
++                }
++            }
++            KisPainter gc(l.dst);
++            gc.setCompositeOpId(child->compositeOpId());
++            gc.setOpacityU8(child->opacity());
++            gc.setChannelFlags(child->projectionLeaf()->channelFlags());
++            gc.bitBlt(rect.topLeft(), inner.dst, rect);
++            return true;
++        }
++
++        KisPainter gc(l.dst);
++        child->projectionPlane()->apply(&gc, rect);
++
++        if (child == stop) return true;
++    }
++    return false;
++}
++
++} // namespace detail
++
++inline KisPaintDeviceSP renderUpTo(KisImageSP image, KisNodeSP stop, const QRect &rect, bool includeStop)
++{
++    KisNodeSP root = image->root();
++    detail::Level l;
++    l.dst = new KisPaintDevice(image->colorSpace());
++    if (root->original()) {
++        l.dst->setDefaultPixel(root->original()->defaultPixel());
++    }
++    detail::drawLevel(l, root, stop, includeStop, rect);
++    detail::closeStack(l, rect);
++    return l.dst;
++}
++
++/// the pixels an adjustment layer's projection would hold (whole image),
++/// for code that reads them outside of the merger (conversion, export...)
++inline KisPaintDeviceSP layerPixels(KisImageSP image, KisAdjustmentLayer *layer)
++{
++    const QRect rect = image->bounds();
++    KisPaintDeviceSP below = renderUpTo(image, layer, rect, false);
++    KisPaintDeviceSP dst = new KisPaintDevice(below->colorSpace());
++    renderLayerPixels(layer, below, dst, rect);
++    return dst;
++}
++
++/// \p layer's projection, or its pixels rendered now if it is in place
++inline KisPaintDeviceSP projectionOrPixels(KisNodeSP node)
++{
++    KisAdjustmentLayer *adjustment = qobject_cast<KisAdjustmentLayer*>(node.data());
++    if (adjustment && isInPlace(adjustment) && adjustment->image()) {
++        return layerPixels(adjustment->image().toStrongRef(), adjustment);
++    }
++    return node->projection();
++}
++
++} // namespace psInPlace
++
++#endif // KIS_PS_ADJUSTMENT_INPLACE_H
+diff --git a/libs/psd/psd_layer_section.cpp b/libs/psd/psd_layer_section.cpp
+index 2c65bab..ae525fa 100644
+--- a/libs/psd/psd_layer_section.cpp
++++ b/libs/psd/psd_layer_section.cpp
+@@ -55,6 +55,7 @@
+ #include <kis_ps_clipping.h>
+ #include "psd_ps_adjustments.h"
+ #include <KoCompositeOpRegistry.h>
++#include "kis_ps_adjustment_inplace.h"
+ 
+ PSDLayerMaskSection::PSDLayerMaskSection(const PSDHeader &header)
+     : globalInfoSection(header)
+@@ -902,6 +903,11 @@ void PSDLayerMaskSection::writePsdImpl(QIODevice &io, KisNodeSP rootLayer, psd_c
+                     nodeIrrelevant = false;
+                     nodeName = node->name();
+                     layerContentDevice = onlyTransparencyMask ? node->original() : node->projection();
++                    // ps_tools patch (0023): an in-place adjustment layer has
++                    // no stored pixels (used if it has no PSD counterpart)
++                    if (!onlyTransparencyMask) {
++                        layerContentDevice = psInPlace::projectionOrPixels(node);
++                    }
+ 
+                     // ps_tools patch: an adjustment layer with a Photoshop
+                     // counterpart is written as a real adjustment layer - no
+diff --git a/libs/ui/kis_layer_manager.cc b/libs/ui/kis_layer_manager.cc
+index 483a2a7..23dd547 100644
+--- a/libs/ui/kis_layer_manager.cc
++++ b/libs/ui/kis_layer_manager.cc
+@@ -101,6 +101,7 @@
+ 
+ #include "KisSaveGroupVisitor.h"
+ #include <kis_asl_layer_style_serializer.h>
++#include "kis_ps_adjustment_inplace.h"
+ 
+ 
+ KisLayerManager::KisLayerManager(KisViewManager * view)
+@@ -262,7 +263,8 @@ void KisLayerManager::layerProperties()
+     KisFileLayerSP fileLayer = KisFileLayerSP(dynamic_cast<KisFileLayer*>(layer.data()));
+ 
+     if (adjustmentLayer && !multipleLayersSelected) {
+-        KisPaintDeviceSP dev = adjustmentLayer->projection();
++        // ps_tools patch (0023): an in-place adjustment layer stores no pixels
++        KisPaintDeviceSP dev = psInPlace::projectionOrPixels(adjustmentLayer);
+ 
+         KisDlgAdjLayerProps dlg(adjustmentLayer, adjustmentLayer.data(), dev, m_view, adjustmentLayer->filter().data(), adjustmentLayer->name(), i18n("Filter Layer Properties"), m_view->mainWindow(), "dlgadjlayerprops");
+         dlg.resize(dlg.minimumSizeHint());
+@@ -498,7 +500,11 @@ void KisLayerManager::convertNodeToPaintLayer(KisNodeSP source)
+     KIS_SAFE_ASSERT_RECOVER_RETURN(source->isEditable(false));
+ 
+     KisLayer *srcLayer = qobject_cast<KisLayer*>(source.data());
+-    if (srcLayer && (srcLayer->inherits("KisGroupLayer") || srcLayer->layerStyle() || srcLayer->childCount() > 0)) {
++    // ps_tools patch (0023): an in-place adjustment layer (masks included)
++    // is converted from its rendered pixels - flattening it alone would
++    // filter an empty image
++    if (srcLayer && !psInPlace::isInPlace(srcLayer) &&
++        (srcLayer->inherits("KisGroupLayer") || srcLayer->layerStyle() || srcLayer->childCount() > 0)) {
+         image->flattenLayer(srcLayer);
+         return;
+     }
+diff --git a/libs/ui/kis_node_manager.cpp b/libs/ui/kis_node_manager.cpp
+index 570d9d8..ec79fd3 100644
+--- a/libs/ui/kis_node_manager.cpp
++++ b/libs/ui/kis_node_manager.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "kis_node_manager.h"
++#include "kis_ps_adjustment_inplace.h"
+ #include "KisNodeRefreshStrokeStrategy.h"
+ 
+ #include <QStandardPaths>
+@@ -1355,7 +1356,7 @@ void KisNodeManager::saveNodeAsImage()
+         return;
+     }
+ 
+-    KisPaintDeviceSP saveDevice = node->projection();
++    KisPaintDeviceSP saveDevice = psInPlace::projectionOrPixels(node);   // ps_tools patch (0023)
+ 
+     if (!saveDevice) {
+         m_d->view->showFloatingMessage(i18nc("warning message when trying to export a transform mask", "Layer has no pixel data"), QIcon());
+diff --git a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
+index abdd23b..4e6a811 100644
+--- a/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
++++ b/libs/ui/tool/KisAsyncColorSamplerHelper.cpp
+@@ -35,6 +35,7 @@
+ #include "kis_projection_leaf.h"
+ #include "kis_abstract_projection_plane.h"
+ #include "kis_ps_clipping.h"
++#include "kis_ps_adjustment_inplace.h"
+ 
+ 
+ namespace {
+@@ -51,118 +52,8 @@ QColor colorWithAlpha(QColor color, int alpha)
+ 
+ namespace psSampleBelow {
+ 
+-/**
+- * The image as if every layer above \p stop were hidden, only in \p rect
+- * (the few pixels under the sampler). The layers below \p stop and \p stop
+- * itself are drawn with their own projection planes (their projections do
+- * not depend on the layers above), groups that contain \p stop are drawn
+- * again from their children up to \p stop. Clipping stacks work like in
+- * the merger (kis_async_merger.cpp); a Pass Through group adds its layers
+- * straight to its parent's level.
+- */
+-struct Level {
+-    KisPaintDeviceSP dst;
+-    KisNodeSP stackBase;
+-    KisPaintDeviceSP below;         // the level's device while a stack is open
+-};
+-
+-void closeStack(Level &l, const QRect &rect)
+-{
+-    if (!l.stackBase) return;
+-    KisPaintDeviceSP stack = l.dst;
+-    l.dst = l.below;
+-    if (l.stackBase->projectionLeaf()->visible()) {
+-        KisPainter gc(l.dst);
+-        gc.setCompositeOpId(l.stackBase->compositeOpId());
+-        gc.setOpacityU8(OPACITY_OPAQUE_U8);
+-        gc.setChannelFlags(l.stackBase->projectionLeaf()->channelFlags());
+-        gc.bitBlt(rect.topLeft(), stack, rect);
+-    }
+-    l.stackBase = 0;
+-    l.below = 0;
+-}
+-
+-void beforeLayer(Level &l, KisNodeSP node, const QRect &rect)
+-{
+-    if (l.stackBase && !psClip::inStackOf(node.data(), l.stackBase)) {
+-        closeStack(l, rect);
+-    }
+-    if (!l.stackBase && psClip::opensStack(node.data())) {
+-        l.stackBase = node;
+-        l.below = l.dst;
+-        l.dst = new KisPaintDevice(l.below->colorSpace());
+-    }
+-}
+-
+-bool contains(KisNodeSP group, KisNodeSP node)
+-{
+-    for (KisNodeSP n = node; n; n = n->parent()) {
+-        if (n == group) return true;
+-    }
+-    return false;
+-}
+-
+-/// draws the children of \p parent into \p l up to \p stop; true if \p stop was met
+-bool drawLevel(Level &l, KisNodeSP parent, KisNodeSP stop, const QRect &rect)
+-{
+-    for (KisNodeSP child = parent->firstChild(); child; child = child->nextSibling()) {
+-        if (!child->inherits("KisLayer")) continue;            // masks
+-
+-        const bool holdsStop = child != stop && contains(child, stop);
+-        if (child != stop && !holdsStop && !child->projectionLeaf()->visible()) continue;
+-        if ((child == stop || holdsStop) && !child->projectionLeaf()->visible()) {
+-            return true;                                        // hidden: nothing of it shows
+-        }
+-
+-        if (holdsStop && psClip::isPassThroughGroup(child.data())) {
+-            // its layers belong to this level
+-            if (drawLevel(l, child, stop, rect)) return true;
+-            continue;
+-        }
+-
+-        beforeLayer(l, child, rect);
+-
+-        if (holdsStop) {
+-            // an isolated group with the stop inside: its content up to the
+-            // stop, its masks, then composited like the group
+-            Level inner;
+-            inner.dst = new KisPaintDevice(l.dst->colorSpace());
+-            drawLevel(inner, child, stop, rect);
+-            closeStack(inner, rect);
+-            KisLayer *group = qobject_cast<KisLayer*>(child.data());
+-            if (group) {
+-                Q_FOREACH (KisEffectMaskSP mask, group->effectMasks()) {
+-                    mask->apply(inner.dst, rect, rect, KisNode::N_FILTHY, KisRenderPassFlags());
+-                }
+-            }
+-            KisPainter gc(l.dst);
+-            gc.setCompositeOpId(child->compositeOpId());
+-            gc.setOpacityU8(child->opacity());
+-            gc.setChannelFlags(child->projectionLeaf()->channelFlags());
+-            gc.bitBlt(rect.topLeft(), inner.dst, rect);
+-            return true;
+-        }
+-
+-        KisPainter gc(l.dst);
+-        child->projectionPlane()->apply(&gc, rect);
+-
+-        if (child == stop) return true;
+-    }
+-    return false;
+-}
+-
+-KisPaintDeviceSP render(KisImageSP image, KisNodeSP stop, const QRect &rect)
+-{
+-    KisNodeSP root = image->root();
+-    Level l;
+-    l.dst = new KisPaintDevice(image->colorSpace());
+-    if (root->original()) {
+-        l.dst->setDefaultPixel(root->original()->defaultPixel());
+-    }
+-    drawLevel(l, root, stop, rect);
+-    closeStack(l, rect);
+-    return l.dst;
+-}
++// the image up to the current layer: psInPlace::renderUpTo (libs/image,
++// kis_ps_adjustment_inplace.h, patch 0023 - it used to live here)
+ 
+ /// a job whose device holds image (level 0) pixels: the point is not
+ /// scaled for a lower level of detail
+@@ -722,7 +613,7 @@ void KisAsyncColorSamplerHelper::slotAddSamplingJob(const QPointF &docPoint)
+         if (node && node->parent()) {
+             const int r = qMax(1, m_d->sampleRadius);
+             const QRect rect(imagePoint.x() - r, imagePoint.y() - r, 2 * r + 1, 2 * r + 1);
+-            KisPaintDeviceSP below = psSampleBelow::render(image, node, rect);
++            KisPaintDeviceSP below = psInPlace::renderUpTo(image, node, rect, true);
+             const KoColor currentColor =
+                 m_d->canvas->resourceManager()->koColorResource(m_d->sampleResourceId);
+             m_d->strokesFacade()->addJob(m_d->strokeId,
+diff --git a/libs/ui/tool/kis_tool_paint.cc b/libs/ui/tool/kis_tool_paint.cc
+index ad19074..9c594c8 100644
+--- a/libs/ui/tool/kis_tool_paint.cc
++++ b/libs/ui/tool/kis_tool_paint.cc
+@@ -7,6 +7,9 @@
+ 
+ #include "kis_tool_paint.h"
+ 
++#include <KSharedConfig>
++#include <KConfigGroup>
++
+ #include <algorithm>
+ 
+ #include <QWidget>
+@@ -288,7 +291,19 @@ void KisToolPaint::activateAlternateAction(AlternateAction action)
+         return;
+     }
+ 
+-    const bool sampleCurrentLayer = action == SampleFgNode || action == SampleBgNode;
++    /**
++     * ps_tools patch (0023): like Photoshop's Alt with a brush, sampling
++     * follows the Color Sampler tool's "Sample" setting (Current Layer /
++     * Current & Below / All Layers) whichever sampling shortcut is used;
++     * Sample Size (radius) is shared already
++     */
++    KisToolUtils::ColorSamplerConfig config;
++    config.load();
++    const bool sampleCurrentLayer = !config.sampleMerged;
++    const bool currentAndBelow = sampleCurrentLayer &&
++        KSharedConfig::openConfig()->group("KritaPS").readEntry("colorSamplerCurrentAndBelow", false);
++    m_colorSamplerHelper.setProperty("psSampleCurrentAndBelow", currentAndBelow);
++
+     const bool sampleFgColor = action == SampleFgNode || action == SampleFgImage;
+     m_colorSamplerHelper.activate(sampleCurrentLayer, sampleFgColor);
+ }

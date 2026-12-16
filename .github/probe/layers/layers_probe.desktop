@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=layers_probe
+X-Python-2-Compatible=false
+Name=Layers probe (CI)
+Comment=Checks the Photoshop Layers panel and layer commands of Krita PS, then quits

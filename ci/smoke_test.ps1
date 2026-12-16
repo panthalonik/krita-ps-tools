@@ -62,4 +62,7 @@ if ($json.filters -contains 'pscameraraw' -and -not $json.ok_camera_raw) { Write
 if (-not $json.ok_psd_pixels) { Write-Host 'FAIL: PSD export + import changed layer pixels (see "psd_pixels" in smoke.json)'; exit 1 }
 if (-not $json.ok_grey_png) { Write-Host 'FAIL: 16-bit grey PNG profile / pixels (see "grey_png" in smoke.json)'; exit 1 }
 if (-not $json.ok_import) { Write-Host 'FAIL: the PSD did not import back with adjustment layers / clipping / Blend If'; exit 1 }
+if ($json.engine_level -ge 12 -and -not $json.ok_blendif_kra) { Write-Host 'FAIL: Blend If as a layer property (see "blendif_kra" in smoke.json)'; exit 1 }
+if ($json.engine_level -ge 14 -and -not $json.ok_psd_mask_params) { Write-Host 'FAIL: mask Density / Feather / disabled through PSD (see "psd_mask_params" in smoke.json)'; exit 1 }
+if ($json.engine_level -ge 15 -and -not $json.ok_adjustment_kind_kra) { Write-Host 'FAIL: the Photoshop kind of an adjustment layer is not kept in .kra'; exit 1 }
 exit $psdStatus

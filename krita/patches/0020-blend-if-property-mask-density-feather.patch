@@ -1,0 +1,956 @@
+diff --git a/libs/image/kis_mask.cc b/libs/image/kis_mask.cc
+index 2afe6a7..5a765e0 100644
+--- a/libs/image/kis_mask.cc
++++ b/libs/image/kis_mask.cc
+@@ -33,6 +33,11 @@
+ #include "kis_raster_keyframe_channel.h"
+ #include "KisSafeNodeProjectionStore.h"
+ #include "kis_ps_blend_if.h"
++#include "kis_gaussian_kernel.h"
++#include "kis_sequential_iterator.h"
++#include "KisImageResolutionProxy.h"
++#include <QtMath>
++#include <QBitArray>
+ #include "kis_group_layer.h"
+ 
+ 
+@@ -288,6 +293,51 @@ bool KisMask::paintsOutsideSelection() const
+     return false;
+ }
+ 
++namespace {
++/**
++ * ps_tools patch (0021): Photoshop's Density and Feather of a layer mask -
++ * node properties "ps-mask-density" (0..100 %) and "ps-mask-feather"
++ * (pixels) of a transparency mask.
++ */
++bool psMaskEffects(const KisMask *mask, int &density, qreal &feather)
++{
++    if (!mask->inherits("KisTransparencyMask")) return false;
++    density = qBound(0, mask->nodeProperties().intProperty(QStringLiteral("ps-mask-density"), 100), 100);
++    feather = qBound(0.0, mask->nodeProperties().doubleProperty(QStringLiteral("ps-mask-feather"), 0.0), 1000.0);
++    return density < 100 || feather > 0.0;
++}
++
++KisSelectionSP psMaskWithEffects(KisSelectionSP selection, const QRect &rect, int density, qreal feather)
++{
++    KisPixelSelectionSP src = selection->pixelSelection();
++    KisSelectionSP result = new KisSelection(src, KritaUtils::CopySnapshot,
++                                             src->defaultBounds(), selection->resolutionProxy());
++    KisPixelSelectionSP dst = result->pixelSelection();
++
++    const int lod = src->defaultBounds()->currentLevelOfDetail();
++    const qreal radius = feather / qreal(1 << qMax(0, lod));
++    if (radius > 0.0) {
++        // Photoshop's Feather: a Gaussian blur of the mask
++        KisGaussianKernel::applyGaussian(dst, rect, radius, radius, QBitArray(), nullptr);
++    }
++    if (density < 100) {
++        // Photoshop's Density: black becomes (100 - density)% gray
++        const int keep = density * 255 / 100;
++        quint8 lut[256];
++        for (int v = 0; v < 256; v++) {
++            lut[v] = quint8(255 - ((255 - v) * keep + 127) / 255);
++        }
++        KisSequentialIterator it(dst, rect);
++        while (it.nextPixel()) {
++            quint8 *p = it.rawData();
++            *p = lut[*p];
++        }
++    }
++    return result;
++}
++
++} // namespace
++
+ void KisMask::apply(KisPaintDeviceSP projection, const QRect &applyRect, const QRect &needRect, PositionToFilthy maskPos, KisRenderPassFlags flags) const
+ {
+     // ps_tools patch: a "Blend If (...)" mask only carries the settings of
+@@ -333,6 +383,14 @@ void KisMask::apply(KisPaintDeviceSP projection, const QRect &applyRect, const Q
+                 m_d->safeProjection->releaseDevice();
+             }
+ 
++            // ps_tools patch (0021): Photoshop's Density and Feather of a
++            // layer mask - applied to a copy of the mask, live
++            int density = 100;
++            qreal feather = 0.0;
++            if (psMaskEffects(this, density, feather)) {
++                effectiveSelection = psMaskWithEffects(effectiveSelection, applyRect, density, feather);
++            }
++
+             mergeInMaskInternal(projection, effectiveSelection, applyRect, needRect, maskPos, flags);
+         }
+ 
+@@ -379,6 +437,15 @@ QRect KisMask::needRect(const QRect &rect,  PositionToFilthy pos) const
+     if (psBlendIf::isSettingsMask(this)) {
+         return resultRect;
+     }
++    // ps_tools patch (0021): with Density or Feather the mask reaches beyond
++    // its own pixels (a lower density shows the layer everywhere)
++    {
++        int density = 100;
++        qreal feather = 0.0;
++        if (psMaskEffects(this, density, feather)) {
++            return resultRect;
++        }
++    }
+     if (m_d->selection) {
+         QRect selectionExtent = m_d->selection->selectedRect();
+ 
+@@ -397,6 +464,15 @@ QRect KisMask::needRect(const QRect &rect,  PositionToFilthy pos) const
+ 
+ QRect KisMask::changeRect(const QRect &rect, PositionToFilthy pos) const
+ {
++    // ps_tools patch (0021): a feathered mask spreads a change of its own
++    // pixels over the blur radius
++    int density = 100;
++    qreal feather = 0.0;
++    if (pos == N_FILTHY && psMaskEffects(this, density, feather) && feather > 0.0) {
++        const int lod = m_d->selection ? m_d->selection->pixelSelection()->defaultBounds()->currentLevelOfDetail() : 0;
++        const int margin = qCeil(3.0 * feather / qreal(1 << qMax(0, lod))) + 1;
++        return rect.adjusted(-margin, -margin, margin, margin);
++    }
+     return KisMask::needRect(rect, pos);
+ }
+ 
+diff --git a/libs/image/kis_ps_blend_if.h b/libs/image/kis_ps_blend_if.h
+index 8bb1c36..5b8f89a 100644
+--- a/libs/image/kis_ps_blend_if.h
++++ b/libs/image/kis_ps_blend_if.h
+@@ -1,16 +1,21 @@
+ /*
+  *  Photoshop "Blend If" in the compositing engine (ps_tools patch).
+  *
+- *  The settings live in the name of a transparency mask of the layer, the
+- *  same text the ps_tools Python plugin has always used, so documents stay
+- *  compatible with the official Krita (where the plugin computes the mask
+- *  pixels itself):
++ *  The settings are a property of the layer (patches/0020, node property
++ *  "ps-blend-if", saved in .kra as the layer attribute of the same name),
++ *  like Photoshop's Blending Options: for each of Gray, Red, Green and Blue
++ *  two split sliders, "This Layer" and "Underlying Layer" (levels 0..255):
+  *
+- *      Blend If (Gray | b0/b1 w0/w1 | b0/b1 w0/w1)
+- *                       This Layer    Underlying Layer      (levels 0..255)
++ *      Gray 0/0 255/255 | 128/128 255/255; Red 30/60 255/255 | 0/0 255/255
+  *
+- *  In Krita PS such a mask is only a carrier of the settings: its pixels are
+- *  ignored (KisMask::apply), and the layer's pixels are faded while the layer
++ *  (only the channels that change something are written). A pixel's opacity
++ *  is multiplied by the factor of every channel, like in Photoshop.
++ *
++ *  Older documents keep the settings of one channel in the name of a
++ *  transparency mask, "Blend If (Gray | b0/b1 w0/w1 | b0/b1 w0/w1)" - the
++ *  text the ps_tools Python plugin has always used. Such a mask is still
++ *  understood (and turned into the property when a .kra file is opened); its
++ *  pixels are ignored (KisMask::apply), and the layer's pixels are faded while the layer
+  *  is composited onto what is below it (KisLayerProjectionPlane), from the
+  *  layer's own colour ("This Layer") and the colour of the image right below
+  *  it ("Underlying Layer"), pixel by pixel, exactly like Photoshop. Nothing
+@@ -27,6 +32,8 @@
+ #include <QLatin1String>
+ #include <QRect>
+ #include <QString>
++#include <QStringList>
++#include <KoProperties.h>
+ #include <QVector>
+ #include <QtGlobal>
+ 
+@@ -55,12 +62,35 @@ struct Range {
+     }
+ };
+ 
++/// The layer property holding the settings (see the text format above).
++inline QString propertyName() { return QStringLiteral("ps-blend-if"); }
++
++/// Channels: 0 gray (the composite), 1 red, 2 green, 3 blue.
++inline const char *channelName(int c)
++{
++    static const char *names[4] = {"Gray", "Red", "Green", "Blue"};
++    return names[qBound(0, c, 3)];
++}
++
++inline int channelFromName(const QString &name)
++{
++    for (int c = 0; c < 4; c++) {
++        if (name.compare(QLatin1String(channelName(c)), Qt::CaseInsensitive) == 0) return c;
++    }
++    return -1;
++}
++
+ struct Settings {
+-    int channel = 0;            // 0 gray, 1 red, 2 green, 3 blue
+-    Range self;                 // "This Layer"
+-    Range under;                // "Underlying Layer"
++    Range self[4];              // "This Layer": gray, red, green, blue
++    Range under[4];             // "Underlying Layer"
+ 
+-    bool active() const { return !(self.neutral() && under.neutral()); }
++    bool active() const
++    {
++        for (int c = 0; c < 4; c++) {
++            if (!self[c].neutral() || !under[c].neutral()) return true;
++        }
++        return false;
++    }
+ };
+ 
+ inline bool hasPrefix(const QString &name)
+@@ -68,35 +98,80 @@ inline bool hasPrefix(const QString &name)
+     return name.startsWith(QLatin1String("Blend If ("));
+ }
+ 
+-/// Parses the mask name. False when it is not a Blend If mask name.
++/// "b0/b1 w0/w1" -> range (values clamped to 0..255, b1 >= b0, w1 >= w0)
++inline bool parseRange(const QString &text, Range &r)
++{
++    int v[4];
++    const QByteArray t = text.trimmed().toLatin1();
++    if (std::sscanf(t.constData(), "%d/%d %d/%d", &v[0], &v[1], &v[2], &v[3]) != 4) return false;
++    for (int i = 0; i < 4; i++) v[i] = qBound(0, v[i], 255);
++    r.b0 = float(v[0]);
++    r.b1 = float(qMax(v[0], v[1]));
++    r.w0 = float(v[2]);
++    r.w1 = float(qMax(v[2], v[3]));
++    return true;
++}
++
++inline QString rangeText(const Range &r)
++{
++    return QString("%1/%2 %3/%4").arg(int(r.b0)).arg(int(r.b1)).arg(int(r.w0)).arg(int(r.w1));
++}
++
++/// Parses an old Blend If mask name (one channel). False when it is not a
++/// Blend If mask name.
+ inline bool parse(const QString &name, Settings &s)
+ {
+-    if (!hasPrefix(name)) return false;
+-    const QByteArray text = name.toLatin1();
+-    char channel[16] = {0};
+-    int v[8];
+-    const int n = std::sscanf(text.constData(),
+-                              "Blend If (%15[A-Za-z] | %d/%d %d/%d | %d/%d %d/%d)",
+-                              channel, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+-    if (n != 9) return false;
+-    const QLatin1String c(channel);
+-    if (c == QLatin1String("Gray")) s.channel = 0;
+-    else if (c == QLatin1String("Red")) s.channel = 1;
+-    else if (c == QLatin1String("Green")) s.channel = 2;
+-    else if (c == QLatin1String("Blue")) s.channel = 3;
+-    else return false;
+-    for (int i = 0; i < 8; i++) v[i] = qBound(0, v[i], 255);
+-    Range *ranges[2] = {&s.self, &s.under};
+-    for (int k = 0; k < 2; k++) {
+-        Range &r = *ranges[k];
+-        r.b0 = float(v[k * 4 + 0]);
+-        r.b1 = float(qMax(v[k * 4 + 0], v[k * 4 + 1]));
+-        r.w0 = float(v[k * 4 + 2]);
+-        r.w1 = float(qMax(v[k * 4 + 2], v[k * 4 + 3]));
++    if (!hasPrefix(name) || !name.endsWith(QLatin1Char(')'))) return false;
++    const QStringList parts = name.mid(10, name.size() - 11).split(QLatin1Char('|'));
++    if (parts.size() != 3) return false;
++    const int c = channelFromName(parts[0].trimmed());
++    if (c < 0) return false;
++    Range self, under;
++    if (!parseRange(parts[1], self) || !parseRange(parts[2], under)) return false;
++    s = Settings();
++    s.self[c] = self;
++    s.under[c] = under;
++    return true;
++}
++
++/// The property text of the settings ("" when they change nothing).
++inline QString toText(const Settings &s)
++{
++    QStringList channels;
++    for (int c = 0; c < 4; c++) {
++        if (s.self[c].neutral() && s.under[c].neutral()) continue;
++        channels << QString("%1 %2 | %3").arg(QLatin1String(channelName(c)),
++                                              rangeText(s.self[c]), rangeText(s.under[c]));
++    }
++    return channels.join(QStringLiteral("; "));
++}
++
++/// Parses the property text. False when it is not valid.
++inline bool fromText(const QString &text, Settings &s)
++{
++    s = Settings();
++    if (text.trimmed().isEmpty()) return true;
++    Q_FOREACH (const QString &part, text.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
++        const QString t = part.trimmed();
++        const int space = t.indexOf(QLatin1Char(' '));
++        if (space < 0) return false;
++        const int c = channelFromName(t.left(space));
++        const QStringList ranges = t.mid(space + 1).split(QLatin1Char('|'));
++        if (c < 0 || ranges.size() != 2) return false;
++        if (!parseRange(ranges[0], s.self[c]) || !parseRange(ranges[1], s.under[c])) return false;
+     }
+     return true;
+ }
+ 
++/// The settings kept in the layer's property (false: none / not valid).
++inline bool layerSettings(const KisNode *node, Settings &s)
++{
++    if (!node) return false;
++    const QString text = node->nodeProperties().stringProperty(propertyName());
++    if (text.isEmpty()) return false;
++    return fromText(text, s);
++}
++
+ /// A transparency mask whose name holds Blend If settings (even neutral ones).
+ inline bool isSettingsMask(const KisNode *node)
+ {
+@@ -105,11 +180,13 @@ inline bool isSettingsMask(const KisNode *node)
+     return parse(node->name(), s);
+ }
+ 
+-/// The settings of the first visible Blend If mask of the layer. False when
+-/// there is none, or when it changes nothing.
++/// The Blend If of the layer: its property, else (older documents) the
++/// first visible Blend If mask. False when there is none, or when it
++/// changes nothing.
+ inline bool findSettings(const KisNode *layer, Settings &s)
+ {
+     if (!layer) return false;
++    if (layerSettings(layer, s)) return s.active();
+     for (KisNodeSP child = layer->firstChild(); child; child = child->nextSibling()) {
+         if (!child->visible() || !child->inherits("KisTransparencyMask")) continue;
+         if (parse(child->name(), s)) return s.active();
+@@ -209,18 +286,26 @@ inline int integerLevel(int channel, const quint8 *px, int step)
+ inline void apply(const Settings &s, KisPaintDeviceSP layer, KisPaintDeviceSP below, const QRect &rect)
+ {
+     if (rect.isEmpty() || !layer) return;
+-    const bool useSelf = !s.self.neutral();
+-    const bool useUnder = !s.under.neutral() && below;
+-    if (!useSelf && !useUnder) return;
++
++    // the channels that change something
++    int selfChannels[4], underChannels[4];
++    int nSelf = 0, nUnder = 0;
++    for (int c = 0; c < 4; c++) {
++        if (!s.self[c].neutral()) selfChannels[nSelf++] = c;
++        if (!s.under[c].neutral() && below) underChannels[nUnder++] = c;
++    }
++    if (!nSelf && !nUnder) return;
+ 
+     // fast path: 8 / 16 bit RGBA - a 256 entry table per slider pair
+     int lpx = 0, lstep = 0, bpx = 0, bstep = 0;
+     if (integerLayout(layer->colorSpace(), lpx, lstep) &&
+-        (!useUnder || integerLayout(below->colorSpace(), bpx, bstep))) {
+-        float selfLut[256], underLut[256];
++        (!nUnder || integerLayout(below->colorSpace(), bpx, bstep))) {
++        float selfLut[4][256], underLut[4][256];
+         for (int v = 0; v < 256; v++) {
+-            selfLut[v] = s.self.factor(float(v));
+-            underLut[v] = s.under.factor(float(v));
++            for (int c = 0; c < 4; c++) {
++                selfLut[c][v] = s.self[c].factor(float(v));
++                underLut[c][v] = s.under[c].factor(float(v));
++            }
+         }
+         const KoColorSpace *lcs = layer->colorSpace();
+         const int w = rect.width();
+@@ -232,7 +317,7 @@ inline void apply(const Settings &s, KisPaintDeviceSP layer, KisPaintDeviceSP be
+             const int n = w * h;
+             lbuf.resize(n * lpx);
+             layer->readBytes(lbuf.data(), rect.left(), y, w, h);
+-            if (useUnder) {
++            if (nUnder) {
+                 bbuf.resize(n * bpx);
+                 below->readBytes(bbuf.data(), rect.left(), y, w, h);
+             }
+@@ -242,8 +327,15 @@ inline void apply(const Settings &s, KisPaintDeviceSP layer, KisPaintDeviceSP be
+             const quint8 *bp = bbuf.constData();
+             float *f = factor.data();
+             for (int i = 0; i < n; i++, lp += lpx, bp += bpx) {
+-                float v = useSelf ? selfLut[integerLevel(s.channel, lp, lstep)] : 1.0f;
+-                if (useUnder) v *= underLut[integerLevel(s.channel, bp, bstep)];
++                float v = 1.0f;
++                for (int k = 0; k < nSelf; k++) {
++                    const int c = selfChannels[k];
++                    v *= selfLut[c][integerLevel(c, lp, lstep)];
++                }
++                for (int k = 0; k < nUnder; k++) {
++                    const int c = underChannels[k];
++                    v *= underLut[c][integerLevel(c, bp, bstep)];
++                }
+                 f[i] = v;
+                 changes = changes || v < 1.0f;
+             }
+@@ -255,7 +347,7 @@ inline void apply(const Settings &s, KisPaintDeviceSP layer, KisPaintDeviceSP be
+     }
+ 
+     const KoColorSpace *lcs = layer->colorSpace();
+-    const KoColorSpace *bcs = useUnder ? below->colorSpace() : nullptr;
++    const KoColorSpace *bcs = nUnder ? below->colorSpace() : nullptr;
+     const int lps = int(lcs->pixelSize());
+     const int bps = bcs ? int(bcs->pixelSize()) : 0;
+     const int w = rect.width();
+@@ -271,15 +363,25 @@ inline void apply(const Settings &s, KisPaintDeviceSP layer, KisPaintDeviceSP be
+         layer->readBytes(lbuf.data(), rect.left(), y, w, h);
+         factor.fill(1.0f, n);
+         rgb.resize(n * 3);
+-        if (useSelf) {
++        if (nSelf) {
+             readRgb(lcs, lbuf.constData(), n, rgb.data(), scratch);
+-            for (int i = 0; i < n; i++) factor[i] *= s.self.factor(level(s.channel, rgb.constData() + i * 3));
++            for (int i = 0; i < n; i++) {
++                for (int k = 0; k < nSelf; k++) {
++                    const int c = selfChannels[k];
++                    factor[i] *= s.self[c].factor(level(c, rgb.constData() + i * 3));
++                }
++            }
+         }
+-        if (useUnder) {
++        if (nUnder) {
+             bbuf.resize(n * bps);
+             below->readBytes(bbuf.data(), rect.left(), y, w, h);
+             readRgb(bcs, bbuf.constData(), n, rgb.data(), scratch);
+-            for (int i = 0; i < n; i++) factor[i] *= s.under.factor(level(s.channel, rgb.constData() + i * 3));
++            for (int i = 0; i < n; i++) {
++                for (int k = 0; k < nUnder; k++) {
++                    const int c = underChannels[k];
++                    factor[i] *= s.under[c].factor(level(c, rgb.constData() + i * 3));
++                }
++            }
+         }
+         bool changes = false;
+         for (int i = 0; i < n && !changes; i++) changes = factor[i] < 1.0f;
+diff --git a/libs/image/kis_ps_layers.h b/libs/image/kis_ps_layers.h
+index 906176e..31b86d3 100644
+--- a/libs/image/kis_ps_layers.h
++++ b/libs/image/kis_ps_layers.h
+@@ -25,6 +25,10 @@
+ 
+ #include <QHash>
+ #include <QList>
++#include <functional>
++
++#include <kis_assert.h>
++#include <klocalizedstring.h>
+ 
+ #include <kundo2command.h>
+ 
+@@ -33,6 +37,7 @@
+ #include "kis_layer.h"
+ #include "kis_ps_blend_if.h"
+ #include "kis_ps_clipping.h"
++#include "kis_group_layer.h"
+ #include "kis_layer_properties_icons.h"
+ #include "kis_command_utils.h"
+ #include "commands/kis_node_property_list_command.h"
+@@ -233,6 +238,119 @@ struct MoveClipRules
+ 
+ typedef QSharedPointer<MoveClipRules> MoveClipRulesSP;
+ 
++/**
++ * Blend If is a property of the layer (patches/0020, see kis_ps_blend_if.h).
++ * Sets it and redraws: a group with Blend If is drawn isolated
++ * (kis_ps_clipping.h), so groups are re-checked too.
++ */
++inline void setBlendIfTextNoRedraw(KisNodeSP node, const QString &text)
++{
++    if (!node) return;
++    node->setNodeProperty(psBlendIf::propertyName(), text);
++    psClip::updateGroupsAround(node.data());
++    if (KisGroupLayer *group = qobject_cast<KisGroupLayer *>(node.data())) {
++        group->updatePsClipping();
++    }
++}
++
++inline void setBlendIfText(KisNodeSP node, const QString &text)
++{
++    if (!node) return;
++    setBlendIfTextNoRedraw(node, text);
++    node->setDirty();
++}
++
++/// Undoable change of a layer's Blend If.
++class BlendIfCommand : public KUndo2Command
++{
++public:
++    BlendIfCommand(KisNodeSP node, const QString &newText, KUndo2Command *parent = nullptr)
++        : KUndo2Command(kundo2_i18n("Blend If"), parent),
++          m_node(node),
++          m_old(node->nodeProperties().stringProperty(psBlendIf::propertyName())),
++          m_new(newText)
++    {
++    }
++    void redo() override { setBlendIfText(m_node, m_new); }
++    void undo() override { setBlendIfText(m_node, m_old); }
++private:
++    KisNodeSP m_node;
++    QString m_old;
++    QString m_new;
++};
++
++/**
++ * patches/0021: Density / Feather of a layer mask (node properties, see
++ * KisMask::apply). Sets the property and redraws the layer the mask is on
++ * (a lower density or a feather reach beyond the mask's own pixels).
++ */
++inline void setMaskPropertyNoRedraw(KisNodeSP mask, const QString &name, const QVariant &value)
++{
++    if (!mask) return;
++    mask->setNodeProperty(name, value);
++}
++
++inline KisNodeSP maskRedrawTarget(KisNodeSP mask)
++{
++    return mask && mask->parent() ? mask->parent() : mask;
++}
++
++/// Undoable change of a node property that changes how the node looks.
++class NodePropertyCommand : public KUndo2Command
++{
++public:
++    NodePropertyCommand(KisNodeSP node, const QString &name, const QVariant &value,
++                        const KUndo2MagicString &text, KUndo2Command *parent = nullptr)
++        : KUndo2Command(text, parent),
++          m_node(node),
++          m_name(name),
++          m_old(node->nodeProperties().property(name)),
++          m_new(value)
++    {
++    }
++    void redo() override { apply(m_new); }
++    void undo() override { apply(m_old); }
++private:
++    void apply(const QVariant &value)
++    {
++        m_node->setNodeProperty(m_name, value);
++        KisNodeSP target = maskRedrawTarget(m_node);
++        if (target) target->setDirty();
++    }
++    KisNodeSP m_node;
++    QString m_name;
++    QVariant m_old;
++    QVariant m_new;
++};
++
++/**
++ * Documents made before patches/0020 keep Blend If in the name of a
++ * "Blend If (...)" transparency mask. Turns every visible such mask into
++ * the layer's property (when the layer has none yet) and returns the masks
++ * to remove. Hidden ones (Blend If switched off) are left as they are.
++ */
++inline KisNodeList takeLegacyBlendIfMasks(KisNodeSP root)
++{
++    KisNodeList result;
++    if (!root) return result;
++    std::function<void(KisNodeSP)> walk = [&](KisNodeSP node) {
++        for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
++            if (child->inherits("KisTransparencyMask") && child->visible() &&
++                psBlendIf::isSettingsMask(child.data()) && node->inherits("KisLayer")) {
++
++                psBlendIf::Settings s, existing;
++                if (psBlendIf::parse(child->name(), s) && !psBlendIf::layerSettings(node.data(), existing)) {
++                    node->setNodeProperty(psBlendIf::propertyName(), psBlendIf::toText(s));
++                    result << child;
++                }
++            }
++            walk(child);
++        }
++    };
++    walk(root);
++    return result;
++}
++
+ } // namespace psLayers
+ 
+ #endif
+diff --git a/libs/libkis/Node.cpp b/libs/libkis/Node.cpp
+index 7e1dd37..1b1456b 100644
+--- a/libs/libkis/Node.cpp
++++ b/libs/libkis/Node.cpp
+@@ -48,6 +48,8 @@
+ #include "InfoObject.h"
+ #include "Krita.h"
+ #include "Node.h"
++#include "kis_ps_layers.h"
++#include "kis_undo_adapter.h"
+ #include <KisNodeRefreshStrokeStrategy.h>
+ #include <opengl/KisGpuAdjustmentPreview.h>
+ #include "Channel.h"
+@@ -574,6 +576,83 @@ void Node::refresh()
+     KisNodeRefreshStrokeStrategy::requestRefresh(d->image.toStrongRef(), d->node);
+ }
+ 
++int Node::psMaskDensity() const
++{
++    if (!d->node) return 100;
++    return d->node->nodeProperties().intProperty(QStringLiteral("ps-mask-density"), 100);
++}
++
++double Node::psMaskFeather() const
++{
++    if (!d->node) return 0.0;
++    return d->node->nodeProperties().doubleProperty(QStringLiteral("ps-mask-feather"), 0.0);
++}
++
++namespace {
++void setPsMaskProperty(KisNodeSP node, KisImageSP image, const QString &name, const QVariant &value,
++                       const KUndo2MagicString &text, bool undoable)
++{
++    if (!node || !node->inherits("KisTransparencyMask")) return;
++    if (undoable && image) {
++        KUndo2Command *cmd = new psLayers::NodePropertyCommand(node, name, value, text);
++        if (!KisNodeRefreshStrokeStrategy::requestCommand(image, psLayers::maskRedrawTarget(node), cmd, true)) {
++            image->undoAdapter()->addCommand(cmd);
++        }
++        return;
++    }
++    if (node->nodeProperties().property(name) == value) return;
++    psLayers::setMaskPropertyNoRedraw(node, name, value);
++    KisNodeSP target = psLayers::maskRedrawTarget(node);
++    if (image) {
++        KisNodeRefreshStrokeStrategy::requestRefresh(image, target);
++    } else {
++        target->setDirty();
++    }
++}
++}
++
++void Node::setPsMaskDensity(int density, bool undoable)
++{
++    setPsMaskProperty(d->node, d->image.toStrongRef(), QStringLiteral("ps-mask-density"),
++                      qBound(0, density, 100), kundo2_i18n("Mask Density"), undoable);
++}
++
++void Node::setPsMaskFeather(double feather, bool undoable)
++{
++    setPsMaskProperty(d->node, d->image.toStrongRef(), QStringLiteral("ps-mask-feather"),
++                      qBound(0.0, feather, 1000.0), kundo2_i18n("Mask Feather"), undoable);
++}
++
++QString Node::psBlendIf() const
++{
++    if (!d->node) return QString();
++    return d->node->nodeProperties().stringProperty(psBlendIf::propertyName());
++}
++
++void Node::setPsBlendIf(const QString &text, bool undoable)
++{
++    if (!d->node || !d->node->inherits("KisLayer")) return;
++    psBlendIf::Settings settings;
++    if (!psBlendIf::fromText(text, settings)) return;
++    const QString normalized = psBlendIf::toText(settings);
++    KisImageSP image = d->image.toStrongRef();
++
++    if (undoable && image) {
++        KUndo2Command *cmd = new psLayers::BlendIfCommand(d->node, normalized);
++        if (!KisNodeRefreshStrokeStrategy::requestCommand(image, d->node, cmd, true)) {
++            image->undoAdapter()->addCommand(cmd);
++        }
++        return;
++    }
++    if (normalized == psBlendIf()) return;
++    psLayers::setBlendIfTextNoRedraw(d->node, normalized);
++    if (image) {
++        KisNodeRefreshStrokeStrategy::requestRefresh(image, d->node);
++    } else {
++        d->node->setDirty();
++    }
++}
++
+ 
+ QByteArray Node::pixelData(int x, int y, int w, int h) const
+ {
+diff --git a/libs/libkis/Node.h b/libs/libkis/Node.h
+index 8f7da6d..5fbb7c1 100644
+--- a/libs/libkis/Node.h
++++ b/libs/libkis/Node.h
+@@ -334,6 +334,45 @@ public Q_SLOTS:
+      */
+     void refresh();
+ 
++    /**
++     * @brief psBlendIf the Blend If settings of the layer (Krita PS,
++     * patches/0020): "Gray 0/0 255/255 | 128/128 255/255; Red ..." - for
++     * each channel that changes something, "This Layer" | "Underlying
++     * Layer" as black/black-split white/white-split levels 0..255. Empty when
++     * the layer has no Blend If.
++     */
++    QString psBlendIf() const;
++
++    /**
++     * @brief setPsBlendIf sets the Blend If of the layer (see psBlendIf()) and
++     * redraws it. With \p undoable the change is one step of Krita's undo
++     * history; without, it is a live change (e.g. while a slider is dragged).
++     * An empty text removes Blend If.
++     */
++    void setPsBlendIf(const QString &text, bool undoable = false);
++
++    /**
++     * @brief psMaskDensity Photoshop's Density of a layer mask (a
++     * transparency mask), 0..100 % (Krita PS, patches/0021): at 100 the mask
++     * works fully, at 0 not at all - black in the mask becomes (100 - density)
++     * % gray.
++     */
++    int psMaskDensity() const;
++
++    /**
++     * @brief psMaskFeather Photoshop's Feather of a layer mask, in pixels: the
++     * mask is blurred while the layer is drawn (its pixels do not change).
++     */
++    double psMaskFeather() const;
++
++    /// Sets the Density (0..100) of a transparency mask and redraws its
++    /// layer; with \p undoable as one step of Krita's undo history.
++    void setPsMaskDensity(int density, bool undoable = false);
++
++    /// Sets the Feather (pixels, 0..1000) of a transparency mask and redraws
++    /// its layer; with \p undoable as one step of Krita's undo history.
++    void setPsMaskFeather(double feather, bool undoable = false);
++
+     /**
+      * @brief pixelData reads the given rectangle from the Node's paintable pixels, if those
+      * exist, and returns it as a byte array. The pixel data starts top-left, and is ordered row-first.
+diff --git a/libs/psd/psd_layer_section.cpp b/libs/psd/psd_layer_section.cpp
+index 283ded0..e0232d4 100644
+--- a/libs/psd/psd_layer_section.cpp
++++ b/libs/psd/psd_layer_section.cpp
+@@ -547,32 +547,28 @@ void flattenNodes(KisNodeSP node, QList<FlattenedNode> &nodes)
+     }
+ }
+ 
+-/// ps_tools patch: Blend If of the layer (its "Blend If (...)" mask, see
+-/// kis_ps_blend_if.h) as PSD blending ranges. Untouched when there is none.
++/// ps_tools patch: Blend If of the layer (its property, or the "Blend If
++/// (...)" mask of an older document, see kis_ps_blend_if.h) as PSD blending
++/// ranges: composite gray, then red, green, blue. Untouched when there is none.
+ void psBlendIfToRanges(KisNodeSP node, PSDLayerRecord *record)
+ {
+-    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
+-        psBlendIf::Settings s;
+-        if (!child->visible() || !child->inherits("KisTransparencyMask") ||
+-            !psBlendIf::parse(child->name(), s) || !s.active()) {
+-            continue;
+-        }
+-        typedef PSDLayerRecord::LayerBlendingRanges::LayerBlendingRange Range;
+-        auto range = [](const psBlendIf::Range &r) {
+-            Range out;
+-            out.blackValues = {{quint8(r.b0), quint8(r.b1)}};
+-            out.whiteValues = {{quint8(r.w0), quint8(r.w1)}};
+-            return out;
+-        };
+-        const QPair<Range, Range> neutral = qMakePair(Range(), Range());
+-        const QPair<Range, Range> used(range(s.self), range(s.under));
+-        record->blendingRanges.compositeGrayRange = s.channel == 0 ? used : neutral;
+-        record->blendingRanges.sourceDestinationRanges.clear();
+-        for (int c = 1; c <= 4; c++) {                 // red, green, blue (+1 like Photoshop)
+-            record->blendingRanges.sourceDestinationRanges << (s.channel == c ? used : neutral);
+-        }
+-        return;
++    psBlendIf::Settings s;
++    if (!psBlendIf::findSettings(node.data(), s)) return;
++
++    typedef PSDLayerRecord::LayerBlendingRanges::LayerBlendingRange Range;
++    auto range = [](const psBlendIf::Range &r) {
++        Range out;
++        out.blackValues = {{quint8(r.b0), quint8(r.b1)}};
++        out.whiteValues = {{quint8(r.w0), quint8(r.w1)}};
++        return out;
++    };
++    record->blendingRanges.compositeGrayRange = qMakePair(range(s.self[0]), range(s.under[0]));
++    record->blendingRanges.sourceDestinationRanges.clear();
++    for (int c = 1; c <= 3; c++) {
++        record->blendingRanges.sourceDestinationRanges << qMakePair(range(s.self[c]), range(s.under[c]));
+     }
++    // Photoshop writes one more (unused) pair
++    record->blendingRanges.sourceDestinationRanges << qMakePair(Range(), Range());
+ }
+ 
+ KisNodeSP findOnlyTransparencyMask(KisNodeSP node, FlattenedNode::Type type)
+diff --git a/plugins/extensions/pykrita/sip/krita/Node.sip b/plugins/extensions/pykrita/sip/krita/Node.sip
+index e759439..3656d18 100644
+--- a/plugins/extensions/pykrita/sip/krita/Node.sip
++++ b/plugins/extensions/pykrita/sip/krita/Node.sip
+@@ -62,6 +62,12 @@ public Q_SLOTS:
+     bool hasKeyframeAtTime(int frameNumber);
+     void setVisible(bool value);
+     void refresh();
++    QString psBlendIf() const;
++    void setPsBlendIf(const QString &text, bool undoable = false);
++    int psMaskDensity() const;
++    double psMaskFeather() const;
++    void setPsMaskDensity(int density, bool undoable = false);
++    void setPsMaskFeather(double feather, bool undoable = false);
+     QByteArray pixelData(int x, int y, int w, int h) const;
+     QByteArray pixelDataAtTime(int x, int y, int w, int h, int time) const;
+     QByteArray projectionPixelData(int x, int y, int w, int h) const;
+diff --git a/plugins/impex/libkra/kis_kra_loader.cpp b/plugins/impex/libkra/kis_kra_loader.cpp
+index c540338..a7421f6 100644
+--- a/plugins/impex/libkra/kis_kra_loader.cpp
++++ b/plugins/impex/libkra/kis_kra_loader.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "kis_kra_loader.h"
++#include "kis_ps_layers.h"
+ 
+ #include <QApplication>
+ #include <QStringList>
+@@ -498,6 +499,15 @@ void KisKraLoader::loadBinaryData(KoStore * store, KisImageSP image, const QStri
+     if (!visitor.errorMessages().isEmpty()) {
+         m_d->errorMessages.append(visitor.errorMessages());
+     }
++
++    /**
++     * ps_tools patch (0020): documents made before Blend If became a layer
++     * property keep it in the name of a "Blend If (...)" mask - turn those
++     * into the property, like the file had been saved by Krita PS now.
++     */
++    Q_FOREACH (KisNodeSP mask, psLayers::takeLegacyBlendIfMasks(image->root())) {
++        image->removeNode(mask);
++    }
+     if (!visitor.warningMessages().isEmpty()) {
+         m_d->warningMessages.append(visitor.warningMessages());
+     }
+@@ -1044,6 +1054,20 @@ KisNodeSP KisKraLoader::loadNode(const QDomElement& element, KisImageSP image)
+         }
+     }
+ 
++    // ps_tools patch (0020): Blend If of the layer (see kis_ps_blend_if.h)
++    if (element.hasAttribute(psBlendIf::propertyName())) {
++        node->setNodeProperty(psBlendIf::propertyName(), element.attribute(psBlendIf::propertyName()));
++    }
++    // ps_tools patch (0021): Density / Feather of a layer mask
++    if (element.hasAttribute(QStringLiteral("ps-mask-density"))) {
++        node->setNodeProperty(QStringLiteral("ps-mask-density"),
++                              qBound(0, element.attribute(QStringLiteral("ps-mask-density")).toInt(), 100));
++    }
++    if (element.hasAttribute(QStringLiteral("ps-mask-feather"))) {
++        node->setNodeProperty(QStringLiteral("ps-mask-feather"),
++                              qBound(0.0, KisDomUtils::toDouble(element.attribute(QStringLiteral("ps-mask-feather"))), 1000.0));
++    }
++
+     if (node->inherits("KisGroupLayer")) {
+         if (element.hasAttribute(PASS_THROUGH_MODE)) {
+             bool value = element.attribute(PASS_THROUGH_MODE, "0") != "0";
+diff --git a/plugins/impex/libkra/kis_kra_savexml_visitor.cpp b/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
+index ff9de80..6175aad 100644
+--- a/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
++++ b/plugins/impex/libkra/kis_kra_savexml_visitor.cpp
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "kis_kra_savexml_visitor.h"
++#include "kis_ps_blend_if.h"
+ #include "kis_kra_tags.h"
+ #include "kis_kra_utils.h"
+ #include "kis_layer_properties_icons.h"
+@@ -403,6 +404,14 @@ void KisSaveXmlVisitor::saveLayer(QDomElement & el, const QString & layerType, c
+         el.setAttribute(LAYER_STYLE_UUID, layer->layerStyle()->uuid().toString());
+     }
+ 
++    // ps_tools patch (0020): Blend If of the layer (see kis_ps_blend_if.h)
++    {
++        const QString blendIf = layer->nodeProperties().stringProperty(psBlendIf::propertyName());
++        if (!blendIf.isEmpty()) {
++            el.setAttribute(psBlendIf::propertyName(), blendIf);
++        }
++    }
++
+     Q_FOREACH (KisNodeSP node, m_selectedNodes) {
+         if (node.data() == layer) {
+             el.setAttribute("selected", "true");
+@@ -435,6 +444,20 @@ void KisSaveXmlVisitor::saveMask(QDomElement & el, const QString & maskType, con
+     el.setAttribute(COLOR_LABEL, mask->colorLabelIndex());
+     el.setAttribute(VISIBLE_IN_TIMELINE, mask->isPinnedToTimeline());
+ 
++    // ps_tools patch (0021): Density / Feather of a layer mask
++    if (maskType == TRANSPARENCY_MASK) {
++        const KoProperties &props = mask->nodeProperties();
++        if (props.contains(QStringLiteral("ps-mask-density")) &&
++            props.intProperty(QStringLiteral("ps-mask-density"), 100) != 100) {
++            el.setAttribute(QStringLiteral("ps-mask-density"), props.intProperty(QStringLiteral("ps-mask-density"), 100));
++        }
++        if (props.contains(QStringLiteral("ps-mask-feather")) &&
++            props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0) > 0.0) {
++            el.setAttribute(QStringLiteral("ps-mask-feather"),
++                            KisDomUtils::toString(props.doubleProperty(QStringLiteral("ps-mask-feather"), 0.0)));
++        }
++    }
++
+     if (maskType == SELECTION_MASK) {
+         el.setAttribute(ACTIVE, mask->nodeProperties().boolProperty("active"));
+     } else if (maskType == COLORIZE_MASK) {
+diff --git a/plugins/impex/psd/psd_loader.cpp b/plugins/impex/psd/psd_loader.cpp
+index 9aa33a2..93154f7 100644
+--- a/plugins/impex/psd/psd_loader.cpp
++++ b/plugins/impex/psd/psd_loader.cpp
+@@ -622,53 +622,35 @@ KisImportExportErrorCode PSDLoader::decode(QIODevice &io)
+ 
+         // ps_tools patch: Photoshop clipping masks ("inherit alpha" is a
+         // clipping mask in Krita PS, see kis_ps_clipping.h) and Blend If
+-        // (blending ranges -> a "Blend If (...)" mask, see kis_ps_blend_if.h)
++        // (blending ranges -> the layer's Blend If, see kis_ps_blend_if.h)
+         if (newLayer) {
+             if (layerRecord->clipping) {
+                 newLayer->disableAlphaChannel(true);
+             }
++            // all channels: composite gray, then red, green, blue (patches/0020:
++            // a property of the layer, see kis_ps_blend_if.h)
+             typedef PSDLayerRecord::LayerBlendingRanges::LayerBlendingRange Range;
+-            auto neutral = [](const Range &r) {
+-                return r.blackValues[0] == 0 && r.blackValues[1] == 0 &&
+-                       r.whiteValues[0] == 255 && r.whiteValues[1] == 255;
+-            };
+             const PSDLayerRecord::LayerBlendingRanges &br = layerRecord->blendingRanges;
+-            QPair<Range, Range> used;
+-            QString channel;
+-            if (!neutral(br.compositeGrayRange.first) || !neutral(br.compositeGrayRange.second)) {
+-                channel = "Gray";
+-                used = br.compositeGrayRange;
+-            } else {
+-                const char *names[3] = {"Red", "Green", "Blue"};
+-                for (int c = 0; c < 3 && c < br.sourceDestinationRanges.size(); c++) {
+-                    const QPair<Range, Range> &pair = br.sourceDestinationRanges[c];
+-                    if (!neutral(pair.first) || !neutral(pair.second)) {
+-                        channel = names[c];
+-                        used = pair;
+-                        break;
+-                    }
+-                }
++            auto toRange = [](const Range &r) {
++                psBlendIf::Range out;
++                out.b0 = r.blackValues[0];
++                out.b1 = qMax(r.blackValues[0], r.blackValues[1]);
++                out.w0 = r.whiteValues[0];
++                out.w1 = qMax(r.whiteValues[0], r.whiteValues[1]);
++                return out;
++            };
++            psBlendIf::Settings settings;
++            settings.self[0] = toRange(br.compositeGrayRange.first);
++            settings.under[0] = toRange(br.compositeGrayRange.second);
++            for (int c = 0; c < 3 && c < br.sourceDestinationRanges.size(); c++) {
++                settings.self[c + 1] = toRange(br.sourceDestinationRanges[c].first);
++                settings.under[c + 1] = toRange(br.sourceDestinationRanges[c].second);
+             }
+             // (a group: its section divider and folder records are both read;
+-            // one Blend If mask is enough)
++            // the first one with Blend If counts)
+             psBlendIf::Settings existing;
+-            if (!channel.isEmpty() && !psBlendIf::findSettings(newLayer.data(), existing)) {
+-                auto text = [](const Range &r) {
+-                    const int b0 = r.blackValues[0], b1 = qMax(b0, int(r.blackValues[1]));
+-                    const int w0 = r.whiteValues[0], w1 = qMax(w0, int(r.whiteValues[1]));
+-                    return QString("%1/%2 %3/%4").arg(b0).arg(b1).arg(w0).arg(w1);
+-                };
+-                const QString name = QString("Blend If (%1 | %2 | %3)").arg(channel, text(used.first), text(used.second));
+-                psBlendIf::Settings check;
+-                if (psBlendIf::parse(name, check) && check.active()) {
+-                    KisTransparencyMaskSP mask = new KisTransparencyMask(m_image, name);
+-                    mask->initSelection(newLayer);
+-                    mask->selection()->pixelSelection()->select(m_image->bounds(), MAX_SELECTED);
+-                    m_image->addNode(mask, newLayer);
+-                    if (newLayer->compositeOpId() == COMPOSITE_COPY) {
+-                        newLayer->setCompositeOpId(COMPOSITE_OVER);
+-                    }
+-                }
++            if (settings.active() && !psBlendIf::findSettings(newLayer.data(), existing)) {
++                newLayer->setNodeProperty(psBlendIf::propertyName(), psBlendIf::toText(settings));
+             }
+         }
+ 

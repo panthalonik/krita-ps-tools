@@ -145,6 +145,175 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en35 — jeden plik (łatka `0029`)
+
+- Wtyczka `ps_tools` jest teraz częścią Krita PS: wydanie to jeden plik `Krita-PS-…zip` (Krita + wtyczka + model AI). Wtyczka jest włączona od razu, bez importu i bez *Python Plugin Manager*.
+- Kopia `ps_tools` zaimportowana kiedyś do `%APPDATA%\krita\pykrita` (np. dla oficjalnej Krity) nie zastępuje w Krita PS wersji dołączonej — Krita PS zawsze używa swojej, zgodnej z silnikiem. Oficjalna Krita dalej korzysta z zaimportowanej.
+
+## Wersja en34 — Content-Aware Fill z AI, szybsze dodawanie korekcji (łatka `0028`)
+
+Wymaga Krita PS z poziomem silnika 20.
+
+- **Content-Aware Fill i Spot Healing Brush z AI.** Wypełnianie robi teraz sieć neuronowa **LaMa** (model do usuwania obiektów z otwartą licencją Apache-2.0, z zestawu modeli OpenCV). Działa lokalnie, na procesorze, przez ONNX Runtime — nic nie jest wysyłane do internetu. Ciągnie dalej balustrady, płoty, krawędzie budynków, cegły i niebo, a granica łaty się nie odcina. Pierwsze użycie w sesji wczytuje model (~1 s), każde następne to zwykle 1–3 s na nowoczesnym procesorze. Obszar wokół dziury jest liczony w rozdzielczości 512×512, więc przy bardzo dużych dziurach wynik bywa lekko miękki.
+- W opcjach Spot Healing Brush jest pole **AI (LaMa)** — wyłącza AI także dla Content-Aware Fill. Bez modelu (albo z wyłączonym AI) działa klasyczny algorytm, ulepszony: liczone są dwa wypełnienia (PatchMatch oraz kopiowanie z dominujących przesunięć z podziałem grafu, He & Sun 2012) i wybierane to, które lepiej przedłuża krawędzie wchodzące w dziurę. Dzięki temu balustrada czy płot nie zamieniają się już w gładką plamę.
+- **Szybsze dodawanie korekcji jedna po drugiej.** Gdy dodajesz warstwę (np. kolejną korekcję) bezpośrednio nad tą, która była ostatnio zmieniana, Krita bierze zapamiętany obraz „do tej warstwy włącznie” zamiast liczyć wszystko pod spodem od nowa. Lokalnie, 3000×2000, 8 korekcji: 1,9 s zamiast 3,7 s.
+
+Pliki w paczce: `bin/onnxruntime.dll` (MIT), `share/krita/ps_models/lama.onnx` z licencjami.
+
+Testy: sonda w prawdziwym oknie Krity (36 sprawdzeń), m.in. AI dostępne w paczce, Content-Aware Fill i Spot Healing z AI, wypełnienie przez balustradę (ukośne i poziome pręty przedłużone), stos korekcji dodawanych jedna po drugiej daje obraz identyczny z pełnym przeliczeniem.
+
+## Wersja en33 — Spot Healing, Clone „Current & Below”, Quick Selection, Select and Mask (łatki `0026`, `0027`)
+
+Wymaga Krita PS z poziomem silnika 19.
+
+- **Spot Healing Brush** (nowe narzędzie, w grupie z Smart Patch): malujesz po skazie, a po puszczeniu przycisku miejsce wypełnia się treścią z otoczenia (ten sam silnik co Content-Aware Fill, w tle, jeden krok Cofnij). Rozmiar = rozmiar pędzla (`[` `]`). Opcja **Sample**: Current Layer / Current & Below / All Layers — z dwiema ostatnimi można retuszować na pustej warstwie nad zdjęciem, jak w Photoshopie. Aktywne zaznaczenie ogranicza poprawkę.
+- **Clone / Healing „Current & Below”**: w ustawieniach pędzla klonującego (Painting Mode) nowa opcja „Clone From Current && Below” — próbkuje aktywną warstwę i wszystkie widoczne pod nią (bez warstw powyżej), także gdy malujesz na pustej warstwie. Działa z Healing. Próbkowany jest stan sprzed pociągnięcia (bez „powielania” tego, co właśnie namalowałeś); obraz jest liczony tylko tam, gdzie pędzel go potrzebuje.
+- **Quick Selection Tool** (nowe narzędzie, w grupie z Object Selection i Magic Wand): malujesz po obiekcie, a zaznaczenie samo rozrasta się do jego krawędzi. Podgląd (niebieski) pokazuje się już w trakcie malowania. Po pierwszym pociągnięciu narzędzie samo dodaje do zaznaczenia (jak w Photoshopie), Alt odejmuje, Shift dodaje. Rozmiar w opcjach narzędzia i klawiszami `[` `]`. Działa podziałem grafu (kolory spod pociągnięć kontra kolory wokół), bez AI; gdy obiekt jest większy niż obszar wokół pociągnięcia, obszar się powiększa.
+- **Select and Mask…** (menu Select, przycisk na pasku zaznaczenia): okno z podglądem (Overlay / On Black / On White / Black & White / On Layers) i suwakami jak w Photoshopie: **Radius** (wykrywanie krawędzi — w pasie wokół krawędzi przezroczystość każdego piksela liczona z jego koloru między kolorem obiektu a tła: włosy, futro, liście), **Smooth**, **Feather**, **Contrast**, **Shift Edge**. **Output To**: Selection / Layer Mask / New Layer with Layer Mask. Ustawienia mogą być zapamiętane.
+- **Content-Aware Fill** jest też w menu Edit.
+
+Testy: sonda w prawdziwym oknie Krity (33 sprawdzenia) — Spot Healing usuwa czerwony kwadrat z prążków (64/64 pikseli zgodnych, jeden krok Cofnij), z „Current & Below” na pustej warstwie wypełnia tylko pustą warstwę; klonowanie „Current & Below” na pustej warstwie kopiuje kolor warstwy spod spodu (bez opcji — nic); Quick Selection zaznacza czerwony kwadrat na zaszumionym tle krótkim pociągnięciem, a drugie pociągnięcie dodaje zielony kwadrat; Select and Mask z Radius 12 przesuwa zaznaczenie wychodzące 8 px poza krawędź dokładnie na granicę kolorów, Output To Layer Mask tworzy maskę i odznacza.
+
+## Wersja en32 — szybsze malowanie pod warstwami korekcyjnymi (łatka `0025`)
+
+Wymaga Krita PS z poziomem silnika 18.
+
+- **Obraz pod aktywną warstwą jest zapamiętany.** Gdy malujesz na warstwie, Krita przy każdym kawałku pociągnięcia składała od nowa wszystkie warstwy pod nią. Teraz złożony obraz spod aktywnej warstwy jest trzymany w pamięci (osobno dla każdej grupy i podglądu w zmniejszeniu) i tylko kopiowany — przy wielu warstwach pod spodem malowanie jest wyraźnie lżejsze. Pamięć jest unieważniana, gdy zmieni się coś pod spodem albo przejdziesz na inną warstwę. Można wyłączyć zmienną środowiskową `KRITA_PS_BELOW_CACHE=0`.
+- **Kilka korekcji jedna nad drugą liczy się w jednym przebiegu.** Levels, Curves, Hue/Saturation itd. ułożone jedna na drugiej (bez clippingu i Blend If) czytają piksele raz, przekształcają je po kolei w pamięci (z kryciem, maską i zaznaczeniem każdej z nich) i zapisują raz — zamiast odczytu i zapisu obrazu dla każdej korekcji.
+
+Testy: sonda w prawdziwym oknie Krity (29 sprawdzeń) — pociągnięcia pędzlem na przemian na warstwie nad i pod trzema korekcjami (Invert, Levels z maską na pół obrazu, Invert z kryciem 50%) i na warstwie spodniej dają obraz identyczny piksel w piksel z pełnym przeliczeniem (0 różnic); scalony przebieg był użyty 15 razy.
+
+## Wersja en31 — Object Selection Tool, Content-Aware Fill, koniec lagu przy dodawaniu warstw (łatka `0024`)
+
+Wymaga Krita PS z poziomem silnika 17.
+
+- **Object Selection Tool** (nowe narzędzie, w grupie z Magic Wand): przeciągasz prostokąt wokół obiektu, a zaznaczenie samo dopasowuje się do jego krawędzi. Działa klasycznym algorytmem GrabCut (modele kolorów obiektu i tła + podział grafu), bez AI, w osobnym wątku. Liczy na zmniejszonej kopii, a potem dopracowuje krawędź w pełnej rozdzielczości; krawędź jest lekko wygładzona. Działają zwykłe tryby zaznaczania (Shift — dodaj, Alt — odejmij) i opcja Reference: bieżąca warstwa albo wszystkie warstwy.
+- **Content-Aware Fill**: nowy przycisk na pasku, który pojawia się po zaznaczeniu (ikona łatki), oraz akcja „Content-Aware Fill” (można jej przypisać skrót). Wypełnia zaznaczenie na aktywnej warstwie treścią z otoczenia: wielopoziomowy PatchMatch z głosowaniem łatek, z uwzględnieniem krawędzi i struktury. Jeden krok Cofnij. Najlepiej radzi sobie z niebem, ścianami, trawą, ziemią, gradientami i powtarzalnymi wzorami; cienkie struktury przechodzące przez wycinany obszar (np. kratka płotu) potrafi zastąpić gładkim tłem.
+- **Lag przy dodawaniu warstw**: wtyczka co 0,3 s przeszukiwała całe okno w poszukiwaniu paska opcji narzędzia (dodane w en29) i pobierała aktywną warstwę, choć przy natywnych warstwach jej nie potrzebowała. Po każdej zmianie (nowa warstwa, duplikat, grupa) kosztowało to kilkaset milisekund zacięć. Teraz pasek jest zapamiętany, a pobieranie warstwy pominięte — czas pracy wtyczki po dodaniu warstwy spadł z ~0,29 s do ~0,01 s.
+
+Testy: sonda w prawdziwym oknie Krity (28 sprawdzeń) — Object Selection zaznacza czerwony krąg na prążkowanym tle (środek i krawędź zaznaczone, tło w prostokącie i poza nim nie), Content-Aware Fill zastępuje czerwony kwadrat prążkami (256/256 pikseli zgodnych z wzorem) i cofa się jednym krokiem.
+
+## Wersja en30 — warstwy korekcyjne bez kopii obrazu, jak w Photoshopie (łatka `0023`)
+
+Wymaga Krita PS z poziomem silnika 16.
+
+- **Warstwa korekcyjna nie trzyma już kopii obrazu.** Dotąd każda korekcja w Kricie przechowywała w pamięci cały obraz spod siebie, już przefiltrowany (przy 6000×4000 ok. 96 MB na warstwę), a z maską — drugą kopię. Teraz korekcja działa jak w Photoshopie: jest liczona w chwili składania obrazu, na pikselach, które są pod nią. Dotyczy korekcji „piksel po pikselu”: Levels, Curves, Brightness/Contrast, Exposure, Hue/Saturation, Color Balance, Black & White, Invert, Posterize, Threshold, Gradient Map, Color Lookup, Selective Color, Camera Raw bez Clarity/Texture. Filtry, które patrzą na sąsiednie piksele (rozmycia, wyostrzanie, Camera Raw z Clarity), dalej trzymają kopię.
+- Maska, zaznaczenie wbudowane, krycie, tryb mieszania, Blend If i clipping działają jak wcześniej.
+- Korekcje kolorów (Levels, Curves, Hue/Saturation…) liczą się na zwykłym buforze pikseli, bez tymczasowych warstw Krity — tworzenie tymczasowych warstw dla każdego kawałka obrazu spowalniało rysowanie i blokowało interfejs.
+- Convert to Paint Layer, Merge Down, zapis do PSD (filtr bez odpowiednika w PS), Save Layer as Image i okno właściwości filtra Krity liczą piksele korekcji na żądanie.
+- **Próbkowanie kolorem z pędzla** (skrót próbkowania, np. Alt w profilu Photoshopa) bierze ustawienie Sample z pipety: Current Layer / Current & Below / All Layers. Sample Size był już wspólny.
+- Do porównań: zmienna środowiskowa `KRITA_PS_INPLACE=0` (albo `inPlaceAdjustmentLayers=false` w grupie `[KritaPS]` pliku kritarc) przywraca stary sposób.
+
+Testy: sonda w prawdziwym oknie Krity (26 sprawdzeń) — korekcja bez zapisanych pikseli i z poprawnym obrazem (warstwa nad nią, zmiana warstwy pod nią, maska), korekcja z clippingiem, Convert to Paint Layer, Merge Down, próbkowanie Ctrl+klik pędzlem z Current & Below; sonda wydajności: 8 korekcji — pamięć i czas malowania nad nimi i pod nimi, w nowym i starym trybie.
+
+## Wersja en29 — panel warstw jak w Photoshopie, Current & Below w pipecie (łatka `0022`)
+
+Wymaga Krita PS z poziomem silnika 15.
+
+- **Grupa nie ma już miniatury.** Wiersz grupy wygląda jak w Photoshopie: strzałka rozwijania, folder, maska grupy (jeśli jest) i nazwa. Klik w strzałkę rozwija i zwija grupę.
+- **Warstwa korekcyjna ma ikonkę swojego rodzaju** zamiast miniatury z kopią obrazu: Levels, Curves, Brightness/Contrast, Exposure, Hue/Saturation, Color Balance, Black & White, Photo Filter, Invert, Posterize, Threshold, Gradient Map, Color Lookup, Selective Color; Color Fill pokazuje swój kolor. Wtyczka zapisuje rodzaj korekcji w warstwie (zapis w .kra), więc Curves i Brightness/Contrast mają różne ikonki, choć w Kricie to ten sam filtr. Warstwy zrobione wcześniej dostają ikonkę przy otwarciu dokumentu.
+- Przed nazwą warstwy nie ma już ikonki typu warstwy Krity.
+- **Tryb „Normal” zamiast „Copy”** w panelu warstw dla warstwy korekcyjnej. Wybranie Normal zostawia jej działanie bez zmian (tak liczy Photoshop).
+- **Clear na warstwie korekcyjnej lub wypełnienia nic nie robi.** Wcześniej Krita czyściła jej wbudowane zaznaczenie i korekcja przestawała działać — zostawała „kopia obrazka”. Clear na masce takiej warstwy dalej czyści maskę.
+- **Pipeta (Color Sampler): Sample „Current & Below”** — kolor z obrazu bez warstw nad bieżącą, jak w Photoshopie. Liczone tylko dla kilku pikseli pod kursorem, więc bez opóźnienia.
+- **Pasek opcji pipety na górnym pasku**, jak w Photoshopie: Sample Size (Point Sample, 3 by 3 Average … 101 by 101 Average), Sample (Current Layer / Current & Below / All Layers) i Show Sampling Ring. Gdy pipeta jest aktywna, ustawienia pędzla znikają z paska i wracają po wybraniu innego narzędzia. Mechanizm jest ogólny — kolejne narzędzia mogą dostać swój pasek.
+
+Uwaga: z ikonkami zamiast miniatur korekcje nadal liczą pełny obraz w pamięci (silnik Krity). Korekcje bez kopii obrazu to osobny, następny krok.
+
+Testy: sonda w prawdziwym oknie Krity (24 sprawdzenia) — rodzaje wierszy (grupa / warstwa / korekcja), ikonka Levels, „Normal” przy trybie Copy, Clear na korekcji bez zmiany obrazu, pipeta: Current & Below daje kolor spod bieżącej warstwy, All Layers kolor z wierzchu, pasek pędzla znika i wraca; test dymny: rodzaj korekcji zapisany w .kra.
+
+## Wersja en28 — nowa warstwa korekcyjna z białą maską, jeden krok Cofnij (łatka `0021`)
+
+Wymaga Krita PS z poziomem silnika 14.
+
+- Nowa warstwa korekcyjna (Layer > New Adjustment Layer wtyczki) od razu ma **maskę warstwy**, jak w Photoshopie. Bez zaznaczenia maska jest biała (nic nie zasłania i nie zajmuje pamięci), przy aktywnym zaznaczeniu jest nim. Można od razu malować po masce albo wkleić do niej obraz.
+- Warstwa, jej tryb mieszania, clipping i maska powstają w **jednym kroku Cofnij** („New Adjustment Layer”). Wcześniej Ctrl+Z cofał najpierw piksele maski, potem samą maskę, a dopiero potem warstwę. Służy do tego nowa funkcja skryptów `Node.psAddChildNodeWithMask(child, above, maskName, pixels, x, y, w, h, undoName, blendingMode)`.
+- Podgląd na karcie graficznej (en23) obejmuje też warstwę z białą, nietkniętą maską, więc nowa korekcja nadal reaguje na suwaki płynnie. Gdy maska ma już coś namalowane, Krita liczy obraz normalnie (dokładnie).
+
+- **PSD**: Density i Feather maski warstwy oraz maska wyłączona (Disable Layer Mask) są zapisywane i odczytywane jak w Photoshopie (parametry maski w rekordzie warstwy). Wcześniej Krita gubiła je przy zapisie, a wyłączoną maskę zapisywała jako włączoną. Poprawiony też odczyt plików z Photoshopa: Krita szukała parametrów maski pod złym bitem flag.
+
+Testy: sonda w prawdziwym oknie Krity (21 sprawdzeń) — biała maska na nowej korekcji, podgląd GPU włączony przy białej masce i wyłączony po namalowaniu czerni, maska z zaznaczenia i jedno Cofnij usuwające całą warstwę; test dymny: PSD zapisany i otwarty ponownie zachowuje Density 60 %, Feather 2,5 px i wyłączoną maskę, a bajty rekordu maski są takie jak w specyfikacji PSD.
+
+## Wersja en27 — Density i Feather maski warstwy (łatka `0020`)
+
+Wymaga Krita PS z poziomem silnika 13.
+
+- **Density** (0–100 %) i **Feather** (piksele) maski warstwy, jak w panelu Properties Photoshopa. Działają na żywo podczas rysowania warstwy, a piksele maski się nie zmieniają: Density zamienia czerń maski w szarość (przy 50 % warstwa jest widoczna w połowie), Feather rozmywa krawędź maski.
+- Panel **Properties** wtyczki pokazuje oba suwaki, gdy edytowana jest maska warstwy (klik w miniaturę maski). Zmiany widać od razu; po chwili bez ruchu suwaka zapisują się jako **jeden krok Cofnij**.
+- Zapis w .kra (atrybuty maski `ps-mask-density`, `ps-mask-feather`). Skrypty: `Node.psMaskDensity()`, `psMaskFeather()`, `setPsMaskDensity(v, undoable=False)`, `setPsMaskFeather(v, undoable=False)`.
+- PSD: Density i Feather nie są jeszcze zapisywane w pliku PSD (maska trafia tam bez nich).
+
+Testy: sonda w prawdziwym oknie Krity (18 sprawdzeń) — Density 50 % (piksel w połowie, Cofnij/Ponów, zapis i odczyt .kra) i Feather (miękka krawędź, maska bez zmian).
+
+## Wersja en26 — Blend If jako właściwość warstwy, wszystkie kanały naraz (łatka `0020`, poziom 12)
+
+Wymaga Krita PS z poziomem silnika 12.
+
+- **Blend If to właściwość warstwy**, jak Blending Options w Photoshopie — nie ma już ukrytej maski „Blend If (...)”, której nazwa niosła ustawienia.
+- **Gray, Red, Green i Blue jednocześnie:** każdy kanał ma własne suwaki „This Layer” i „Underlying Layer”, a krycie piksela to iloczyn wszystkich kanałów (jak w PS). W oknie Blend If przełączenie kanału pokazuje jego ustawienia; pozostałe zostają.
+- Zmiany w oknie są widoczne na żywo, OK zapisuje je jako **jeden krok Cofnij**, Cancel przywraca poprzednie. „Remove Blend If” też da się cofnąć.
+- **Zapis:** w .kra jako atrybut warstwy `ps-blend-if`; w PSD wszystkie zakresy (composite gray, R, G, B) — w obie strony.
+- **Starsze pliki .kra** z maskami „Blend If (...)” są przy otwarciu zamieniane na właściwość (wygląd się nie zmienia). Ukryta maska Blend If (wyłączony Blend If) zostaje bez zmian.
+- Skrypty: `Node.psBlendIf()` i `Node.setPsBlendIf(text, undoable=False)`.
+
+Testy: `python verification/test_layers_native.py` (16 testów), test dymny w zbudowanej Kricie: .kra ze starą maską otwiera się z właściwością i tym samym obrazem, dwa kanały naraz.
+
+## Wersja en25 — panel warstw i maski jak w Photoshopie (C++, łatka `0019`)
+
+Wymaga Krita PS z poziomem silnika 11. Obsługa warstw nie jest już nakładką wtyczki na panel Krity: to część programu (C++), bez odpytywania co 300 ms i bez dodatkowych kroków w historii Cofnij.
+
+- **Maska warstwy to druga miniatura w wierszu warstwy**, nie osobny wiersz. Klik w miniaturę maski = edycja maski (ramka wokół miniatury), klik w miniaturę warstwy = edycja warstwy, klik w nazwę zostawia to, co było edytowane (jak w PS). Shift+klik = wyłączenie/włączenie maski (czerwony krzyżyk), Alt+klik = podgląd samej maski, Ctrl+klik = zaznaczenie z maski (z Shift dodaje, z Alt odejmuje). Przeciągnięcie miniatury maski na inną warstwę przenosi maskę (z Alt kopiuje); upuścić można tylko na warstwę bez maski. Prawy klik na miniaturze: menu maski (Wyłącz / Usuń / Zastosuj maskę warstwy — Apply Layer Mask zapisuje maskę w przezroczystości warstwy). Delete przy edytowanej masce usuwa maskę, nie warstwę.
+- **Clipping jak w PS:** przycięte warstwy z wcięciem i strzałką, podkreślona nazwa bazy. Alt+klik na linii między warstwami albo Ctrl+Alt+G = Create / Release Clipping Mask (Release zwalnia też przycięte warstwy nad nią). Jeden krok Cofnij, bez blokowania okna. Quick Ungroup ma teraz Ctrl+Shift+G (jak Ungroup w PS).
+- **Przesuwanie i nowe warstwy:** warstwa przeciągnięta (albo przesunięta Ctrl+[ / Ctrl+]) do środka stosu jest przycinana, przycięta wyciągnięta ze stosu — zwalniana; to część tego samego kroku Cofnij co przesunięcie (wcześniej dwa kroki i chwilowe mignięcie). Nowa warstwa w stosie albo przy aktywnej przyciętej warstwie jest przycięta; nowa warstwa przy zaznaczonej grupie trafia nad grupę. Ctrl+G grupuje cały stos clippingu.
+- **Filtry i korekcje działają na maskach**, jak na czarno-białym obrazie: Levels, Curves, Invert, Threshold, Brightness/Contrast, rozmycia… (wcześniej korekcje kolorów na masce nic nie robiły). Okno filtru pokazuje histogram maski.
+- **Obraz wklejony do maski zachowuje odcienie szarości:** szary 128 daje w masce 128 (wcześniej ok. 137, bo Krita liczyła jasność L* z Lab). To samo przy zamianie warstwy na maskę.
+- **Maska na warstwie korekcyjnej w trybie Copy** nie robi już „dziury”: silnik składa taką warstwę jak Normal. Wtyczka nie przełącza już trybu mieszania (zapisany tryb się nie zmienia).
+- Wtyczka przy poziomie 11 nie rysuje własnego wyglądu panelu, nie pilnuje clippingu, nie przejmuje skrótów Ctrl+G / Ctrl+Alt+G i nie dubluje pozycji menu — używa poleceń Krity.
+
+Testy: `.github/workflows/layers-probe.yml` uruchamia zbudowaną Kritę z sondą (`.github/probe/layers`), która klika w panel warstw i używa akcji Krity: zwinięte maski, kliknięcia miniatur, Delete przy edytowanej masce, clipping z Cofnij, Release stosu, Alt+klik, nowe i przesuwane warstwy, Ctrl+G, filtry (Invert, Levels) na masce, warstwa zamieniona na maskę, maska na warstwie korekcyjnej, Apply Layer Mask — 16 sprawdzeń.
+
+## Wersja en24 — Camera Raw na karcie graficznej
+
+Wymaga Krita PS z poziomem silnika 10 (Windows).
+
+- **Camera Raw Filter liczy się na karcie graficznej** (Direct3D 11, compute shadery). Algorytm jest ten sam co na procesorze, krok po kroku: redukcja szumu, balans bieli i ekspozycja, Dehaze, Highlights/Shadows, Clarity, Texture, krzywe, kolor, wyostrzanie, ziarno, winieta. Dotyczy warstwy i maski Camera Raw na płótnie, zapisu pliku i podglądu w oknie Camera Raw.
+- **Wynik jak na procesorze:** w testach różnica to najwyżej 0,0001 (ok. 1/40 poziomu 8-bit) na 24 zestawach ustawień, przy różnych poziomach Instant Preview i przy liczeniu kafelkami.
+- Używana jest karta z największą pamięcią (np. RTX). Bez karty graficznej albo gdy coś zawiedzie (brak pamięci, błąd sterownika) filtr liczy się na procesorze jak dotąd, a obraz się nie psuje.
+- Shadery kompilują się przy pierwszym użyciu (ok. 0,5 s) i są zapamiętywane w `%LOCALAPPDATA%\krita-ps\shaders`; potem start trwa kilkadziesiąt milisekund.
+- **Tools > Scripts > Camera Raw Filter on the GPU** włącza i wyłącza to (ustawienie `psCameraRawGpu` w kritarc: `auto` albo `off`). Okno Camera Raw pokazuje na dole, gdzie liczy się filtr, np. „GPU: NVIDIA GeForce RTX 3090 Ti” albo „CPU”.
+- Testy: `tests/cameraraw_gpu_test.cpp` porównuje wersję GPU z CPU. Na Linuksie kernele są kompilowane jako C++ (ten sam kod źródłowy), na Windows działają w Direct3D 11 na WARP, bo maszyny GitHuba nie mają karty graficznej (workflow „Camera Raw GPU test”).
+
+## Wersja en23 — podgląd warstwy korekcyjnej na karcie graficznej
+
+Wymaga Krita PS z łatką 0018 (poziom silnika 9).
+
+- **Suwak warstwy korekcyjnej na samej górze nie przelicza obrazu.** Przy pierwszej zmianie Krita liczy raz obraz bez tej warstwy. Potem filtr warstwy jest robiony na karcie graficznej: jako tabela kolorów 3D (33×33×33, liczona przez ten sam filtr), którą shader płótna nakłada na każdy piksel. Przeciąganie suwaka krzywych, poziomów, barwy/nasycenia albo krycia zmienia więc tylko tę tabelę, a obraz stoi. 220 ms po ostatniej zmianie Krita liczy dokładny wynik i płótno przechodzi na niego. Przełączenie następuje dopiero, gdy gotowa klatka jest na ekranie, więc nic nie mignie.
+- **Kiedy działa:** warstwa korekcyjna na samej górze (nad nią nic widocznego), poza grupą, w domyślnym trybie mieszania, bez masek, stylu i przycinania, z zaznaczeniem na cały obraz, w dokumencie RGB 8-bit, na płótnie OpenGL (także Direct3D przez ANGLE), bez OCIO i bez soft proofingu. Filtry: Krzywe, Poziomy, Barwa/Nasycenie, Balans kolorów, Czarno-białe, Odwróć, Color Lookup, Selective Color. W pozostałych przypadkach wszystko działa jak w en21 (Instant Preview).
+- Próg i Posteryzacja nie korzystają z tego: interpolacja tabeli rozmyłaby ich twarde progi.
+- Wtyczka i testy mogą odczytać stan podglądu: `QApplication.instance().property("ps_gpu_preview")` (np. `on: Curves` albo `off: a layer above`) i `property("ps_gpu_preview_canvas")` (czy płótno to potrafi).
+
+## Wersja en22 — szybsze otwieranie plików, clipping i nowe korekcje bez przeliczania całości
+
+Wymaga Krita PS z łatką 0017 (poziom silnika 8).
+
+- **Otwieranie .kra** na wszystkich rdzeniach: kafelki warstw są rozpakowywane równolegle. Zapis .kra pakuje je równolegle, a plik jest bajt w bajt taki sam.
+- **Otwieranie .psd:** wiersze warstw (RLE) są dekodowane równolegle, zamiast czytać plik wiersz po wierszu. Zapis .psd kompresuje wiersze równolegle i zapisuje tabelę długości wierszy naraz. Plik wychodzi identyczny (sprawdzone sumą SHA-256).
+- **Clipping (Alt+klik) i oko** z panelu warstw nie blokują okna i nie kasują kopii Instant Preview. `Node.setInheritAlpha()` sam odświeża warstwę.
+- **Nowa warstwa korekcyjna** z menu wtyczki nie przelicza już całego dokumentu od zera (wcześniej było `refreshProjection()`, które blokowało okno).
+- **Odpytywanie wtyczki co 300 ms** jest ok. 6× tańsze (z ~7 ms do ~1 ms). Ramka okienek bocznego paska jest zapamiętywana, zamiast przeszukiwać wszystkie okna aplikacji przy każdym ticku.
+
+## Wersja en21 — płynność jak w Photoshopie (Instant Preview, całe klatki)
+
+Wymaga Krita PS z łatką 0016 (poziom silnika 7). W oficjalnej Kricie wtyczka działa jak dotąd.
+
+- **Koniec kasowania podglądu co kilka sekund.** Wtyczka sprawdzała, czy Krita jest bezczynna, przez `tryBarrierLock()` + `unlock()`. Dla Krity każde odblokowanie znaczy „skrypt mógł zmienić obraz”, więc wyrzucała zmniejszone kopie wszystkich warstw (Instant Preview). Przy następnym przesunięciu, transformacji albo pociągnięciu pędzlem musiała je najpierw przeliczyć od nowa. Teraz wtyczka używa nowego `Document.isIdle()`, które obrazu nie blokuje.
+- **Suwaki korekcji jak w Photoshopie.** `setFilter()` warstwy korekcyjnej lub maski filtra uruchamia „odświeżenie” (łatka 0016). Przy oddalonym widoku najpierw liczona jest rozdzielczość ekranu, pełna rozdzielczość dochodzi w tle. Płótno pokazuje tylko gotowe klatki, nie kafelki po 512 px w trakcie liczenia (stąd było miganie). Zmiany przychodzące w czasie liczenia klatki łączą się w jedną, więc nie rośnie kolejka zaległych przeliczeń.
+- **Krycie, tryb mieszania i oko** działają tak samo: w panelu Properties wtyczki i w panelu warstw Krity. Wcześniej panel warstw przy każdej zmianie kasował kopie Instant Preview, a oko dodatkowo blokowało okno do końca obliczeń. Cofanie (Ctrl+Z) działa jak dotąd.
+- **Bez `refreshProjection()`** po zmianie widoczności, krycia, usunięciu warstwy i edycji ustawień filtra. Ta funkcja przeliczała cały dokument od zera i blokowała okno.
+- **Camera Raw:** podgląd w oknie dialogowym liczony jest od razu z małej kopii obrazu (nowe `Filter.applyToImage()`). Podąża za suwakami i histogramem zamiast czekać, aż Krita przeliczy cały dokument w pełnej rozdzielczości. Dokładny obraz zastępuje go, gdy Krita skończy. Suwaki odświeżają podgląd także w trakcie przeciągania.
+
+Pomiary: zobacz opis pull requesta (test „Perf probe” w prawdziwym oknie Krity, dokument 6000×4000 8 bit).
+
 ## Dokumenty ze starszej wersji
 
 Przy pierwszym otwarciu dokumentu wtyczka zamienia „Layer Mask” (lub ukryty magazyn) na maskę przezroczystości z tą samą zawartością, przywraca pełną wbudowaną maskę warstwy i przelicza Blend If. Po zapisaniu taki dokument nie będzie poprawnie obsługiwany przez starszą wersję wtyczki — przed pierwszym użyciem zrób kopię ważnych plików .kra.

@@ -1073,6 +1073,10 @@ class BrushBar(object):
         hide = _get_bool("brushHideSizeSlider", True)
         show_k = _get_bool("brushShowKritaButtons", False)
         for s in self.slots:
+            from .optionsbar import tool_bar_host
+            host = tool_bar_host(s.qwin) if self._alive(s.qwin) else None
+            if host is not None and not host.isHidden():
+                continue                # Krita PS: a tool's own options bar is shown
             if self._alive(s.native):
                 if s.native.isVisible() == hide:
                     s.native.setVisible(not hide)

@@ -248,7 +248,47 @@ def _save_store(doc, store):
                       QByteArray(data))
 
 
+def label(node, kind):
+    """Krita PS (engine 15): the Layers panel draws the icon of the
+    Photoshop kind (node property "ps-adjustment-kind", saved in .kra)."""
+    if core.engine_level() < 15 or not hasattr(node, "setPsAdjustmentKind"):
+        return
+    try:
+        node.setPsAdjustmentKind(kind)
+    except Exception:
+        pass
+
+
+_labelled_docs = set()
+
+
+def label_document(doc):
+    """Once per document: adjustment layers made before engine 15 get the
+    kind remembered in the document's annotation."""
+    if core.engine_level() < 15 or doc is None:
+        return
+    try:
+        key = core.node_key(doc.rootNode())
+    except Exception:
+        return
+    if key in _labelled_docs:
+        return
+    _labelled_docs.add(key)
+    store = _load_store(doc)
+    if not store:
+        return
+
+    def walk(parent):
+        for n in parent.childNodes():
+            entry = store.get(core.node_key(n))
+            if entry and hasattr(n, "psAdjustmentKind") and not n.psAdjustmentKind():
+                label(n, entry.get("kind", ""))
+            walk(n)
+    walk(doc.rootNode())
+
+
 def remember(doc, node, kind, params):
+    label(node, kind)
     store = _load_store(doc)
     store[core.node_key(node)] = {"kind": kind, "params": params}
     _save_store(doc, store)
@@ -620,6 +660,10 @@ def apply(doc, node, kind, params, do_refresh=True):
         # (a filter mask redraws by itself only from engine level 6)
         if node.type() != "filtermask" or core.engine_level() >= 6:
             do_refresh = False
+    if core.live_refresh():
+        # engine 7: setOpacity() redraws by itself, setBlendingMode() runs a
+        # command that does
+        do_refresh = False
     if kind in ("curves", "brightness_contrast", "exposure"):
         try:
             ok = int(node.filter().configuration().properties().get("nTransfers", 0)) > 0
@@ -697,21 +741,66 @@ def create(kind, params=None):
         node = doc.createFillLayer(name, kid, _info(props), sel)
     if node is None:
         return None
-    parent.addChildNode(node, above)
-    if "blend" in layer:
-        node.setBlendingMode(layer["blend"])
-    if "opacity" in layer:
-        node.setOpacity(layer["opacity"])
-    remember(doc, node, kind, params)
-    if mask_data is not None:
-        core.ensure_mask_blending(node)
-        mask = doc.createTransparencyMask(core.USER_MASK_NAME)
-        node.addChildNode(mask, None)
-        mask.setPixelData(mask_data, 0, 0, W, H)
+    # PS: a new layer made inside a clipping stack (or above a clipped
+    # layer) is clipped too - what Krita PS does for its own new layers
+    clip_new = core.native_layers() and _clips_as_new(parent, above)
+    if core.engine_level() >= 14:
+        # Krita PS (0021): the layer, its blending, clipping and its layer
+        # mask in one undo step, like Photoshop. The mask is white (stores
+        # no pixels, keeps the GPU preview) or the active selection.
+        node.setInheritAlpha(clip_new)
+        if "opacity" in layer:
+            node.setOpacity(layer["opacity"])
+        if mask_data is not None:
+            mask = parent.psAddChildNodeWithMask(node, above, core.USER_MASK_NAME, mask_data,
+                                                 0, 0, W, H, "New Adjustment Layer",
+                                                 layer.get("blend", ""))
+        else:
+            mask = parent.psAddChildNodeWithMask(node, above, core.USER_MASK_NAME, QByteArray(),
+                                                 0, 0, 0, 0, "New Adjustment Layer",
+                                                 layer.get("blend", ""))
+        if mask is None:
+            return None
+        remember(doc, node, kind, params)
+        mask_data = None                # nothing to redraw separately
+    else:
+        parent.addChildNode(node, above)
+        if clip_new:
+            node.setInheritAlpha(True)
+        if "blend" in layer:
+            node.setBlendingMode(layer["blend"])
+        if "opacity" in layer:
+            node.setOpacity(layer["opacity"])
+        remember(doc, node, kind, params)
+        if mask_data is not None:
+            if not core.native_layers():
+                core.ensure_mask_blending(node)
+            mask = doc.createTransparencyMask(core.USER_MASK_NAME)
+            node.addChildNode(mask, None)
+            mask.setPixelData(mask_data, 0, 0, W, H)
     doc.waitForDone()
     doc.setActiveNode(node)
-    doc.refreshProjection()
+    if core.live_refresh():
+        # Krita PS: adding the layer redraws it (in the background); only
+        # the pixels of the built-in mask written above need a redraw
+        if mask_data is not None:
+            node.refresh()
+    else:
+        doc.refreshProjection()
     return node
+
+
+def _clips_as_new(parent, above):
+    """Krita PS rule for a new layer about to be put right above `above` in
+    `parent` (see kis_ps_layers.h, newLayerShouldClip)."""
+    if above is None or not core.is_layer(above):
+        return False
+    sibs = [c for c in parent.childNodes() if core.is_layer(c)]
+    i = next((k for k, n in enumerate(sibs) if n.uniqueId() == above.uniqueId()), None)
+    if i is None:
+        return False
+    up = sibs[i + 1] if i + 1 < len(sibs) else None     # will be above the new layer
+    return bool(above.inheritAlpha() or (up is not None and up.inheritAlpha()))
 
 
 def input_histogram(doc, layer, size=256):

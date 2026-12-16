@@ -113,9 +113,33 @@ def main(args):
                 node = filter_layer(k, doc, name, fid, props)
                 root.addChildNode(node, above)
                 node.setVisible(False)
+                if (res.get("engine_level") or 0) >= 15 and name == "Curves":
+                    node.setPsAdjustmentKind("curves")      # patches/0022, saved in .kra
                 above = node
             except Exception as e:
                 res["errors"].append("filter %s: %s" % (fid, e))
+
+        # engine level 14 (patches/0021): a layer mask's Density / Feather and
+        # a disabled layer mask go to the PSD (hidden layers: no effect on
+        # the checks below)
+        if (res.get("engine_level") or 0) >= 14:
+            for lname, density, feather, mask_visible in (("Mask params", 60, 2.5, True),
+                                                           ("Mask disabled", 100, 0.0, False)):
+                ml = doc.createNode(lname, "paintlayer")
+                root.addChildNode(ml, above)
+                solid(ml, 255, 255, 0)
+                mm = doc.createTransparencyMask("Layer Mask")
+                ml.addChildNode(mm, None)
+                half = bytearray(W * H)
+                for y in range(H):
+                    for x in range(W // 2):
+                        half[y * W + x] = 255
+                mm.setPixelData(bytes(half), 0, 0, W, H)
+                mm.setPsMaskDensity(density)
+                mm.setPsMaskFeather(feather)
+                mm.setVisible(mask_visible)
+                ml.setVisible(False)
+                above = ml
 
         doc.refreshProjection()
         doc.waitForDone()
@@ -155,7 +179,8 @@ def main(args):
             layers = {}
             for n in back.rootNode().childNodes():
                 info = {"type": n.type(), "clip": bool(n.inheritAlpha()),
-                        "masks": [c.name() for c in n.childNodes()]}
+                        "masks": [c.name() for c in n.childNodes()],
+                        "blend_if": n.psBlendIf() if hasattr(n, "psBlendIf") else ""}
                 if n.type() == "filterlayer":
                     info["filter"] = n.filter().name()
                 layers[n.name()] = info
@@ -163,13 +188,60 @@ def main(args):
             want = {"Levels": "levels", "Curves": "perchannel", "Hue/Saturation": "hsvadjustment",
                     "Color Balance": "colorbalance", "Selective Color": "psselectivecolor",
                     "Invert": "invert", "Posterize": "posterize", "Threshold": "threshold"}
+            def blend_ifs(name):
+                """Blend If of an imported layer: masks (before patches/0020)
+                or the layer property (Krita PS engine level 12)"""
+                info = layers.get(name, {})
+                return (sum(m.startswith("Blend If (") for m in info.get("masks", []))
+                        + (1 if info.get("blend_if") else 0))
+            if (res.get("engine_level") or 0) >= 14:
+                got = {}
+                for n in back.rootNode().childNodes():
+                    if n.name() in ("Mask params", "Mask disabled"):
+                        ms = [c for c in n.childNodes() if c.type() == "transparencymask"]
+                        got[n.name()] = ([ms[0].psMaskDensity(), ms[0].psMaskFeather(), ms[0].visible()]
+                                         if ms else None)
+                res["psd_mask_params"] = got
+                res["ok_psd_mask_params"] = (got.get("Mask params") == [60, 2.5, True]
+                                             and got.get("Mask disabled") == [100, 0.0, False])
             res["ok_import"] = (all(layers.get(n, {}).get("filter") == f for n, f in want.items())
                                 and layers.get("Clipped blue", {}).get("clip") is True
-                                and any(m.startswith("Blend If (")
-                                        for m in layers.get("BlendIf red", {}).get("masks", []))
-                                and sum(m.startswith("Blend If (") for m in
-                                        layers.get("Group BlendIf", {}).get("masks", [])) == 1)
+                                and blend_ifs("BlendIf red") >= 1
+                                and blend_ifs("Group BlendIf") == 1)
             back.close()
+
+        # engine level 12: Blend If is a layer property - a .kra with old
+        # "Blend If (...)" masks is converted when opened, and looks the same
+        if (res.get("engine_level") or 0) >= 12:
+            res["ok_blendif_kra"] = False
+            again = k.openDocument(os.path.join(out_dir, "smoke.kra"))
+            if again is None:
+                res["errors"].append("could not open smoke.kra again")
+            else:
+                again.waitForDone()
+                red = next((n for n in again.rootNode().childNodes() if n.name() == "BlendIf red"), None)
+                info = {"blend_if": red.psBlendIf() if red else None,
+                        "masks": [c.name() for c in red.childNodes()] if red else None}
+                again.refreshProjection()
+                info["dark"] = pixel(again, 5, 5)
+                info["bright"] = pixel(again, W - 5, 5)
+                # two channels at once: red only where the layer's own red is
+                # high AND the image below is bright
+                if red is not None:
+                    red.setPsBlendIf("Gray 0/0 255/255 | 128/128 255/255; Red 0/0 100/100 | 0/0 255/255")
+                    again.refreshProjection()
+                    info["two_channels_bright"] = pixel(again, W - 5, 5)
+                if (res.get("engine_level") or 0) >= 15:
+                    curves = next((n for n in again.rootNode().childNodes() if n.name() == "Curves"), None)
+                    res["adjustment_kind_kra"] = curves.psAdjustmentKind() if curves else None
+                    res["ok_adjustment_kind_kra"] = res["adjustment_kind_kra"] == "curves"
+                res["blendif_kra"] = info
+                res["ok_blendif_kra"] = (
+                    info["blend_if"] == "Gray 0/0 255/255 | 128/128 255/255"
+                    and not any(m.startswith("Blend If (") for m in info["masks"] or [])
+                    and info["dark"][:3] == [40, 40, 40] and info["bright"][:3] == [255, 0, 0]
+                    and info.get("two_channels_bright", [0])[:3] == [220, 220, 220])
+                again.close()
     except Exception:
         res["errors"].append(traceback.format_exc())
     try:

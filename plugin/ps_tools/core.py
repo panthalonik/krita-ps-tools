@@ -259,7 +259,38 @@ def engine_level():
     3 = + Photoshop clipping masks in the engine (and in PSD files),
     4 = + brush axis lock in C++,
     5 = + clipping to Pass Through groups in the engine,
-    6 = + filter masks redraw after a scripted setFilter(), Camera Raw Filter."""
+    6 = + filter masks redraw after a scripted setFilter(), Camera Raw Filter,
+    7 = + refresh strokes: setFilter(), setOpacity(), setVisible() and
+          Node.refresh() redraw with Instant Preview and whole frames (no
+          Document.refreshProjection() needed); Document.isIdle(),
+    8 = + setInheritAlpha() redraws; .kra / .psd open and save on all cores,
+    9 = + GPU preview of a top adjustment layer while its settings change,
+    10 = + Camera Raw Filter on the GPU (Direct3D 11, Windows),
+    11 = + the Photoshop Layers panel and layer commands in C++: layer mask
+          as a second thumbnail, clipping arrows, Alt+click / Ctrl+Alt+G
+          clipping, clipping of moved / new layers, Ctrl+G with whole
+          clipping stacks, filters on masks, masks on "Copy" adjustment
+          layers (see native_layers()),
+    12 = + Blend If is a property of the layer, all four channels at once
+          (Node.psBlendIf() / setPsBlendIf(), see native_blend_if_property()),
+    13 = + Density and Feather of a layer mask (Node.psMaskDensity() /
+          psMaskFeather() / setPsMaskDensity() / setPsMaskFeather()),
+    14 = + the GPU preview takes adjustment layers with a white layer mask,
+          so new adjustment layers get one (like Photoshop), in one undo
+          step (Node.psAddChildNodeWithMask); PSD keeps mask Density /
+          Feather / disabled,
+    15 = + Photoshop-like Layers panel rows (adjustment icons from
+          Node.setPsAdjustmentKind, groups without thumbnails), Color
+          Sampler "Current & Below" and its options bar,
+    16 = + adjustment layers without a copy of the image (applied while
+          compositing); brush sampling follows the Color Sampler setting,
+    17 = + Object Selection Tool and Content-Aware Fill,
+    18 = + the image under the active layer kept between strokes, colour
+          adjustments one over another applied in one pass,
+    19 = + Spot Healing Brush, Clone / Healing "Current & Below", Quick
+          Selection Tool, Select and Mask,
+    20 = + AI Content-Aware Fill (LaMa), structure-aware classic fill,
+          faster adding of adjustment layers."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")
@@ -274,6 +305,64 @@ def native_clipping():
     layer below it, the stack is composited on its own with the base's
     blending mode, and PSD files keep it. No hidden "(clip)" groups."""
     return engine_level() >= 3
+
+
+def native_layers():
+    """Krita PS: the Layers panel looks and behaves like Photoshop's in C++
+    (patches/0019) - the plugin's own docker look, its clipping watcher and
+    its mask fixes are not needed: no polling, every change is one undo
+    step of Krita's own command."""
+    return engine_level() >= 11
+
+
+def native_blend_if_property():
+    """Krita PS: Blend If is a property of the layer (patches/0020), with the
+    settings of Gray, Red, Green and Blue at once, like Photoshop - no
+    "Blend If (...)" mask. Older documents are converted when opened."""
+    return engine_level() >= 12
+
+
+def blend_if_channels(text):
+    """Node.psBlendIf() text -> {channel: (this, under)} (only the channels
+    that change something)."""
+    out = {}
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, rest = part.partition(" ")
+        ranges = rest.split("|")
+        if name not in CHANNELS or len(ranges) != 2:
+            continue
+        vals = []
+        for r in ranges:
+            m = re.match(r"\s*(\d+)/(\d+) (\d+)/(\d+)\s*$", r)
+            if not m:
+                break
+            vals.append(tuple(min(255, max(0, int(v))) for v in m.groups()))
+        if len(vals) == 2:
+            out[name] = (vals[0], vals[1])
+    return out
+
+
+def blend_if_text(channels):
+    """{channel: (this, under)} -> Node.psBlendIf() text"""
+    parts = []
+    for ch in CHANNELS:
+        if ch not in channels:
+            continue
+        t, u = channels[ch]
+        if tuple(t) == NEUTRAL and tuple(u) == NEUTRAL:
+            continue
+        parts.append("%s %d/%d %d/%d | %d/%d %d/%d" % ((ch,) + tuple(t) + tuple(u)))
+    return "; ".join(parts)
+
+
+def has_blend_if(layer):
+    """The layer has Blend If (its property, or a Blend If mask)."""
+    if native_blend_if_property() and hasattr(layer, "psBlendIf") and layer.psBlendIf():
+        return True
+    return find_blendif_mask(layer) is not None
 
 
 def native_group_clipping():
@@ -291,12 +380,75 @@ def native_blend_if():
     return engine_level() >= 2
 
 
-def idle(doc):
-    """True when nothing is being painted / transformed right now."""
-    from PyQt5.QtCore import Qt
-    from PyQt5.QtWidgets import QApplication
-    if QApplication.mouseButtons() != Qt.NoButton:
-        return False
+def live_refresh():
+    """Krita PS (engine 7): layer changes made from Python redraw by
+    themselves - asynchronously, with Instant Preview when zoomed out and
+    without showing half-computed frames. Document.refreshProjection() (a
+    blocking re-render of the whole image from scratch) is not needed."""
+    return engine_level() >= 7
+
+
+CAMERA_RAW_GPU_KEY = "psCameraRawGpu"     # kritarc, read by the C++ filter
+
+
+def camera_raw_gpu_supported():
+    """Krita PS (engine 10): Camera Raw can run on the GPU (Windows)."""
+    return engine_level() >= 10
+
+
+def camera_raw_gpu_enabled():
+    try:
+        return Krita.instance().readSetting("", CAMERA_RAW_GPU_KEY, "auto").strip().lower() != "off"
+    except Exception:
+        return True
+
+
+def set_camera_raw_gpu(on):
+    """On: the GPU when there is a hardware one (the default), off: the CPU.
+    The filter reads the setting every 0.4 s: applies from the next render."""
+    Krita.instance().writeSetting("", CAMERA_RAW_GPU_KEY, "auto" if on else "off")
+
+
+def camera_raw_gpu_status():
+    """Where Camera Raw last ran: the GPU's name, "cpu: <why>", or "" (not
+    yet)."""
+    try:
+        from PyQt5.QtWidgets import QApplication
+        v = QApplication.instance().property("ps_cameraraw_gpu")
+        return str(v) if v is not None else ""
+    except Exception:
+        return ""
+
+
+def refresh_nodes(doc, nodes):
+    """Redraw these nodes (after setPixelData() etc.): only them, in the
+    background, in Krita PS; the whole image, blocking, elsewhere."""
+    nodes = [n for n in nodes if n is not None]
+    if live_refresh():
+        for n in nodes:
+            try:
+                n.refresh()
+            except Exception:
+                doc.refreshProjection()
+                return
+    elif nodes:
+        doc.refreshProjection()
+
+
+def image_idle(doc):
+    """True when Krita has no stroke / update running or waiting.
+
+    Krita PS: Document.isIdle() - it does not lock the image. The old test
+    (tryBarrierLock() + unlock()) told Krita "a script may have changed the
+    image" on every call, and Krita then threw away the Instant Preview
+    copies of all the layers: the next move, transform or brush stroke on a
+    big document first had to rebuild them (a visible hitch). The plugin
+    polls this every few hundred milliseconds."""
+    try:
+        if hasattr(doc, "isIdle"):
+            return bool(doc.isIdle())
+    except Exception:
+        pass
     try:
         if not doc.tryBarrierLock():
             return False
@@ -304,6 +456,15 @@ def idle(doc):
     except Exception:
         pass
     return True
+
+
+def idle(doc):
+    """True when nothing is being painted / transformed right now."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    if QApplication.mouseButtons() != Qt.NoButton:
+        return False
+    return image_idle(doc)
 
 
 # ------------------------------------------------------- off-screen captures

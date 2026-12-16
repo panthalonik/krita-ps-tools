@@ -29,8 +29,21 @@
 
 #include <KoColorProfile.h>
 #include <KoUpdater.h>
+#include <kis_config.h>
 #include <kis_default_bounds_base.h>
 #include <kis_paint_device.h>
+
+#include <QAtomicPointer>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QTimer>
+#include <QMetaObject>
+#include <QPointer>
+
+#ifdef Q_OS_WIN
+#include "ps_cameraraw_d3d11.h"
+#include <mutex>
+#endif
 
 K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registerPlugin<KritaPsFilters>();)
 
@@ -49,7 +62,69 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       (0009); new groups are Pass Through (0008)
 ///   6 = + FilterMask.setFilter() from scripts redraws the image (0011), the
 ///       Camera Raw Filter (pscameraraw)
-static const int PS_TOOLS_ENGINE_LEVEL = 6;
+///   7 = + refresh strokes (0016): FilterLayer/FilterMask.setFilter(),
+///       Node.setOpacity() and Node.setVisible() redraw the node with Instant
+///       Preview and whole frames; Node.refresh(); Document.isIdle() (an idle
+///       test that does not throw away the Instant Preview planes)
+///   8 = + Node.setInheritAlpha() redraws, clipping from the Layers docker
+///       as a refresh stroke; .kra / .psd read and written on all cores (0017)
+///   9 = + the graphics card previews a top adjustment layer being changed
+///       from a script (FilterLayer.setFilter, Node.setOpacity) (0018)
+///  10 = + Camera Raw on the GPU (Direct3D 11 compute shaders, Windows;
+///       ps_cameraraw_d3d11.h), the CPU when there is no GPU
+///  11 = + the Photoshop Layers panel and layer commands in C++ (0019): the
+///       layer mask is a second thumbnail in its layer's row, clipping is
+///       drawn like Photoshop (arrow, underlined base), Alt+click between
+///       layers / Ctrl+Alt+G = Create / Release Clipping Mask, clipping
+///       follows moved and new layers in the same undo step, Ctrl+G groups
+///       whole clipping stacks; filters and adjustments work on masks (as
+///       grayscale), an image pasted into a mask keeps its gray levels, a
+///       mask on a "Copy" adjustment layer composites as Normal
+///  12 = + Blend If is a property of the layer (0020): Gray, Red, Green and
+///       Blue at once like Photoshop, saved in .kra (layer attribute
+///       "ps-blend-if") and PSD (all blending ranges), Node.psBlendIf() /
+///       setPsBlendIf(); "Blend If (...)" masks of older .kra files are
+///       turned into the property when the file is opened
+///  13 = + Density and Feather of a layer mask (0020): node properties
+///       "ps-mask-density" / "ps-mask-feather" of a transparency mask, applied
+///       live while the layer is drawn, saved in .kra; Node.psMaskDensity() /
+///       psMaskFeather() / setPsMaskDensity() / setPsMaskFeather()
+///  14 = + the graphics card preview (0018) also takes an adjustment layer
+///       with a white (untouched) layer mask, so new adjustment layers get
+///       one like in Photoshop and keep the smooth preview; layer + mask in
+///       one undo step (Node.psAddChildNodeWithMask); PSD files keep a
+///       mask's Density, Feather and "disabled" state (0021)
+///  15 = + Layers panel rows like Photoshop: groups with an expand arrow and
+///       a folder (no thumbnail), adjustment / fill layers with an icon of
+///       their kind (Node.setPsAdjustmentKind, saved in .kra), "Normal" for
+///       an adjustment layer's Copy, no type icons; Clear leaves adjustment /
+///       fill layers alone; Color Sampler: "Current & Below" and its options
+///       in the tool bar (KisPaintopBox::psUpdateToolOptionsBar) (0022)
+///  16 = + adjustment layers "in place" like Photoshop: a pixel-by-pixel
+///       adjustment filters the image while it is composited, no copy of
+///       the image per layer (kis_ps_adjustment_inplace.h); a brush's
+///       sampling shortcut follows the Color Sampler's Sample setting (0023)
+///  17 = + Object Selection Tool (KisToolSelectObject, GrabCut in
+///       KisGraphCut.h) and Content-Aware Fill (action ps_content_aware_fill,
+///       a button of the selection actions bar; KisContentAwareFill.h) (0024)
+///  18 = painting under adjustment layers: the image under the active layer
+///       is kept between strokes (psBelowCache in kis_async_merger.cpp) and
+///       colour adjustments one over another are applied in one pass
+///       (psFusedAdjustments) (0025)
+///  19 = Spot Healing Brush (KisToolSpotHealing, Sample Current Layer /
+///       Current & Below / All Layers; KisPsContentAwareFillJob), Clone and
+///       Healing brush "Clone From Current & Below" (duplicate paintop) (0026),
+///       Quick Selection Tool (KisToolSelectQuick, KisGraphCut::quickSelect)
+///       and Select and Mask (action ps_select_and_mask, KisPsRefineEdge) (0027)
+///  20 = Content-Aware Fill / Spot Healing with LaMa (KisPsAiInpaint, ONNX
+///       Runtime loaded at run time), else the better of PatchMatch and the
+///       dominant-offsets graph cut; layers added on top of the last changed
+///       one reuse the image under them (psBelowCache through) (0028)
+static const int PS_TOOLS_ENGINE_LEVEL = 20;
+
+namespace {
+void watchCameraRawGpuSetting();
+}
 
 KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
     : QObject(parent)
@@ -63,6 +138,7 @@ KritaPsFilters::KritaPsFilters(QObject *parent, const QVariantList &)
             axisLock = new PsAxisLock(QCoreApplication::instance());
             QCoreApplication::instance()->installEventFilter(axisLock);
         }
+        watchCameraRawGpuSetting();
     }
     KisFilterRegistry::instance()->add(KisFilterSP(new KisFilterPsColorLookup()));
     KisFilterRegistry::instance()->add(KisFilterSP(new KisFilterPsSelectiveColor()));
@@ -506,6 +582,150 @@ private:
     QVector<quint8> m_tmp;
 };
 
+// ------------------------------------------------------------- GPU
+/// Where Camera Raw runs: KRITA_PS_CAMERARAW_GPU (environment) or the
+/// psCameraRawGpu setting (kritarc, the ps_tools plugin's settings):
+/// "auto" (default) - the GPU when there is a hardware one, "off" - always
+/// the CPU, "warp" - Windows' software renderer (tests on machines without a
+/// GPU; slower than the CPU code).
+///
+/// The setting is read on the GUI thread (now and every 0.4 s): Krita's
+/// threads would get their own copy of kritarc (KSharedConfig is per
+/// thread), without what a script has just changed.
+QAtomicPointer<const QString> &cameraRawGpuSetting()
+{
+    static QAtomicPointer<const QString> setting(new QString(QStringLiteral("auto")));
+    return setting;
+}
+
+void readCameraRawGpuSetting()
+{
+    const QString value = KisConfig(true).readEntry<QString>("psCameraRawGpu", QStringLiteral("auto")).trimmed().toLower();
+    const QString *old = cameraRawGpuSetting().loadAcquire();
+    if (old && *old == value) return;
+    // the old string is kept (a few bytes per change): a render thread may
+    // still be reading it
+    cameraRawGpuSetting().storeRelease(new QString(value));
+}
+
+void watchCameraRawGpuSetting()
+{
+    static QTimer *timer = nullptr;
+    if (timer || !QCoreApplication::instance()) return;
+    readCameraRawGpuSetting();
+    timer = new QTimer(QCoreApplication::instance());
+    timer->setInterval(400);
+    QObject::connect(timer, &QTimer::timeout, [] () { readCameraRawGpuSetting(); });
+    timer->start();
+}
+
+QString cameraRawGpuMode()
+{
+    const QByteArray env = qgetenv("KRITA_PS_CAMERARAW_GPU");
+    if (!env.isEmpty()) return QString::fromLatin1(env).trimmed().toLower();
+    const QString *setting = cameraRawGpuSetting().loadAcquire();
+    return setting ? *setting : QStringLiteral("auto");
+}
+
+/// Tells the ps_tools plugin where Camera Raw ran:
+/// QApplication.instance().property("ps_cameraraw_gpu") is the GPU's name,
+/// or "cpu: <why>". Set on the GUI thread, only when it changes.
+void publishCameraRawStatus(const QString &status)
+{
+    static QMutex mutex;
+    static QString last;
+    {
+        QMutexLocker l(&mutex);
+        if (status == last) return;
+        last = status;
+    }
+    QCoreApplication *app = QCoreApplication::instance();
+    if (!app) return;
+    QPointer<QCoreApplication> guard(app);
+    QMetaObject::invokeMethod(app, [guard, status]() {
+        if (guard) guard->setProperty("ps_cameraraw_gpu", status);
+    }, Qt::QueuedConnection);
+}
+
+/// KRITA_PS_CAMERARAW_GPU_LOG=file: a line per Camera Raw tile (tests).
+void logCameraRaw(const QString &line)
+{
+    const QByteArray path = qgetenv("KRITA_PS_CAMERARAW_GPU_LOG");
+    if (path.isEmpty()) return;
+    static QMutex mutex;
+    QMutexLocker l(&mutex);
+    QFile f(QString::fromLocal8Bit(path));
+    if (f.open(QIODevice::Append | QIODevice::Text)) f.write((line + QLatin1Char('\n')).toUtf8());
+}
+
+#ifdef Q_OS_WIN
+struct CameraRawGpu {
+    std::mutex mutex;
+    ps::cr::gpu::D3D11Backend *backend = nullptr;
+    bool tried = false;
+    bool warp = false;
+    QString why;
+};
+
+CameraRawGpu &cameraRawGpu()
+{
+    static CameraRawGpu g;   // the device lives as long as Krita
+    return g;
+}
+#endif
+
+/// Camera Raw on the GPU. false: the CPU has to do it (no GPU, turned off,
+/// or the GPU failed - buf is then unchanged).
+bool cameraRawOnGpu(const ps::cr::Settings &s, ps::cr::Buffer &buf, const ps::cr::Frame &frame,
+                    const ps::cr::ToneLuts &tone, const ps::cr::Target &target)
+{
+    const QString mode = cameraRawGpuMode();
+    if (mode == QLatin1String("off") || mode == QLatin1String("0") || mode == QLatin1String("false") ||
+        mode == QLatin1String("cpu")) {
+        publishCameraRawStatus(QStringLiteral("cpu: off"));
+        return false;
+    }
+#ifdef Q_OS_WIN
+    const bool warp = mode == QLatin1String("warp");
+    CameraRawGpu &g = cameraRawGpu();
+    // one tile at a time on the GPU: Krita's threads take turns (the GPU
+    // does a tile in a few milliseconds, they read and convert the next ones
+    // meanwhile)
+    std::lock_guard<std::mutex> lock(g.mutex);
+    if (!g.tried || g.warp != warp) {
+        delete g.backend;
+        std::string info;
+        g.backend = ps::cr::gpu::D3D11Backend::create(warp, &info);
+        g.tried = true;
+        g.warp = warp;
+        g.why = QString::fromStdString(info);
+        logCameraRaw(QStringLiteral("device: %1%2").arg(g.backend ? QString() : QStringLiteral("none, "), g.why));
+    }
+    if (!g.backend || g.backend->broken()) {
+        publishCameraRawStatus(QStringLiteral("cpu: ") + (g.backend ? QStringLiteral("GPU error") : g.why));
+        return false;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    const int w = buf.width, h = buf.height;
+    ps::cr::gpu::Pipeline pipeline(*g.backend);
+    const bool ok = pipeline.run(s, buf, frame, tone, target);
+    if (!ok) {
+        const QString error = QString::fromStdString(g.backend->lastError());
+        logCameraRaw(QStringLiteral("gpu failed: %1").arg(error));
+        publishCameraRawStatus(QStringLiteral("cpu: GPU error ") + error);
+        return false;
+    }
+    logCameraRaw(QStringLiteral("gpu %1x%2 lod %3 %4 ms").arg(w).arg(h).arg(frame.lod).arg(timer.nsecsElapsed() / 1e6, 0, 'f', 2));
+    publishCameraRawStatus(QString::fromStdString(g.backend->adapter()));
+    return true;
+#else
+    Q_UNUSED(s); Q_UNUSED(buf); Q_UNUSED(frame); Q_UNUSED(tone); Q_UNUSED(target);
+    publishCameraRawStatus(QStringLiteral("cpu: no Direct3D 11"));
+    return false;
+#endif
+}
+
 int lodOf(KisPaintDeviceSP device)
 {
     return device && device->defaultBounds() ? device->defaultBounds()->currentLevelOfDetail() : 0;
@@ -581,7 +801,12 @@ void KisFilterPsCameraRaw::processImpl(KisPaintDeviceSP device, const QRect &app
     target.y = applyRect.y();
     target.width = applyRect.width();
     target.height = applyRect.height();
-    ps::cr::process(s, buf, frame, tone, target);
+    if (!cameraRawOnGpu(s, buf, frame, tone, target)) {
+        QElapsedTimer timer;
+        timer.start();
+        ps::cr::process(s, buf, frame, tone, target);
+        logCameraRaw(QStringLiteral("cpu %1x%2 lod %3 %4 ms").arg(area.width()).arg(area.height()).arg(lod).arg(timer.nsecsElapsed() / 1e6, 0, 'f', 2));
+    }
     if (progressUpdater) progressUpdater->setProgress(90);
 
     QVector<quint8> out;
