@@ -116,7 +116,11 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       Healing brush "Clone From Current & Below" (duplicate paintop) (0026),
 ///       Quick Selection Tool (KisToolSelectQuick, KisGraphCut::quickSelect)
 ///       and Select and Mask (action ps_select_and_mask, KisPsRefineEdge) (0027)
-static const int PS_TOOLS_ENGINE_LEVEL = 19;
+///  20 = Content-Aware Fill / Spot Healing with LaMa (KisPsAiInpaint, ONNX
+///       Runtime loaded at run time), else the better of PatchMatch and the
+///       dominant-offsets graph cut; layers added on top of the last changed
+///       one reuse the image under them (psBelowCache through) (0028)
+static const int PS_TOOLS_ENGINE_LEVEL = 20;
 
 namespace {
 void watchCameraRawGpuSetting();

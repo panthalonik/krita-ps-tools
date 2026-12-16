@@ -1,0 +1,1267 @@
+diff --git a/libs/image/CMakeLists.txt b/libs/image/CMakeLists.txt
+index 91f7ea6..58800da 100644
+--- a/libs/image/CMakeLists.txt
++++ b/libs/image/CMakeLists.txt
+@@ -245,6 +245,8 @@ set(kritaimage_LIB_SRCS
+    kis_layer_projection_plane.cpp
+    KisContentAwareFill.cpp
+    KisPsRefineEdge.cpp
++   KisGraphCut.cc
++   KisPsAiInpaint.cpp
+    kis_layer_utils.cpp
+    kis_mask_projection_plane.cpp
+    kis_projection_leaf.cpp
+@@ -397,6 +399,39 @@ if(HAVE_CXX_ATOMICS_WITH_LIB OR HAVE_CXX_ATOMICS64_WITH_LIB)
+    target_link_libraries(kritaimage PUBLIC atomic)
+ endif()
+ 
++# ps_tools patch (0028): Content-Aware Fill with LaMa through ONNX Runtime
++# (-DONNXRUNTIME_DIR=<the unpacked onnxruntime release>); optional
++set(ONNXRUNTIME_DIR "" CACHE PATH "ONNX Runtime (include/, lib/) for the AI Content-Aware Fill")
++find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
++          HINTS ${ONNXRUNTIME_DIR}/include ${ONNXRUNTIME_DIR}/include/onnxruntime NO_DEFAULT_PATH)
++if(ONNXRUNTIME_INCLUDE_DIR)
++    # loaded at run time (KisPsAiInpaint.cpp): only the headers here
++    message(STATUS "ps_tools: ONNX Runtime found (${ONNXRUNTIME_INCLUDE_DIR}): AI Content-Aware Fill on")
++    target_compile_definitions(kritaimage PRIVATE HAVE_ONNXRUNTIME)
++    target_include_directories(kritaimage PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
++    if(NOT WIN32)
++        target_link_libraries(kritaimage PRIVATE ${CMAKE_DL_LIBS})
++    endif()
++    if(WIN32)
++        file(GLOB ONNXRUNTIME_DLLS "${ONNXRUNTIME_DIR}/lib/*.dll")
++        install(FILES ${ONNXRUNTIME_DLLS} DESTINATION ${KDE_INSTALL_BINDIR})
++    else()
++        file(GLOB ONNXRUNTIME_SOS "${ONNXRUNTIME_DIR}/lib/libonnxruntime*.so*")
++        install(FILES ${ONNXRUNTIME_SOS} DESTINATION ${KDE_INSTALL_LIBDIR})
++    endif()
++else()
++    message(STATUS "ps_tools: ONNX Runtime not found: AI Content-Aware Fill off")
++endif()
++# the model: -DPS_LAMA_MODEL=<lama.onnx> (with its LICENSE next to it)
++set(PS_LAMA_MODEL "" CACHE FILEPATH "LaMa inpainting model (ONNX) for the AI Content-Aware Fill")
++if(PS_LAMA_MODEL AND EXISTS "${PS_LAMA_MODEL}")
++    install(FILES "${PS_LAMA_MODEL}" DESTINATION ${KDE_INSTALL_DATADIR}/krita/ps_models RENAME lama.onnx)
++    get_filename_component(_ps_model_dir "${PS_LAMA_MODEL}" DIRECTORY)
++    if(EXISTS "${_ps_model_dir}/LICENSE")
++        install(FILES "${_ps_model_dir}/LICENSE" DESTINATION ${KDE_INSTALL_DATADIR}/krita/ps_models RENAME LICENSE-lama.txt)
++    endif()
++endif()
++
+ if(OpenEXR_FOUND)
+   target_link_libraries(kritaimage PUBLIC ${LINK_OPENEXR_LIB})
+ endif()
+diff --git a/libs/image/KisContentAwareFill.cpp b/libs/image/KisContentAwareFill.cpp
+index de99e24..661a06a 100644
+--- a/libs/image/KisContentAwareFill.cpp
++++ b/libs/image/KisContentAwareFill.cpp
+@@ -5,12 +5,15 @@
+  */
+ 
+ #include "KisContentAwareFill.h"
++#include "KisGraphCut.h"
++#include "KisPsAiInpaint.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+ #include <limits>
+ #include <vector>
++#include <thread>
+ 
+ namespace KisContentAwareFill {
+ 
+@@ -275,37 +278,6 @@ void voteBest(Level &l, const Field &f, int r)
+     l.img.swap(out);
+ }
+ 
+-/// the hole of the coarsest level, from its edges inwards
+-void onionFill(Level &l)
+-{
+-    std::vector<uint8_t> known(l.hole.size());
+-    for (size_t i = 0; i < known.size(); i++) known[i] = !l.hole[i];
+-    bool changed = true;
+-    while (changed) {
+-        changed = false;
+-        std::vector<int> ring;
+-        for (int y = 0; y < l.h; y++) for (int x = 0; x < l.w; x++) {
+-            const int p = y * l.w + x;
+-            if (known[p]) continue;
+-            int s[4] = {0, 0, 0, 0}, c = 0;
+-            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+-                const int xx = x + dx, yy = y + dy;
+-                if (xx < 0 || yy < 0 || xx >= l.w || yy >= l.h) continue;
+-                const int q = yy * l.w + xx;
+-                if (!known[q]) continue;
+-                for (int k = 0; k < 4; k++) s[k] += l.img[size_t(q) * 4 + k];
+-                c++;
+-            }
+-            if (c) {
+-                for (int k = 0; k < 4; k++) l.img[size_t(p) * 4 + k] = uint8_t(s[k] / c);
+-                ring.push_back(p);
+-            }
+-        }
+-        for (int p : ring) known[p] = 1;
+-        changed = !ring.empty();
+-    }
+-}
+-
+ /**
+  * The hole of the coarsest level, from its edges inwards, pixel by pixel:
+  * each new pixel takes the centre of the source patch that best matches
+@@ -437,10 +409,319 @@ void upscaleField(const Level &coarse, const Field &cf, const Level &fine, Field
+     }
+ }
+ 
++/*********************************************************************/
++/*   Filling with the dominant offsets (ps_tools patch 0028)         */
++/*********************************************************************/
++
++/**
++ * He & Sun, "Statistics of Patch Offsets for Image Completion" (2012): in
++ * the known part of the image, similar patches sit at a few typical offsets
++ * from each other (the period of a railing, of bricks, of windows...). The
++ * hole is filled by copying every pixel from one of these offsets; which
++ * one is decided by a graph cut (alpha-expansion) that makes the seams
++ * between the copied pieces invisible. Regular structures continue through
++ * the hole instead of turning into a flat average.
++ */
++namespace offsets {
++
++const double INF = 1e9;
++const double OUTSIDE = 3.0 * 255.0 * 255.0;
++
++struct Image {
++    int w = 0, h = 0;
++    const uint8_t *rgba = nullptr;
++    const uint8_t *hole = nullptr;
++    bool known(int x, int y) const { return x >= 0 && y >= 0 && x < w && y < h && !hole[y * w + x]; }
++    int diff(int x0, int y0, int x1, int y1) const {
++        const uint8_t *a = rgba + (size_t(y0) * w + x0) * 4, *b = rgba + (size_t(y1) * w + x1) * 4;
++        const int d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2], d3 = a[3] - b[3];
++        return d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
++    }
++};
++
++struct Off { int dx, dy; };
++
++/// the dominant offsets of similar patches in the known part of \p l
++std::vector<Off> dominantOffsets(Level &l, int count, Rng &rng)
++{
++    const int r = 4;
++    prepare(l, r);
++    gradients(l);
++    std::vector<Off> out;
++    const int ns = int(l.sources.size());
++    if (ns < 16) return out;
++    const int tau = std::max(3, std::max(l.w, l.h) / 15);
++
++    // PatchMatch among the known patches, offsets longer than tau
++    std::vector<int> index(size_t(l.w) * l.h, -1);
++    for (int i = 0; i < ns; i++) index[l.sources[i]] = i;
++    std::vector<int> nn(ns);
++    std::vector<long long> nd(ns);
++    auto allowed = [&] (int p, int q) {
++        const int dx = q % l.w - p % l.w, dy = q / l.w - p / l.w;
++        return std::max(std::abs(dx), std::abs(dy)) > tau;
++    };
++    for (int i = 0; i < ns; i++) {
++        int q = l.sources[rng.range(ns)];
++        for (int k = 0; k < 8 && !allowed(l.sources[i], q); k++) q = l.sources[rng.range(ns)];
++        nn[i] = q;
++        nd[i] = allowed(l.sources[i], q) ? distance(l, l.sources[i], q, r, std::numeric_limits<long long>::max())
++                                         : std::numeric_limits<long long>::max();
++    }
++    for (int it = 0; it < 5; it++) {
++        const bool forward = (it % 2) == 0;
++        for (int k = 0; k < ns; k++) {
++            const int i = forward ? k : ns - 1 - k;
++            const int p = l.sources[i], px = p % l.w, py = p / l.w;
++            int best = nn[i]; long long bestD = nd[i];
++            auto tryQ = [&] (int qx, int qy) {
++                if (qx < 0 || qy < 0 || qx >= l.w || qy >= l.h) return;
++                const int q = qy * l.w + qx;
++                if (!l.source[q] || q == best || !allowed(p, q)) return;
++                const long long d = distance(l, p, q, r, bestD);
++                if (d < bestD) { bestD = d; best = q; }
++            };
++            const int step = forward ? -1 : 1;
++            if (px + step >= 0 && px + step < l.w) {
++                const int j = index[py * l.w + px + step];
++                if (j >= 0) tryQ(nn[j] % l.w - step, nn[j] / l.w);
++            }
++            if (py + step >= 0 && py + step < l.h) {
++                const int j = index[(py + step) * l.w + px];
++                if (j >= 0) tryQ(nn[j] % l.w, nn[j] / l.w - step);
++            }
++            for (int radius = std::max(l.w, l.h); radius >= 1; radius /= 2) {
++                tryQ(best % l.w + rng.range(2 * radius + 1) - radius, best / l.w + rng.range(2 * radius + 1) - radius);
++            }
++            nn[i] = best; nd[i] = bestD;
++        }
++    }
++
++    // the histogram of the offsets, smoothed; its highest peaks
++    const int hw = 2 * l.w + 1, hh = 2 * l.h + 1;
++    std::vector<float> hist(size_t(hw) * hh, 0.0f);
++    for (int i = 0; i < ns; i++) {
++        if (nd[i] == std::numeric_limits<long long>::max()) continue;
++        const int p = l.sources[i], q = nn[i];
++        const int dx = q % l.w - p % l.w, dy = q / l.w - p / l.w;
++        hist[size_t(dy + l.h) * hw + dx + l.w] += 1.0f;
++    }
++    std::vector<float> smooth(hist.size(), 0.0f);
++    const float g[5] = {0.06f, 0.24f, 0.4f, 0.24f, 0.06f};
++    std::vector<float> tmp(hist.size(), 0.0f);
++    for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
++        float v = 0; for (int k = -2; k <= 2; k++) { const int xx = x + k; if (xx >= 0 && xx < hw) v += g[k + 2] * hist[size_t(y) * hw + xx]; }
++        tmp[size_t(y) * hw + x] = v;
++    }
++    for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
++        float v = 0; for (int k = -2; k <= 2; k++) { const int yy = y + k; if (yy >= 0 && yy < hh) v += g[k + 2] * tmp[size_t(yy) * hw + x]; }
++        smooth[size_t(y) * hw + x] = v;
++    }
++    struct Peak { float v; int dx, dy; };
++    std::vector<Peak> peaks;
++    for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) {
++        const float v = smooth[size_t(y) * hw + x];
++        if (v <= 0.05f) continue;
++        bool isMax = true;
++        for (int dy = -2; dy <= 2 && isMax; dy++) for (int dx = -2; dx <= 2; dx++) {
++            if (!dx && !dy) continue;
++            const int xx = x + dx, yy = y + dy;
++            if (xx < 0 || yy < 0 || xx >= hw || yy >= hh) continue;
++            const float u = smooth[size_t(yy) * hw + xx];
++            if (u > v || (u == v && (dy < 0 || (dy == 0 && dx < 0)))) { isMax = false; break; }
++        }
++        if (isMax) peaks.push_back({v, x - l.w, y - l.h});
++    }
++    std::sort(peaks.begin(), peaks.end(), [] (const Peak &a, const Peak &b) { return a.v > b.v; });
++    for (size_t i = 0; i < peaks.size() && int(out.size()) < count; i++) out.push_back({peaks[i].dx, peaks[i].dy});
++    return out;
++}
++
++/// the energy terms of the labelling
++struct Problem {
++    const Image &img;
++    const std::vector<Off> &labels;
++    std::vector<int> nodes;             // hole pixels
++    std::vector<int> nodeOf;            // pixel -> node, -1
++
++    Problem(const Image &i, const std::vector<Off> &l) : img(i), labels(l) {
++        nodeOf.assign(size_t(img.w) * img.h, -1);
++        for (int p = 0; p < img.w * img.h; p++) {
++            if (img.hole[p]) { nodeOf[p] = int(nodes.size()); nodes.push_back(p); }
++        }
++    }
++
++    /// copying pixel p from label a: impossible, or how well it fits the known pixels next to it
++    double unary(int p, int a) const {
++        const int x = p % img.w, y = p / img.w;
++        const Off o = labels[a];
++        if (!img.known(x + o.dx, y + o.dy)) return INF;
++        double c = 0.0;
++        const int nx[4] = {x - 1, x + 1, x, x}, ny[4] = {y, y, y - 1, y + 1};
++        for (int k = 0; k < 4; k++) {
++            if (!img.known(nx[k], ny[k])) continue;          // a hole neighbour: pairwise
++            if (img.known(nx[k] + o.dx, ny[k] + o.dy)) c += 2.0 * img.diff(nx[k], ny[k], nx[k] + o.dx, ny[k] + o.dy);
++            else c += 2.0 * OUTSIDE;
++        }
++        return c;
++    }
++    /// the seam between neighbours p (label a) and q (label b)
++    double pairwise(int p, int q, int a, int b) const {
++        if (a == b) return 0.0;
++        const Off oa = labels[a], ob = labels[b];
++        double c = 0.0;
++        const int pts[2] = {p, q};
++        for (int k = 0; k < 2; k++) {
++            const int x = pts[k] % img.w, y = pts[k] / img.w;
++            const bool ka = img.known(x + oa.dx, y + oa.dy), kb = img.known(x + ob.dx, y + ob.dy);
++            c += (ka && kb) ? img.diff(x + oa.dx, y + oa.dy, x + ob.dx, y + ob.dy) : OUTSIDE;
++        }
++        return c;
++    }
++
++    double energy(const std::vector<int> &lab) const {
++        double e = 0.0;
++        for (size_t i = 0; i < nodes.size(); i++) {
++            const int p = nodes[i], x = p % img.w, y = p / img.w;
++            e += unary(p, lab[i]);
++            if (x + 1 < img.w && nodeOf[p + 1] >= 0) e += pairwise(p, p + 1, lab[i], lab[nodeOf[p + 1]]);
++            if (y + 1 < img.h && nodeOf[p + img.w] >= 0) e += pairwise(p, p + img.w, lab[i], lab[nodeOf[p + img.w]]);
++        }
++        return e;
++    }
++
++    /// alpha-expansion sweeps over \p use (label indices)
++    void expand(std::vector<int> &lab, const std::vector<int> &use, int sweeps, Rng &rng) const {
++        const int n = int(nodes.size());
++        double current = energy(lab);
++        std::vector<int> order(use);
++        for (int sweep = 0; sweep < sweeps; sweep++) {
++            for (size_t i = order.size(); i > 1; i--) std::swap(order[i - 1], order[rng.range(int(i))]);
++            bool improved = false;
++            for (int alpha : order) {
++                KisGraphCut::MaxFlow graph(n, n * 2);
++                auto term2 = [&graph] (int x, int y, double A, double B, double C, double D) {
++                    if (B + C < A + D) A = B + C - D;           // keep it regular (truncation)
++                    graph.addTWeights(x, D, A);
++                    B -= A; C -= D;
++                    if (B < 0) {
++                        graph.addTWeights(x, 0, B); graph.addTWeights(y, 0, -B); graph.addEdge(x, y, 0, B + C);
++                    } else if (C < 0) {
++                        graph.addTWeights(x, 0, -C); graph.addTWeights(y, 0, C); graph.addEdge(x, y, B + C, 0);
++                    } else {
++                        graph.addEdge(x, y, B, C);
++                    }
++                };
++                for (int i = 0; i < n; i++) {
++                    const int p = nodes[i];
++                    // label 0 (source side): keep, label 1 (sink side): alpha
++                    const double keep = unary(p, lab[i]);
++                    const double to = (lab[i] == alpha) ? keep : unary(p, alpha);
++                    graph.addTWeights(i, to, keep);
++                }
++                for (int i = 0; i < n; i++) {
++                    const int p = nodes[i], x = p % img.w, y = p / img.w;
++                    const int nb[2] = {x + 1 < img.w ? p + 1 : -1, y + 1 < img.h ? p + img.w : -1};
++                    for (int q : nb) {
++                        if (q < 0 || nodeOf[q] < 0) continue;
++                        const int j = nodeOf[q];
++                        const int a = lab[i], b = lab[j];
++                        term2(i, j, pairwise(p, q, a, b), pairwise(p, q, a, alpha),
++                              pairwise(p, q, alpha, b), 0.0);
++                    }
++                }
++                graph.maxflow();
++                std::vector<int> next(lab);
++                for (int i = 0; i < n; i++) if (!graph.isSource(i)) next[i] = alpha;
++                const double e = energy(next);
++                if (e < current - 1e-6) { lab.swap(next); current = e; improved = true; }
++            }
++            if (!improved) break;
++        }
++    }
++};
++
++} // namespace offsets
++
++/// fills the hole by the dominant offsets; false if some pixel cannot be filled so
++bool fillByOffsets(uint8_t *rgba, int width, int height, const uint8_t *hole, Rng &rng)
++{
++    using namespace offsets;
++    // the offsets are found, and first laid out, on a reduced copy
++    std::vector<Level> levels(1);
++    levels[0].w = width; levels[0].h = height;
++    levels[0].img.assign(rgba, rgba + size_t(width) * height * 4);
++    levels[0].hole.assign(hole, hole + size_t(width) * height);
++    for (size_t i = 0; i < levels[0].hole.size(); i++) levels[0].hole[i] = levels[0].hole[i] ? 1 : 0;
++    while (std::max(levels.back().w, levels.back().h) > 320) levels.push_back(downscale(levels.back()));
++    Level &work = levels.back();
++    const int scale = 1 << (levels.size() - 1);
++
++    std::vector<Off> labels = dominantOffsets(work, 60, rng);
++    if (labels.size() < 2) return false;
++
++    Image wi; wi.w = work.w; wi.h = work.h; wi.rgba = work.img.data(); wi.hole = work.hole.data();
++    Problem wp(wi, labels);
++    if (wp.nodes.empty()) return true;
++    std::vector<int> lab(wp.nodes.size(), -1);
++    std::vector<int> all(labels.size());
++    for (size_t i = 0; i < labels.size(); i++) all[i] = int(i);
++    for (size_t i = 0; i < wp.nodes.size(); i++) {
++        double best = INF;
++        for (size_t a = 0; a < labels.size(); a++) {
++            const double u = wp.unary(wp.nodes[i], int(a));
++            if (u < best) { best = u; lab[i] = int(a); }
++        }
++        if (lab[i] < 0) return false;                       // no offset reaches known pixels
++    }
++    wp.expand(lab, all, 3, rng);
++
++    // full size: the offsets scaled, the labels from the reduced copy, refined
++    std::vector<Off> fullLabels(labels.size());
++    for (size_t a = 0; a < labels.size(); a++) fullLabels[a] = {labels[a].dx * scale, labels[a].dy * scale};
++    Image fi; fi.w = width; fi.h = height; fi.rgba = rgba; fi.hole = levels[0].hole.data();
++    Problem fp(fi, fullLabels);
++    std::vector<int> flab(fp.nodes.size(), -1);
++    std::vector<uint8_t> used(labels.size(), 0);
++    for (size_t i = 0; i < fp.nodes.size(); i++) {
++        const int p = fp.nodes[i], x = p % width, y = p / width;
++        const int wx = std::min(work.w - 1, x / scale), wy = std::min(work.h - 1, y / scale);
++        const int wn = wp.nodeOf[wy * work.w + wx];
++        int a = wn >= 0 ? lab[wn] : -1;
++        if (a < 0 || fp.unary(p, a) >= INF) {
++            a = -1; double best = INF;
++            for (size_t b = 0; b < fullLabels.size(); b++) {
++                const double u = fp.unary(p, int(b));
++                if (u < best) { best = u; a = int(b); }
++            }
++            if (a < 0) return false;
++        }
++        flab[i] = a;
++        used[a] = 1;
++    }
++    if (scale > 1) {
++        std::vector<int> use;
++        for (size_t a = 0; a < used.size(); a++) if (used[a]) use.push_back(int(a));
++        fp.expand(flab, use, 1, rng);
++    }
++    std::vector<uint8_t> out(rgba, rgba + size_t(width) * height * 4);
++    for (size_t i = 0; i < fp.nodes.size(); i++) {
++        const int p = fp.nodes[i];
++        const Off o = fullLabels[flab[i]];
++        const int s = (p / width + o.dy) * width + p % width + o.dx;
++        memcpy(out.data() + size_t(p) * 4, rgba + size_t(s) * 4, 4);
++    }
++    memcpy(rgba, out.data(), out.size());
++    return true;
++}
++
+ } // namespace
+ 
+-bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+-          const Options &options, const std::function<bool(int)> &progress)
++namespace {
++
++bool fillPatchMatch(uint8_t *rgba, int width, int height, const uint8_t *hole,
++          const Options &options, const std::function<bool(int)> &progress,
++          const uint8_t *init = nullptr)
+ {
+     const int r = std::max(1, options.patchRadius);
+     if (width <= 2 * r + 1 || height <= 2 * r + 1) return false;
+@@ -478,7 +759,26 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+             // greedy start; the field starts from its choices (a pixel of the
+             // hole: its patch's source, a known pixel: itself if possible)
+             std::vector<int> chosen;
+-            greedyFill(l, r, rng, chosen);
++            if (init) {
++                // the hole from a given fill (the dominant offsets), reduced
++                const int f = 1 << (nLevels - 1);
++                chosen.assign(size_t(l.w) * l.h, -1);
++                for (int y = 0; y < l.h; y++) for (int x = 0; x < l.w; x++) {
++                    const int p = y * l.w + x;
++                    if (!l.hole[p]) continue;
++                    int sum[4] = {0, 0, 0, 0}, c = 0;
++                    for (int yy = y * f; yy < std::min(height, y * f + f); yy++) {
++                        for (int xx = x * f; xx < std::min(width, x * f + f); xx++) {
++                            const uint8_t *q = init + (size_t(yy) * width + xx) * 4;
++                            for (int k = 0; k < 4; k++) sum[k] += q[k];
++                            c++;
++                        }
++                    }
++                    if (c) for (int k = 0; k < 4; k++) l.img[size_t(p) * 4 + k] = uint8_t(sum[k] / c);
++                }
++            } else {
++                greedyFill(l, r, rng, chosen);
++            }
+             gradients(l);
+             randomField(l, field, r, rng);
+             for (int t = 0; t < int(l.targets.size()); t++) {
+@@ -528,4 +828,133 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+     return true;
+ }
+ 
++/// a sharp clean-up of a fill: PatchMatch, then every hole pixel from the
++/// single best patch over it (small misalignments at the seams go away)
++void polish(uint8_t *rgba, int width, int height, const uint8_t *hole, const Options &options, Rng &rng)
++{
++    const int r = std::max(1, options.patchRadius);
++    Level l;
++    l.w = width; l.h = height;
++    l.img.assign(rgba, rgba + size_t(width) * height * 4);
++    l.hole.resize(size_t(width) * height);
++    for (size_t i = 0; i < l.hole.size(); i++) l.hole[i] = hole[i] ? 1 : 0;
++    prepare(l, r);
++    gradients(l);
++    if (l.sources.empty() || l.targets.empty()) return;
++    Field f;
++    randomField(l, f, r, rng);
++    improve(l, f, r, options.searchIterations, rng);
++    voteBest(l, f, r);
++    for (size_t p = 0; p < l.hole.size(); p++) {
++        if (l.hole[p]) memcpy(rgba + p * 4, l.img.data() + p * 4, 4);
++    }
++}
++
++/**
++ * How many of the edges that run into the hole go on inside it (0..1):
++ * for every pixel on the edge of the hole where the image has a clear edge
++ * pointing into the hole, is there an edge a few pixels further along it?
++ * A flat fill stops them all; a fill from a wrong place breaks them.
++ */
++double edgeContinuation(const uint8_t *rgba, int w, int h, const uint8_t *hole)
++{
++    const size_t n = size_t(w) * h;
++    std::vector<float> L(n), gx(n, 0.0f), gy(n, 0.0f), E(n, 0.0f);
++    for (size_t i = 0; i < n; i++) {
++        const uint8_t *c = rgba + i * 4;
++        L[i] = 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2];
++    }
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        const size_t i = size_t(y) * w + x;
++        const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
++        const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
++        gx[i] = (L[size_t(y) * w + x1] - L[size_t(y) * w + x0]) / std::max(1, x1 - x0);
++        gy[i] = (L[size_t(y1) * w + x] - L[size_t(y0) * w + x]) / std::max(1, y1 - y0);
++        E[i] = std::sqrt(gx[i] * gx[i] + gy[i] * gy[i]);
++    }
++    auto H = [&] (int x, int y) { return x >= 0 && y >= 0 && x < w && y < h && hole[size_t(y) * w + x]; };
++    int total = 0, continued = 0;
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        if (H(x, y)) continue;
++        if (!H(x - 1, y) && !H(x + 1, y) && !H(x, y - 1) && !H(x, y + 1)) continue;
++        float nx = float(int(H(x + 1, y)) - int(H(x - 1, y))), ny = float(int(H(x, y + 1)) - int(H(x, y - 1)));
++        const float nl = std::sqrt(nx * nx + ny * ny);
++        if (nl == 0.0f) continue;
++        nx /= nl; ny /= nl;
++        const int ox = int(std::lround(x - 2 * nx)), oy = int(std::lround(y - 2 * ny));
++        if (ox < 0 || oy < 0 || ox >= w || oy >= h || H(ox, oy)) continue;
++        const size_t o = size_t(oy) * w + ox;
++        const float m = E[o];
++        if (m < 12.0f) continue;
++        float dx = -gy[o] / m, dy = gx[o] / m;          // along the edge
++        const float along = dx * nx + dy * ny;
++        if (std::fabs(along) < 0.5f) continue;
++        if (along < 0) { dx = -dx; dy = -dy; }
++        total++;
++        float best = 0.0f;
++        for (int k = 2; k < 8; k++) {
++            const int px = int(std::lround(x + k * dx)), py = int(std::lround(y + k * dy));
++            if (px >= 0 && py >= 0 && px < w && py < h) best = std::max(best, E[size_t(py) * w + px]);
++        }
++        if (best >= 0.5f * m) continued++;
++    }
++    return total ? double(continued) / total : 1.0;
++}
++
++} // namespace
++
++bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
++          const Options &options, const std::function<bool(int)> &progress)
++{
++    /**
++     * Two fills: PatchMatch with patch voting (textures, irregular
++     * structures: grass, sky, bricks laid by hand) and the dominant offsets
++     * with a graph cut (regular structures: railings, fences, windows,
++     * roofs - where voting tends to leave a flat patch). The one that
++     * carries more of the edges that run into the hole on wins.
++     */
++    const size_t bytes = size_t(width) * height * 4;
++
++    // the neural network when there is one
++    if (options.useAi && KisPsAiInpaint::available()) {
++        std::vector<uint8_t> byAi(rgba, rgba + bytes);
++        if (progress && !progress(5)) return false;
++        if (KisPsAiInpaint::inpaint(byAi.data(), width, height, hole, options.bgra)) {
++            memcpy(rgba, byAi.data(), bytes);
++            if (progress) progress(100);
++            return true;
++        }
++    }
++
++    // the offsets in a second thread, at the same time
++    std::vector<uint8_t> byOffsets;
++    bool okOffsets = false;
++    std::thread offsetsThread;
++    if (options.useOffsets) {
++        byOffsets.assign(rgba, rgba + bytes);
++        offsetsThread = std::thread([&byOffsets, &okOffsets, width, height, hole, &options] () {
++            Rng rng(options.seed);
++            okOffsets = fillByOffsets(byOffsets.data(), width, height, hole, rng);
++            if (okOffsets) polish(byOffsets.data(), width, height, hole, options, rng);
++        });
++    }
++
++    std::vector<uint8_t> byPatches(rgba, rgba + bytes);
++    const bool okPatches = fillPatchMatch(byPatches.data(), width, height, hole, options,
++        [&progress] (int v) { return !progress || progress(v * 9 / 10); });
++    if (offsetsThread.joinable()) offsetsThread.join();
++    if (progress && !progress(95)) return false;
++    if (!okPatches && !okOffsets) return false;
++
++    const uint8_t *best = okPatches ? byPatches.data() : byOffsets.data();
++    if (okPatches && okOffsets) {
++        const double a = edgeContinuation(byPatches.data(), width, height, hole);
++        const double b = edgeContinuation(byOffsets.data(), width, height, hole);
++        if (b > a + 0.03) best = byOffsets.data();
++    }
++    memcpy(rgba, best, bytes);
++    if (progress) progress(100);
++    return true;
++}
++
+ } // namespace KisContentAwareFill
+diff --git a/libs/image/KisContentAwareFill.h b/libs/image/KisContentAwareFill.h
+index 97fac99..dbb06ca 100644
+--- a/libs/image/KisContentAwareFill.h
++++ b/libs/image/KisContentAwareFill.h
+@@ -21,6 +21,9 @@ struct Options {
+     int emIterations = 5;           // per level (3x on the coarsest)
+     int searchIterations = 4;       // PatchMatch passes per EM step
+     uint32_t seed = 12345;
++    bool useOffsets = true;         // ps_tools patch (0028): also the dominant offsets
++    bool useAi = true;              // ps_tools patch (0028): LaMa when available (KisPsAiInpaint)
++    bool bgra = false;              // the channel order (for the network)
+ };
+ 
+ /**
+diff --git a/plugins/tools/selectiontools/KisGraphCut.cc b/libs/image/KisGraphCut.cc
+similarity index 100%
+rename from plugins/tools/selectiontools/KisGraphCut.cc
+rename to libs/image/KisGraphCut.cc
+diff --git a/plugins/tools/selectiontools/KisGraphCut.h b/libs/image/KisGraphCut.h
+similarity index 91%
+rename from plugins/tools/selectiontools/KisGraphCut.h
+rename to libs/image/KisGraphCut.h
+index 8b146dc..76559c3 100644
+--- a/plugins/tools/selectiontools/KisGraphCut.h
++++ b/libs/image/KisGraphCut.h
+@@ -12,6 +12,8 @@
+ #include <vector>
+ #include <functional>
+ 
++#include "kritaimage_export.h"
++
+ namespace KisGraphCut {
+ 
+ /**
+@@ -19,7 +21,7 @@ namespace KisGraphCut {
+  * "An Experimental Comparison of Min-Cut/Max-Flow Algorithms", PAMI 2004).
+  * Fast on image grids.
+  */
+-class MaxFlow
++class KRITAIMAGE_EXPORT MaxFlow
+ {
+ public:
+     explicit MaxFlow(int nodeCount, int edgeCountHint = 0);
+@@ -71,7 +73,7 @@ private:
+  * Gaussian mixture colour model (5 components, full covariance), the
+  * object / background models of GrabCut.
+  */
+-class ColorModel
++class KRITAIMAGE_EXPORT ColorModel
+ {
+ public:
+     static const int K = 5;
+@@ -116,7 +118,7 @@ struct Options {
+  * rectangle: 2 inside, 0 outside). Returns 255 for object, 0 for
+  * background, one byte per pixel; \p fg / \p bg get the learned models.
+  */
+-std::vector<uint8_t> grabCut(const uint8_t *rgb, int width, int height,
++KRITAIMAGE_EXPORT std::vector<uint8_t> grabCut(const uint8_t *rgb, int width, int height,
+                              const std::vector<uint8_t> &trimap,
+                              const Options &options = Options(),
+                              ColorModel *fg = nullptr, ColorModel *bg = nullptr);
+@@ -128,7 +130,7 @@ std::vector<uint8_t> grabCut(const uint8_t *rgb, int width, int height,
+  * (antialiased) edge. \p trimap at full resolution (see grabCut).
+  * Returns the selection, 0..255 per pixel.
+  */
+-std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
++KRITAIMAGE_EXPORT std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
+                              const std::vector<uint8_t> &trimap,
+                              int workSize = 640, const Options &options = Options());
+ 
+@@ -146,14 +148,14 @@ std::vector<uint8_t> segment(const uint8_t *rgb, int width, int height,
+ struct Dab { double x, y, radius; };
+ struct Area { int x = 0, y = 0, w = 0, h = 0; };
+ 
+-std::vector<uint8_t> quickSelect(const std::vector<Dab> &dabs, int imageWidth, int imageHeight,
++KRITAIMAGE_EXPORT std::vector<uint8_t> quickSelect(const std::vector<Dab> &dabs, int imageWidth, int imageHeight,
+                                  const std::function<void(const Area &, uint8_t *)> &fetch,
+                                  Area *area, const std::vector<uint8_t> *sureObject = nullptr,
+                                  const Area *sureObjectArea = nullptr);
+ 
+ /// keeps the object pieces connected to \p keepSeeds (or the largest ones),
+ /// fills small holes (helpers of segment(), also used by Quick Selection)
+-void cleanUp(std::vector<uint8_t> &labels, int width, int height, const Options &options);
++KRITAIMAGE_EXPORT void cleanUp(std::vector<uint8_t> &labels, int width, int height, const Options &options);
+ 
+ } // namespace KisGraphCut
+ 
+diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
+new file mode 100644
+index 0000000..29ce5de
+--- /dev/null
++++ b/libs/image/KisPsAiInpaint.cpp
+@@ -0,0 +1,283 @@
++/*
++ *  ps_tools patch (0028): see KisPsAiInpaint.h
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "KisPsAiInpaint.h"
++
++#include <algorithm>
++#include <cmath>
++#include <fstream>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#ifdef HAVE_ONNXRUNTIME
++// the library is loaded when first needed (no link-time dependency: Krita
++// starts without it, and a MinGW build can use the official MSVC DLL - only
++// its C API is called)
++#define ORT_API_MANUAL_INIT
++#include <onnxruntime_cxx_api.h>
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++#endif
++
++namespace KisPsAiInpaint {
++
++namespace {
++std::mutex s_mutex;
++std::string s_modelPath;
++
++#ifdef HAVE_ONNXRUNTIME
++std::unique_ptr<Ort::Env> s_env;
++std::unique_ptr<Ort::Session> s_session;
++bool s_failed = false;
++
++bool s_apiTried = false;
++bool s_apiOk = false;
++
++/// loads ONNX Runtime (next to the executable on Windows) and its API
++bool loadApi()
++{
++    if (s_apiTried) return s_apiOk;
++    s_apiTried = true;
++    typedef const OrtApiBase *(ORT_API_CALL *GetApiBase)();
++    GetApiBase getApiBase = nullptr;
++#ifdef _WIN32
++    wchar_t exe[MAX_PATH];
++    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
++    std::wstring dir(exe, n);
++    dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
++    HMODULE lib = LoadLibraryExW((dir + L"onnxruntime.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
++    if (lib) getApiBase = reinterpret_cast<GetApiBase>(reinterpret_cast<void *>(GetProcAddress(lib, "OrtGetApiBase")));
++#else
++    void *lib = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!lib) lib = dlopen("libonnxruntime.so", RTLD_NOW | RTLD_LOCAL);
++    if (lib) getApiBase = reinterpret_cast<GetApiBase>(dlsym(lib, "OrtGetApiBase"));
++#endif
++    if (!getApiBase) return false;
++    const OrtApiBase *base = getApiBase();
++    const OrtApi *api = base ? base->GetApi(ORT_API_VERSION) : nullptr;
++    if (!api) return false;
++    Ort::InitApi(api);
++    s_apiOk = true;
++    return true;
++}
++
++Ort::Session *session()
++{
++    if (s_session) return s_session.get();
++    if (s_failed || s_modelPath.empty()) return nullptr;
++    if (!loadApi()) { s_failed = true; return nullptr; }
++    try {
++        if (!s_env) s_env.reset(new Ort::Env(ORT_LOGGING_LEVEL_ERROR, "KritaPS"));
++        Ort::SessionOptions options;
++        options.SetIntraOpNumThreads(int(std::max(1u, std::thread::hardware_concurrency())));
++        options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
++#ifdef _WIN32
++        const int len = MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, nullptr, 0);
++        std::wstring wpath(size_t(std::max(0, len)), L'\0');
++        MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, &wpath[0], len);
++        s_session.reset(new Ort::Session(*s_env, wpath.c_str(), options));
++#else
++        s_session.reset(new Ort::Session(*s_env, s_modelPath.c_str(), options));
++#endif
++    } catch (...) {
++        s_failed = true;
++        s_session.reset();
++    }
++    return s_session.get();
++}
++#endif
++
++/// bilinear sample of channel c of a w x h, n-channel float image
++inline float sample(const std::vector<float> &img, int w, int h, int n, int c, float x, float y)
++{
++    x = std::max(0.0f, std::min(float(w - 1), x));
++    y = std::max(0.0f, std::min(float(h - 1), y));
++    const int x0 = int(x), y0 = int(y);
++    const int x1 = std::min(w - 1, x0 + 1), y1 = std::min(h - 1, y0 + 1);
++    const float tx = x - x0, ty = y - y0;
++    const float a = img[(size_t(y0) * w + x0) * n + c], b = img[(size_t(y0) * w + x1) * n + c];
++    const float d = img[(size_t(y1) * w + x0) * n + c], e = img[(size_t(y1) * w + x1) * n + c];
++    return (a * (1 - tx) + b * tx) * (1 - ty) + (d * (1 - tx) + e * tx) * ty;
++}
++} // namespace
++
++void setModelPath(const std::string &path)
++{
++    std::lock_guard<std::mutex> lock(s_mutex);
++    if (path != s_modelPath) {
++        s_modelPath = path;
++#ifdef HAVE_ONNXRUNTIME
++        s_session.reset();
++        s_failed = false;
++#endif
++    }
++}
++
++std::string modelPath()
++{
++    std::lock_guard<std::mutex> lock(s_mutex);
++    return s_modelPath;
++}
++
++bool available()
++{
++#ifdef HAVE_ONNXRUNTIME
++    std::lock_guard<std::mutex> lock(s_mutex);
++    if (s_failed || s_modelPath.empty()) return false;
++    std::ifstream f(s_modelPath, std::ios::binary);
++    return bool(f) && loadApi();
++#else
++    return false;
++#endif
++}
++
++bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double *scaleOut)
++{
++#ifndef HAVE_ONNXRUNTIME
++    (void)rgba; (void)w; (void)h; (void)hole; (void)bgra; (void)scaleOut;
++    return false;
++#else
++    const int N = 512;
++    int x0 = w, y0 = h, x1 = -1, y1 = -1;
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        if (!hole[size_t(y) * w + x]) continue;
++        x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
++    }
++    if (x1 < 0) return true;
++
++    // the area the network sees: the hole and as much around it again
++    const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
++    const int m = std::max(32, std::max(bw, bh) * 3 / 4);
++    const int cx0 = std::max(0, x0 - m), cy0 = std::max(0, y0 - m);
++    const int cx1 = std::min(w, x1 + 1 + m), cy1 = std::min(h, y1 + 1 + m);
++    const int cw = cx1 - cx0, ch = cy1 - cy0;
++    const float sx = float(cw) / N, sy = float(ch) / N;
++    if (scaleOut) *scaleOut = std::max(sx, sy);
++
++    const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
++    // the network knows no transparency
++    for (int y = cy0; y < cy1; y++) for (int x = cx0; x < cx1; x++) {
++        const size_t i = size_t(y) * w + x;
++        if (!hole[i] && rgba[i * 4 + 3] < 250) return false;
++    }
++
++    // to 512 x 512: area averages (down) or bilinear (up); the mask: any
++    // hole pixel in the area, then a few pixels wider (no halo of what was there)
++    std::vector<float> crop(size_t(cw) * ch * 3);
++    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++        const uint8_t *p = rgba + (size_t(y + cy0) * w + x + cx0) * 4;
++        float *q = crop.data() + (size_t(y) * cw + x) * 3;
++        q[0] = p[R] / 255.0f; q[1] = p[1] / 255.0f; q[2] = p[B] / 255.0f;
++    }
++    std::vector<float> image(size_t(3) * N * N), mask(size_t(N) * N, 0.0f);
++    for (int y = 0; y < N; y++) {
++        const int ya = int(std::floor(y * sy)), yb = std::max(ya + 1, int(std::ceil((y + 1) * sy)));
++        for (int x = 0; x < N; x++) {
++            const int xa = int(std::floor(x * sx)), xb = std::max(xa + 1, int(std::ceil((x + 1) * sx)));
++            float acc[3] = {0, 0, 0};
++            int count = 0;
++            bool inHole = false;
++            if (sx >= 1.0f && sy >= 1.0f) {
++                for (int yy = ya; yy < std::min(ch, yb); yy++) for (int xx = xa; xx < std::min(cw, xb); xx++) {
++                    const float *q = crop.data() + (size_t(yy) * cw + xx) * 3;
++                    acc[0] += q[0]; acc[1] += q[1]; acc[2] += q[2]; count++;
++                }
++                for (int k = 0; k < 3; k++) acc[k] /= std::max(1, count);
++            } else {
++                for (int k = 0; k < 3; k++) acc[k] = sample(crop, cw, ch, 3, k, (x + 0.5f) * sx - 0.5f, (y + 0.5f) * sy - 0.5f);
++            }
++            for (int yy = ya; yy < std::min(ch, yb) && !inHole; yy++) for (int xx = xa; xx < std::min(cw, xb); xx++) {
++                if (hole[size_t(yy + cy0) * w + xx + cx0]) { inHole = true; break; }
++            }
++            for (int k = 0; k < 3; k++) image[size_t(k) * N * N + size_t(y) * N + x] = acc[k];
++            mask[size_t(y) * N + x] = inHole ? 1.0f : 0.0f;
++        }
++    }
++    const int grow = 4;
++    {
++        std::vector<float> grown(mask.size(), 0.0f);
++        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
++            if (mask[size_t(y) * N + x] == 0.0f) continue;
++            for (int dy = -grow; dy <= grow; dy++) for (int dx = -grow; dx <= grow; dx++) {
++                const int xx = x + dx, yy = y + dy;
++                if (xx >= 0 && yy >= 0 && xx < N && yy < N) grown[size_t(yy) * N + xx] = 1.0f;
++            }
++        }
++        mask.swap(grown);
++    }
++
++    std::vector<float> output;
++    {
++        std::lock_guard<std::mutex> lock(s_mutex);
++        Ort::Session *s = session();
++        if (!s) return false;
++        try {
++            Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
++            const int64_t imageShape[4] = {1, 3, N, N}, maskShape[4] = {1, 1, N, N};
++            Ort::Value inputs[2] = {
++                Ort::Value::CreateTensor<float>(info, image.data(), image.size(), imageShape, 4),
++                Ort::Value::CreateTensor<float>(info, mask.data(), mask.size(), maskShape, 4)};
++            const char *inNames[2] = {"image", "mask"};
++            const char *outNames[1] = {"output"};
++            std::vector<Ort::Value> out = s->Run(Ort::RunOptions{nullptr}, inNames, inputs, 2, outNames, 1);
++            if (out.empty()) return false;
++            const float *o = out[0].GetTensorData<float>();
++            output.assign(o, o + size_t(3) * N * N);
++        } catch (...) {
++            return false;
++        }
++    }
++
++    // back to the image: the network's result where it repainted (the hole,
++    // grown like its mask), faded out over the grown part
++    std::vector<float> result(size_t(N) * N * 3);
++    for (int i = 0; i < N * N; i++) for (int k = 0; k < 3; k++) result[size_t(i) * 3 + k] = output[size_t(k) * N * N + i];
++    const float growPx = grow * std::max(sx, sy);
++    // distance (chamfer) of every crop pixel to the hole, up to growPx
++    std::vector<float> dist(size_t(cw) * ch, 1e9f);
++    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++        if (hole[size_t(y + cy0) * w + x + cx0]) dist[size_t(y) * cw + x] = 0.0f;
++    }
++    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++        float &v = dist[size_t(y) * cw + x];
++        if (x > 0) v = std::min(v, dist[size_t(y) * cw + x - 1] + 1.0f);
++        if (y > 0) v = std::min(v, dist[size_t(y - 1) * cw + x] + 1.0f);
++        if (x > 0 && y > 0) v = std::min(v, dist[size_t(y - 1) * cw + x - 1] + 1.414f);
++        if (x < cw - 1 && y > 0) v = std::min(v, dist[size_t(y - 1) * cw + x + 1] + 1.414f);
++    }
++    for (int y = ch - 1; y >= 0; y--) for (int x = cw - 1; x >= 0; x--) {
++        float &v = dist[size_t(y) * cw + x];
++        if (x < cw - 1) v = std::min(v, dist[size_t(y) * cw + x + 1] + 1.0f);
++        if (y < ch - 1) v = std::min(v, dist[size_t(y + 1) * cw + x] + 1.0f);
++        if (x < cw - 1 && y < ch - 1) v = std::min(v, dist[size_t(y + 1) * cw + x + 1] + 1.414f);
++        if (x > 0 && y < ch - 1) v = std::min(v, dist[size_t(y + 1) * cw + x - 1] + 1.414f);
++    }
++    const float solid = std::max(1.0f, growPx * 0.4f), fade = std::max(solid + 1.0f, growPx * 0.9f);
++    for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
++        const float d = dist[size_t(y) * cw + x];
++        if (d >= fade) continue;
++        const float t = d <= solid ? 1.0f : 1.0f - (d - solid) / (fade - solid);
++        uint8_t *p = rgba + (size_t(y + cy0) * w + x + cx0) * 4;
++        const float fx = (x + 0.5f) / sx - 0.5f, fy = (y + 0.5f) / sy - 0.5f;
++        const float v[3] = {sample(result, N, N, 3, 0, fx, fy), sample(result, N, N, 3, 1, fx, fy),
++                            sample(result, N, N, 3, 2, fx, fy)};
++        const int ch3[3] = {R, 1, B};
++        for (int k = 0; k < 3; k++) {
++            const float o = p[ch3[k]];
++            p[ch3[k]] = uint8_t(std::max(0.0f, std::min(255.0f, t * v[k] + (1.0f - t) * o + 0.5f)));
++        }
++        if (d == 0.0f) p[3] = 255;
++    }
++    return true;
++#endif
++}
++
++} // namespace KisPsAiInpaint
+diff --git a/libs/image/KisPsAiInpaint.h b/libs/image/KisPsAiInpaint.h
+new file mode 100644
+index 0000000..482b82a
+--- /dev/null
++++ b/libs/image/KisPsAiInpaint.h
+@@ -0,0 +1,41 @@
++/*
++ *  ps_tools patch (0028): Content-Aware Fill with a neural network - LaMa
++ *  (Suvorov et al. 2021, "Resolution-robust Large Mask Inpainting with
++ *  Fourier Convolutions", Apache-2.0) run by ONNX Runtime on the CPU.
++ *  Without ONNX Runtime at build time, or without the model file, it is
++ *  not available and Content-Aware Fill uses its classic algorithm.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef KIS_PS_AI_INPAINT_H
++#define KIS_PS_AI_INPAINT_H
++
++#include <cstdint>
++#include <string>
++
++#include "kritaimage_export.h"
++
++namespace KisPsAiInpaint {
++
++/// where the model is (lama.onnx: 1x3x512x512 image 0..1, 1x1x512x512 mask -> 0..255)
++KRITAIMAGE_EXPORT void setModelPath(const std::string &path);
++KRITAIMAGE_EXPORT std::string modelPath();
++
++/// built with ONNX Runtime and the model file is there
++KRITAIMAGE_EXPORT bool available();
++
++/**
++ * Fills the pixels of \p rgba (4 bytes per pixel, \p bgra: B G R A order,
++ * else R G B A; \p width x \p height) where \p hole is non-zero. The area
++ * around the hole is reduced to 512 x 512 for the network; \p scale gets
++ * how much (> 1: the result is softer than the image, worth sharpening).
++ * False if not available, if the image has transparent pixels around the
++ * hole (the network knows no transparency) or on an error.
++ */
++KRITAIMAGE_EXPORT bool inpaint(uint8_t *rgba, int width, int height, const uint8_t *hole, bool bgra,
++                               double *scale = nullptr);
++
++} // namespace KisPsAiInpaint
++
++#endif // KIS_PS_AI_INPAINT_H
+diff --git a/libs/image/kis_async_merger.cpp b/libs/image/kis_async_merger.cpp
+index 06bd9ac..915fc67 100644
+--- a/libs/image/kis_async_merger.cpp
++++ b/libs/image/kis_async_merger.cpp
+@@ -367,6 +367,10 @@ struct Entry {
+     KisNodeWSP path;
+     KisPaintDeviceSP device;
+     QRegion valid;
++    // the level up to and with the path: what is under a layer added right
++    // above it (a new adjustment layer on top of the last one)
++    KisPaintDeviceSP through;
++    QRegion throughValid;
+ };
+ 
+ typedef QPair<const KisNode*, int> Key;
+@@ -393,6 +397,8 @@ Entry &entryFor(const KisNode *parent, int lod, KisNodeSP path)
+         e.path = path;
+         e.device = 0;
+         e.valid = QRegion();
++        e.through = 0;
++        e.throughValid = QRegion();
+         if (lod == 0) {
+             // the lower levels of detail are synced from level 0 without
+             // updates of their own: a change here makes them stale too
+@@ -400,6 +406,8 @@ Entry &entryFor(const KisNode *parent, int lod, KisNodeSP path)
+                 if (it.key().first == parent && it.key().second > 0) {
+                     it.value().device = 0;
+                     it.value().valid = QRegion();
++                    it.value().through = 0;
++                    it.value().throughValid = QRegion();
+                 }
+             }
+         }
+@@ -575,7 +583,27 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+                 bool restored = false;
+                 {
+                     QMutexLocker l(&psBelowCache::s_mutex);
++                    // a layer just added (or changed) right above the last
++                    // path: what was under it is the old path's "through"
++                    const KisNodeSP justBelow = (below == 1) ? currentLeaf->node() : leafStack.at(i + 1).m_leaf->node();
++                    psBelowCache::Key key(parentNode.data(), walker.levelOfDetail());
++                    KisPaintDeviceSP through;
++                    QRegion throughValid;
++                    if (psBelowCache::s_entries.contains(key)) {
++                        psBelowCache::Entry &old = psBelowCache::s_entries[key];
++                        KisNodeSP oldPath = old.path;
++                        if (oldPath && oldPath != pathNode && oldPath == justBelow && old.through &&
++                            (old.throughValid & applyRect) == QRegion(applyRect) &&
++                            psBelowCache::plainPath(oldPath) && !psClip::opensStack(oldPath.data())) {
++                            through = old.through;
++                            throughValid = old.throughValid;
++                        }
++                    }
+                     psBelowCache::Entry &e = psBelowCache::entryFor(parentNode.data(), walker.levelOfDetail(), pathNode);
++                    if (through && !e.device) {
++                        e.device = through;
++                        e.valid = throughValid;
++                    }
+                     if (e.device && (e.valid & applyRect) == QRegion(applyRect)) {
+                         KisPainter::copyAreaOptimized(applyRect.topLeft(), e.device, m_currentProjection, applyRect);
+                         restored = true;
+@@ -604,6 +632,7 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+          * ps_tools patch (0025): the first changed layer of a level - keep
+          * what is under it (see psBelowCache)
+          */
++        bool capturePathThrough = false;
+         if (belowCache && !levelPathSeen && m_currentProjection &&
+             (item.m_position & (KisMergeWalker::N_FILTHY | KisMergeWalker::N_ABOVE_FILTHY |
+                                 KisMergeWalker::N_FILTHY_PROJECTION))) {
+@@ -623,6 +652,7 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+                     KisPainter::copyAreaOptimized(applyRect.topLeft(), m_currentProjection, e.device, applyRect);
+                     e.valid |= applyRect;
+                 }
++                capturePathThrough = !psClip::opensStack(pathNode.data());
+             }
+         } else if (!(item.m_position & KisMergeWalker::N_BELOW_FILTHY)) {
+             levelPathSeen = true;
+@@ -671,7 +701,7 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+          * ps_tools patch (0025): in-place colour adjustments one after
+          * another above the changed layer - one pass (psFusedAdjustments)
+          */
+-        if (levelPathSeen && m_currentProjection && !clipStack.base && passThroughScopes.isEmpty() &&
++        if (levelPathSeen && !capturePathThrough && m_currentProjection && !clipStack.base && passThroughScopes.isEmpty() &&
+             !(item.m_position & KisMergeWalker::N_TOPMOST) &&
+             psFusedAdjustments::fusable(currentLeaf)) {
+ 
+@@ -706,6 +736,32 @@ void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+ 
+         compositeWithProjection(currentLeaf, applyRect);
+ 
++        // ps_tools patch (0028): the level with the path (see Entry::through)
++        if (capturePathThrough && m_currentProjection && !clipStack.base) {
++            KisProjectionLeafSP parentLeaf = currentLeaf->parent();
++            KisNodeSP parentNode = parentLeaf ? parentLeaf->node() : KisNodeSP();
++            if (parentNode) {
++                QMutexLocker l(&psBelowCache::s_mutex);
++                psBelowCache::Entry &e = psBelowCache::entryFor(parentNode.data(), walker.levelOfDetail(), currentLeaf->node());
++                if (!e.through) {
++                    e.through = new KisPaintDevice(m_currentProjection->colorSpace());
++                    e.through->prepareClone(m_currentProjection);
++                }
++                KisPainter::copyAreaOptimized(applyRect.topLeft(), m_currentProjection, e.through, applyRect);
++                e.throughValid |= applyRect;
++                if (walker.levelOfDetail() == 0) {
++                    // the path changed: the lower levels of detail get it
++                    // without updates of their own
++                    for (auto it = psBelowCache::s_entries.begin(); it != psBelowCache::s_entries.end(); ++it) {
++                        if (it.key().first == parentNode.data() && it.key().second > 0) {
++                            it.value().through = 0;
++                            it.value().throughValid = QRegion();
++                        }
++                    }
++                }
++            }
++        }
++
+         if(item.m_position & KisMergeWalker::N_TOPMOST) {
+             closeClipStack(clipStack, m_currentProjection);
+             writeProjection(currentLeaf, useTempProjections, applyRect);
+diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
+index 340fb05..a6e1060 100644
+--- a/libs/ui/KisPsContentAwareFillJob.cpp
++++ b/libs/ui/KisPsContentAwareFillJob.cpp
+@@ -20,6 +20,11 @@
+ 
+ #include "KisViewManager.h"
+ #include "KisContentAwareFill.h"
++#include "KisPsAiInpaint.h"
++#include <KoResourcePaths.h>
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <QFileInfo>
+ #include "kis_image.h"
+ #include "kis_node.h"
+ #include "kis_paint_device.h"
+@@ -75,6 +80,33 @@ bool busy()
+     return s_busy;
+ }
+ 
++bool aiAvailable()
++{
++    if (KisPsAiInpaint::modelPath().empty()) {
++        // share/krita/ps_models/lama.onnx of the installation
++        const QStringList candidates = {
++            KoResourcePaths::getApplicationRoot() + "/share/krita/ps_models/lama.onnx",
++            QCoreApplication::applicationDirPath() + "/../share/krita/ps_models/lama.onnx"};
++        for (const QString &c : candidates) {
++            if (QFileInfo(c).isFile()) {
++                KisPsAiInpaint::setModelPath(QFileInfo(c).absoluteFilePath().toUtf8().toStdString());
++                break;
++            }
++        }
++    }
++    return KisPsAiInpaint::available();
++}
++
++bool aiEnabled()
++{
++    return KSharedConfig::openConfig()->group("KritaPS").readEntry("contentAwareFillAi", true);
++}
++
++void setAiEnabled(bool on)
++{
++    KSharedConfig::openConfig()->group("KritaPS").writeEntry("contentAwareFillAi", on);
++}
++
+ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> done)
+ {
+     KisImageSP image = r.image;
+@@ -153,16 +185,21 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+         writeThrough->updateProjection(region);
+     }
+ 
++    KisContentAwareFill::Options options;
++    options.bgra = true;                        // Krita's 8-bit RGBA is B G R A in memory
++    options.useAi = aiEnabled() && aiAvailable();
++
+     s_busy = true;
+-    if (view) view->showFloatingMessage(i18n("Content-Aware Fill…"), QIcon(), 2000);
++    if (view) view->showFloatingMessage(options.useAi ? i18n("Content-Aware Fill (AI)…") : i18n("Content-Aware Fill…"),
++                                        QIcon(), 2000);
+     QApplication::setOverrideCursor(Qt::BusyCursor);
+ 
+     QPointer<KisViewManager> viewPtr(view);
+     KisNodeWSP weakNode(node);
+     const KUndo2MagicString name = r.name.isEmpty() ? kundo2_i18n("Content-Aware Fill") : r.name;
+     std::thread([viewPtr, weakNode, image, writeThrough, region, pixels = std::move(pixels),
+-                 hole = std::move(hole), w, h, name, done] () mutable {
+-        const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data());
++                 hole = std::move(hole), w, h, name, done, options] () mutable {
++        const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data(), options);
+         QMetaObject::invokeMethod(qApp, [viewPtr, weakNode, image, writeThrough, region, ok,
+                                          pixels = std::move(pixels), name, done] () {
+             QApplication::restoreOverrideCursor();
+diff --git a/libs/ui/KisPsContentAwareFillJob.h b/libs/ui/KisPsContentAwareFillJob.h
+index 0275830..e74f9bd 100644
+--- a/libs/ui/KisPsContentAwareFillJob.h
++++ b/libs/ui/KisPsContentAwareFillJob.h
+@@ -41,6 +41,11 @@ struct Request {
+ /// true while a fill runs (one at a time)
+ KRITAUI_EXPORT bool busy();
+ 
++/// ps_tools patch (0028): the AI fill (LaMa) is installed / turned on
++KRITAUI_EXPORT bool aiAvailable();
++KRITAUI_EXPORT bool aiEnabled();
++KRITAUI_EXPORT void setAiEnabled(bool on);
++
+ /**
+  * Starts the fill; returns false (nothing started) if another one runs or
+  * the request can't be filled. \p done is called on the GUI thread with
+diff --git a/plugins/tools/selectiontools/CMakeLists.txt b/plugins/tools/selectiontools/CMakeLists.txt
+index 68d76b0..24d8cb6 100644
+--- a/plugins/tools/selectiontools/CMakeLists.txt
++++ b/plugins/tools/selectiontools/CMakeLists.txt
+@@ -10,7 +10,6 @@ set(kritaselectiontools_SOURCES
+     kis_selection_modifier_mapper.cc
+     KisMagneticWorker.cc
+     KisToolSelectMagnetic.cc
+-    KisGraphCut.cc
+     KisToolSelectObject.cc
+     KisToolSelectQuick.cc
+ )
+diff --git a/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp b/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp
+index 280e5d4..40206d1 100644
+--- a/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp
++++ b/plugins/tools/tool_smart_patch/KisToolSpotHealing.cpp
+@@ -7,6 +7,7 @@
+ #include "KisToolSpotHealing.h"
+ 
+ #include <QComboBox>
++#include <QCheckBox>
+ #include <QFormLayout>
+ #include <QLabel>
+ #include <QPainter>
+@@ -230,6 +231,14 @@ QWidget *KisToolSpotHealing::createOptionWidget()
+     layout->addRow(i18n("Sample:"), sample);
+     m_sampleBox = sample;
+ 
++    QCheckBox *ai = new QCheckBox(i18n("AI (LaMa)"), widget);
++    ai->setObjectName("psContentAwareAi");
++    ai->setToolTip(i18n("Fill with a neural network (LaMa, runs on this computer). Also used by Content-Aware Fill."));
++    ai->setEnabled(KisPsContentAwareFillJob::aiAvailable());
++    ai->setChecked(KisPsContentAwareFillJob::aiAvailable() && KisPsContentAwareFillJob::aiEnabled());
++    connect(ai, &QCheckBox::toggled, [] (bool on) { KisPsContentAwareFillJob::setAiEnabled(on); });
++    layout->addRow(ai);
++
+     QLabel *hint = new QLabel(i18n("Paint over a spot; it is filled from its surroundings when you release. Brush size sets the size."), widget);
+     hint->setWordWrap(true);
+     layout->addRow(hint);

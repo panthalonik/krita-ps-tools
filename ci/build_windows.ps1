@@ -52,6 +52,26 @@ clang++ --version
 ninja --version
 ccache --version | Select-Object -First 1
 
+Step 'AI Content-Aware Fill: ONNX Runtime + LaMa model'
+# ONNX Runtime (MIT) is loaded by Krita at run time; LaMa (Apache-2.0) from
+# OpenCV's model zoo. Without them Content-Aware Fill uses its classic algorithm.
+$OrtName = 'onnxruntime-win-x64-1.20.1'
+$OrtUrl  = "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/$OrtName.zip"
+$LamaUrl = 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/inpainting_lama/inpainting_lama_2025jan.onnx'
+$LamaLicenseUrl = 'https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/inpainting_lama/LICENSE'
+New-Item -ItemType Directory -Force "$KB\ai" | Out-Null
+if (-not (Test-Path "$KB\ai\$OrtName\include\onnxruntime_cxx_api.h")) {
+    curl.exe -L --fail --retry 3 -o "$KB\ai\ort.zip" $OrtUrl
+    7z x "$KB\ai\ort.zip" "-o$KB\ai" -y | Out-Null
+    Remove-Item "$KB\ai\ort.zip"
+}
+if (-not (Test-Path "$KB\ai\lama.onnx") -or (Get-Item "$KB\ai\lama.onnx").Length -lt 50MB) {
+    curl.exe -L --fail --retry 3 -o "$KB\ai\lama.onnx" $LamaUrl
+}
+curl.exe -L --fail --retry 3 -o "$KB\ai\LICENSE" $LamaLicenseUrl
+Write-Host "model: $((Get-Item "$KB\ai\lama.onnx").Length) bytes"
+$AiCmake = "-DONNXRUNTIME_DIR=$($KB -replace '\\','/')/ai/$OrtName -DPS_LAMA_MODEL=$($KB -replace '\\','/')/ai/lama.onnx"
+
 Step "Krita source at $KritaSha"
 if (-not (Test-Path "$Src\CMakeLists.txt")) {
     New-Item -ItemType Directory -Force $Src | Out-Null
@@ -90,7 +110,7 @@ $env:KDECI_GITLAB_SERVER = 'https://invent.kde.org/'
 $env:KDECI_PACKAGE_PROJECT = 'teams/ci-artifacts/krita-windows'
 $env:KDECI_REPO_METADATA_PATH = "$Src\krita-deps-management\repo-metadata"
 $env:KDECI_COMPRESS_PACKAGES_ON_DOWNLOAD = 'False'
-$env:KDECI_EXTRA_CMAKE_ARGS = '-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF'
+$env:KDECI_EXTRA_CMAKE_ARGS = "-DHIDE_SAFE_ASSERTS=ON -DBUILD_TESTING=OFF $AiCmake"
 $env:KRITACI_SKIP_DEBUG_PACKAGE = 'True'
 $env:KRITACI_BUILD_INSTALLERS = 'False'
 $env:KRITACI_SKIP_BUILD_3RDPARTY_PLUGINS = if ($env:KRITACI_SKIP_BUILD_3RDPARTY_PLUGINS) { $env:KRITACI_SKIP_BUILD_3RDPARTY_PLUGINS } else { 'True' }
@@ -113,6 +133,9 @@ Get-ChildItem $Src -Filter 'krita-x64-*.zip' | Remove-Item -ErrorAction Silently
 python -u build-tools\ci-scripts\build-windows-package.py
 $zip = Get-ChildItem $Src -Filter 'krita-x64-*.zip' | Where-Object { $_.Name -notmatch '-dbg' } | Select-Object -First 1
 if (-not $zip) { throw 'package zip not found' }
+# the AI fill's files, if the packaging left them out, and the MSVC runtime
+# ONNX Runtime needs (app-local, as Microsoft allows)
+python -u "$Repo\ci\add_ai_to_package.py" $zip.FullName "$KB\ai\$OrtName\lib" "$KB\ai\lama.onnx" "$KB\ai\LICENSE"
 Pop-Location
 New-Item -ItemType Directory -Force "$KB\out" | Out-Null
 Copy-Item $zip.FullName "$KB\out\"

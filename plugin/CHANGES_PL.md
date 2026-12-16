@@ -145,6 +145,18 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en34 — Content-Aware Fill z AI, szybsze dodawanie korekcji (łatka `0028`)
+
+Wymaga Krita PS z poziomem silnika 20.
+
+- **Content-Aware Fill i Spot Healing Brush z AI.** Wypełnianie robi teraz sieć neuronowa **LaMa** (model do usuwania obiektów z otwartą licencją Apache-2.0, z zestawu modeli OpenCV). Działa lokalnie, na procesorze, przez ONNX Runtime — nic nie jest wysyłane do internetu. Ciągnie dalej balustrady, płoty, krawędzie budynków, cegły i niebo, a granica łaty się nie odcina. Pierwsze użycie w sesji wczytuje model (~1 s), każde następne to zwykle 1–3 s na nowoczesnym procesorze. Obszar wokół dziury jest liczony w rozdzielczości 512×512, więc przy bardzo dużych dziurach wynik bywa lekko miękki.
+- W opcjach Spot Healing Brush jest pole **AI (LaMa)** — wyłącza AI także dla Content-Aware Fill. Bez modelu (albo z wyłączonym AI) działa klasyczny algorytm, ulepszony: liczone są dwa wypełnienia (PatchMatch oraz kopiowanie z dominujących przesunięć z podziałem grafu, He & Sun 2012) i wybierane to, które lepiej przedłuża krawędzie wchodzące w dziurę. Dzięki temu balustrada czy płot nie zamieniają się już w gładką plamę.
+- **Szybsze dodawanie korekcji jedna po drugiej.** Gdy dodajesz warstwę (np. kolejną korekcję) bezpośrednio nad tą, która była ostatnio zmieniana, Krita bierze zapamiętany obraz „do tej warstwy włącznie” zamiast liczyć wszystko pod spodem od nowa. Lokalnie, 3000×2000, 8 korekcji: 1,9 s zamiast 3,7 s.
+
+Pliki w paczce: `bin/onnxruntime.dll` (MIT), `share/krita/ps_models/lama.onnx` z licencjami.
+
+Testy: sonda w prawdziwym oknie Krity (36 sprawdzeń), m.in. AI dostępne w paczce, Content-Aware Fill i Spot Healing z AI, wypełnienie przez balustradę (ukośne i poziome pręty przedłużone), stos korekcji dodawanych jedna po drugiej daje obraz identyczny z pełnym przeliczeniem.
+
 ## Wersja en33 — Spot Healing, Clone „Current & Below”, Quick Selection, Select and Mask (łatki `0026`, `0027`)
 
 Wymaga Krita PS z poziomem silnika 19.

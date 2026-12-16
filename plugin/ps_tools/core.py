@@ -288,7 +288,9 @@ def engine_level():
     18 = + the image under the active layer kept between strokes, colour
           adjustments one over another applied in one pass,
     19 = + Spot Healing Brush, Clone / Healing "Current & Below", Quick
-          Selection Tool, Select and Mask."""
+          Selection Tool, Select and Mask,
+    20 = + AI Content-Aware Fill (LaMa), structure-aware classic fill,
+          faster adding of adjustment layers."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

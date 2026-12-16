@@ -154,7 +154,8 @@ class Probe(object):
                   self.c_adjustment_in_place, self.c_adjustment_in_place_edits,
                   self.c_object_selection, self.c_content_aware_fill,
                   self.c_below_cache, self.c_spot_healing, self.c_clone_current_below,
-                  self.c_quick_selection, self.c_select_and_mask]
+                  self.c_quick_selection, self.c_select_and_mask, self.c_adjustment_stack_added,
+                  self.c_caf_railing]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -1184,6 +1185,10 @@ class Probe(object):
         kview = k.activeWindow().activeView()
         k.action("KritaShape/KisToolSpotHealing").trigger()
         yield 0.6
+        from PyQt5.QtWidgets import QCheckBox
+        boxes = k.activeWindow().qwindow().findChildren(QCheckBox, "psContentAwareAi")
+        check("ai_fill_available", bool(boxes) and boxes[0].isEnabled() and boxes[0].isChecked(),
+              found=bool(boxes), enabled=bool(boxes) and boxes[0].isEnabled())
         kview.setBrushSize(14.0)
         yield 0.2
 
@@ -1448,6 +1453,126 @@ class Probe(object):
               mask_vals.get(36, 255) < 80 and deselected)
         check("select_and_mask", ok, selection=vals, layer_mask=mask_vals, masks=len(masks),
               deselected=deselected, opened=[opened, opened2])
+
+
+    # ------------------------------------------------- engine 20 (0028)
+    def c_adjustment_stack_added(self, view):
+        """adjustment layers added one after another on top (the image under
+        a new one is the level up to the previous one, kept by the merger):
+        the image built step by step equals the image rendered again"""
+        import importlib
+        k = Krita.instance()
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.doc.createNode("Photo", "paintlayer")
+        self.root.addChildNode(base, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(((x * 4) % 256, (y * 4) % 256, (x * y) % 256, 255))
+        base.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(base)
+        steps = []
+        for i, (kind, params) in enumerate((("invert", None), ("levels", {"in_black": 60}), ("invert", None),
+                                            ("hue_saturation", {"hue": 40}), ("invert", None))):
+            try:
+                node = adjustments.create(kind, params)
+            except Exception:
+                node = adjustments.create("invert")
+            yield from self.wait_idle()
+            if i == 1:
+                lm = [c for c in node.childNodes() if c.type() == "transparencymask"]
+                if lm:
+                    half = bytearray(b"\xff" * (W * H))
+                    for y in range(H // 2):
+                        for x in range(W):
+                            half[y * W + x] = 0
+                    lm[0].setPixelData(bytes(half), 0, 0, W, H)
+                    yield from self.wait_idle()
+            if i == 3:
+                node.setOpacity(160)
+                yield from self.wait_idle()
+            yield 0.3
+            steps.append(bytes(self.doc.pixelData(0, 0, W, H)))
+            yield self.activate(node)
+        # a paint layer on top, painted, and one more adjustment over it
+        top = self.doc.createNode("Paint", "paintlayer")
+        self.root.addChildNode(top, None)
+        dot = bytearray(W * H * 4)
+        for y in range(20, 40):
+            for x in range(20, 40):
+                dot[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((0, 200, 0, 255))
+        top.setPixelData(bytes(dot), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(top)
+        adjustments.create("invert")
+        yield from self.wait_idle()
+        yield 0.3
+        stepwise = bytes(self.doc.pixelData(0, 0, W, H))
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        fresh = bytes(self.doc.pixelData(0, 0, W, H))
+        diff = sum(1 for i in range(0, len(fresh), 4) if fresh[i:i + 4] != stepwise[i:i + 4])
+        changed = all(steps[j] != steps[j - 1] for j in range(1, len(steps)))
+        import hashlib
+        check("adjustment_stack_added", diff == 0 and changed, differing_pixels=diff, steps_differ=changed,
+              steps=[hashlib.md5(x).hexdigest()[:6] for x in steps])
+
+    def c_caf_railing(self, view):
+        """Content-Aware Fill over a railing (thin diagonal and horizontal
+        bars) continues the bars instead of a flat patch"""
+        from krita import Selection
+        k = Krita.instance()
+        layer = self.doc.createNode("Railing", "paintlayer")
+        self.root.addChildNode(layer, None)
+        data = bytearray(W * H * 4)
+        def bar(x, y):
+            if 24 <= y < 27 or 44 <= y < 47:
+                return True
+            if 24 <= y < 47 and (x % 16 in (0, 1)):
+                return True
+            if 24 <= y < 47:
+                t = (y - 24) * 16 // 23
+                if (x % 16) in (t, 15 - t):
+                    return True
+            return False
+        for y in range(H):
+            for x in range(W):
+                px = (210, 225, 235, 255) if bar(x, y) else ((90, 95, 100, 255) if y >= 47 else (70, 60, 50, 255))
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        layer.setPixelData(bytes(data), 0, 0, W, H)
+        original = bytes(data)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(layer)
+        sel = Selection()
+        sel.select(26, 14, 13, 44, 255)
+        self.doc.setSelection(sel)
+        yield from self.wait_idle()
+        layer.setPixelData(bytes(b"\x00\x00\xff\xff" * (13 * 44)), 26, 14, 13, 44)    # a red post in front
+        yield from self.wait_idle()
+        k.action("ps_content_aware_fill").trigger()
+        for _ in range(80):
+            yield 0.25
+            b, g, r, a = bytes(layer.pixelData(32, 35, 1, 1))[:4]
+            if not (r > 200 and g < 30 and b < 30):
+                break
+        yield from self.wait_idle()
+        got = bytes(layer.pixelData(0, 0, W, H))
+        bars = hits = 0
+        for y in range(24, 47):
+            for x in range(27, 38):
+                i = (y * W + x) * 4
+                if original[i] == 210:
+                    bars += 1
+                    if got[i] > 150:
+                        hits += 1
+        reds = sum(1 for y in range(14, 58) for x in range(26, 39)
+                   if got[(y * W + x) * 4 + 2] > 200 and got[(y * W + x) * 4 + 1] < 30)
+        act("deselect")
+        check("caf_railing", reds == 0 and bars > 0 and hits >= 0.7 * bars, bar_pixels=bars, kept=hits, red_left=reds)
 
 
 class LayersProbeExtension(Extension):

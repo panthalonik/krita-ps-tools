@@ -36,7 +36,8 @@ obrazu, jak w Photoshopie. Jest Object Selection Tool i Content-Aware Fill
 (przycisk na pasku zaznaczenia). Obraz pod aktywną warstwą jest zapamiętany
 między pociągnięciami, a kilka korekcji jedna nad drugą liczy się w jednym
 przebiegu. Są też Spot Healing Brush (z „Current & Below”), klonowanie
-„Current & Below”, Quick Selection Tool i Select and Mask.
+„Current & Below”, Quick Selection Tool i Select and Mask. Content-Aware Fill
+i Spot Healing używają lokalnego modelu AI LaMa (ONNX Runtime, na procesorze).
 
 W Krita PS Blend If, Color Lookup i Selective Color działają na żywo, jak w
 Photoshopie. W oficjalnej Kricie wtyczka liczy je sama (z odświeżaniem po
