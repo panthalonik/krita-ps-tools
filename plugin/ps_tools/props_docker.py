@@ -898,7 +898,12 @@ def make_editor(kind):
         return SlidersEditor([("amount", u"Amount:", 0, 100, 0),
                               ("intensity", u"Intensity:", 0, 100, 0)])
     if kind == "clarity":
-        return SlidersEditor([("amount", u"Clarity:", 0, 100, 0),
+        # Krita PS: the Camera Raw filter's Clarity / Dehaze / Texture (live)
+        if A.native_clarity():
+            return SlidersEditor([("clarity", u"Clarity:", -100, 100, 0),
+                                  ("dehaze", u"Dehaze:", -100, 100, 0),
+                                  ("texture", u"Texture:", -100, 100, 0)])
+        return SlidersEditor([("clarity", u"Clarity:", 0, 100, 0),
                               ("radius", u"Radius (0 = auto):", 0, 200, 0)])
     if kind == "solid_color":
         return ColorFillEditor()

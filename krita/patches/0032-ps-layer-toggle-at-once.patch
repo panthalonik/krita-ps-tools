@@ -1,0 +1,106 @@
+diff --git a/libs/image/commands/kis_node_property_list_command.cpp b/libs/image/commands/kis_node_property_list_command.cpp
+index 3864eb0..4aa48de 100644
+--- a/libs/image/commands/kis_node_property_list_command.cpp
++++ b/libs/image/commands/kis_node_property_list_command.cpp
+@@ -15,8 +15,14 @@
+ #include "kis_layer_properties_icons.h"
+ #include "kis_command_ids.h"
+ 
++#include <functional>
+ #include <memory>
+ 
++#include <QCoreApplication>
++#include <QElapsedTimer>
++#include <QPointer>
++#include <QTimer>
++
+ // HACK! please refactor out!
+ #include "kis_simple_stroke_strategy.h"
+ #include "kis_abstract_projection_plane.h"
+@@ -25,6 +31,58 @@
+ 
+ namespace {
+ 
++/**
++ * Krita PS: a layer or group shown / hidden appears on the canvas at once,
++ * like in Photoshop, not tile by tile as the projection is recomputed: the
++ * canvas updates are held back until the image is idle again (at most
++ * kMaxHoldMs; a longer recomputation shows what is done so far and goes on
++ * tile by tile). The updates are collected by KisImage::disableUIUpdates().
++ */
++const int kMaxHoldMs = 1200;
++
++void psFlushHeldUpdates(KisImageWSP weakImage)
++{
++    KisImageSP image = weakImage.toStrongRef();
++    if (!image) return;
++    const QVector<QRect> rects = image->enableUIUpdates();
++    QRect all;
++    Q_FOREACH (const QRect &rc, rects) {
++        all |= rc;
++    }
++    if (!all.isEmpty()) {
++        image->notifyProjectionUpdated(all);
++    }
++}
++
++void psWaitIdleAndFlush(KisImageWSP weakImage, QSharedPointer<QElapsedTimer> clock)
++{
++    KisImageSP image = weakImage.toStrongRef();
++    if (!image) return;         // (the counter went with the image)
++    if (image->isIdle(true) || clock->elapsed() > kMaxHoldMs) {
++        psFlushHeldUpdates(weakImage);
++        return;
++    }
++    image.clear();
++    QTimer::singleShot(8, qApp, [weakImage, clock] () { psWaitIdleAndFlush(weakImage, clock); });
++}
++
++void psAtOnce(KisImageSP image, std::function<void()> update)
++{
++    if (!image || !qApp || qEnvironmentVariableIsSet("KRITA_PS_TILED_TOGGLE")) {
++        update();
++        return;
++    }
++    image->disableUIUpdates();
++    update();
++    QSharedPointer<QElapsedTimer> clock(new QElapsedTimer());
++    clock->start();
++    KisImageWSP weakImage(image);
++    // the GUI thread polls (the command may run in a stroke's thread)
++    QMetaObject::invokeMethod(qApp, [weakImage, clock] () {
++        QTimer::singleShot(8, qApp, [weakImage, clock] () { psWaitIdleAndFlush(weakImage, clock); });
++    }, Qt::QueuedConnection);
++}
++
+ QSet<QString> changedProperties(const KisBaseNode::PropertyList &before,
+                                 const KisBaseNode::PropertyList &after)
+ {
+@@ -195,7 +253,7 @@ void KisNodePropertyListCommand::doUpdate(const KisBaseNode::PropertyList &oldPr
+         KisLayerSP layer(qobject_cast<KisLayer*>(m_node.data()));
+         KisImageSP image = layer->image().toStrongRef();
+         if (image) {
+-            image->refreshGraphAsync(layer);
++            psAtOnce(image, [image, layer] () mutable { image->refreshGraphAsync(layer); });
+         }
+     } else if ((m_node->parent() && !oldPassThroughValue && newPassThroughValue) ||
+                (oldPassThroughValue && newPassThroughValue &&
+@@ -204,10 +262,17 @@ void KisNodePropertyListCommand::doUpdate(const KisBaseNode::PropertyList &oldPr
+         KisLayerSP layer(qobject_cast<KisLayer*>(m_node->parent().data()));
+         KisImageSP image = layer->image().toStrongRef();
+         if (image) {
+-            image->refreshGraphAsync(layer);
++            if (oldVisibilityValue != newVisibilityValue) {
++                psAtOnce(image, [image, layer] () mutable { image->refreshGraphAsync(layer); });
++            } else {
++                image->refreshGraphAsync(layer);
++            }
+         }
+     } else if (checkOnionSkinChanged(oldPropertyList, newPropertyList)) {
+         m_node->setDirtyDontResetAnimationCache(totalUpdateExtent);
++    } else if (oldVisibilityValue != newVisibilityValue) {
++        KisNodeSP node = m_node;
++        psAtOnce(node->image().toStrongRef(), [node, totalUpdateExtent] () mutable { node->setDirty(totalUpdateExtent); });
+     } else {
+         m_node->setDirty(totalUpdateExtent); // TODO check if visibility was actually changed or not
+     }

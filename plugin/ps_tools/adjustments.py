@@ -23,7 +23,7 @@ ANNOTATION = "ps_tools_adjustments"
 MENU = [
     ("camera_raw", u"Camera Raw…"),
     None,
-    ("clarity", u"Clarity…"),
+    ("clarity", u"Clarity / Dehaze…"),
     ("grain", u"Grain…"),
     None,
     ("brightness_contrast", u"Brightness/Contrast…"),
@@ -124,7 +124,7 @@ def defaults(kind):
         from . import camera_raw
         return camera_raw.defaults()
     d = {
-        "clarity": {"amount": 25, "radius": 0},
+        "clarity": {"clarity": 25, "dehaze": 0, "texture": 0},
         "grain": {"amount": 25, "intensity": 50},
         "brightness_contrast": {"brightness": 0, "contrast": 0, "legacy": False},
         "levels": {"in_black": 0, "in_white": 255, "gamma": 1.0,
@@ -164,9 +164,36 @@ def native_filters():
     return all(f in names for f in NATIVE_FILTERS.values())
 
 
+def native_clarity():
+    """Krita PS: Clarity / Dehaze is the Camera Raw filter with only those
+    sliders - fast (guided filters on a coarse grid) and live; official
+    Krita: Unsharp Mask with a big radius (Clarity only)."""
+    try:
+        return "pscameraraw" in Krita.instance().filters()
+    except Exception:
+        return False
+
+
+def clarity_params(p):
+    """Clarity params of any version ({"amount", "radius"} before engine 22)."""
+    out = {"clarity": 25, "dehaze": 0, "texture": 0}
+    if p:
+        if "clarity" not in p and "amount" in p:
+            out["clarity"] = int(p["amount"])
+        for k in out:
+            if k in p:
+                try:
+                    out[k] = int(round(float(p[k])))
+                except (TypeError, ValueError):
+                    pass
+    return out
+
+
 def layer_kind(kind):
     """(layer type, krita filter id) a NEW layer of this kind is made of."""
     title, ltype, kid = KINDS[kind]
+    if kind == "clarity" and native_clarity():
+        return "filter", "pscameraraw"
     if ltype == "baked" and native_filters():
         return "filter", NATIVE_FILTERS[kind]
     return ltype, kid
@@ -496,11 +523,18 @@ def build_props(doc, kind, p):
     elif kind == "grain":
         props = {"level": int(p["amount"]), "opacity": int(p["intensity"])}
     elif kind == "clarity":
-        radius = int(p.get("radius") or 0)
-        if radius <= 0:
-            radius = max(8, int(max(doc.width(), doc.height()) / 120))
-        props = {"halfSize": radius, "amount": p["amount"] / 50.0,
-                 "threshold": 0, "lightnessOnly": True}
+        c = clarity_params(p)
+        if native_clarity():
+            from . import camera_raw
+            cr = camera_raw.defaults()
+            cr.update(c)
+            props = camera_raw.build_props(cr)
+        else:
+            radius = int(p.get("radius") or 0)
+            if radius <= 0:
+                radius = max(8, int(max(doc.width(), doc.height()) / 120))
+            props = {"halfSize": radius, "amount": max(0, c["clarity"]) / 50.0,
+                     "threshold": 0, "lightnessOnly": True}
     elif kind == "gradient_map":
         props = {"gradientXML": bw_gradient_xml()} if not p.get("_keep") else {}
     elif kind == "color_lookup":
@@ -532,6 +566,8 @@ def params_from_node(doc, node, kind):
         return p
     rec = recall(doc, node)
     if rec and rec.get("kind") == kind and isinstance(rec.get("params"), dict):
+        if kind == "clarity":
+            return clarity_params(rec["params"])
         p = defaults(kind)
         p.update(rec["params"])
         if kind not in ("levels", "curves"):
@@ -574,8 +610,14 @@ def params_from_node(doc, node, kind):
     elif kind == "grain":
         p.update(amount=int(props.get("level", 25)), intensity=int(props.get("opacity", 50)))
     elif kind == "clarity":
-        p.update(amount=int(round(float(props.get("amount", 0.5)) * 50)),
-                 radius=int(props.get("halfSize", 0)))
+        if "halfSize" in props:     # Unsharp Mask (official Krita, older layers)
+            p.update(clarity=int(round(float(props.get("amount", 0.5)) * 50)), dehaze=0, texture=0)
+        else:
+            for k in ("clarity", "dehaze", "texture"):
+                try:
+                    p[k] = int(round(float(props.get(k, 0))))
+                except (TypeError, ValueError):
+                    p[k] = 0
     elif kind in ("solid_color", "photo_filter"):
         p["color"] = color_from(props.get("color"), p["color"])
         if kind == "photo_filter":
@@ -625,6 +667,10 @@ def apply(doc, node, kind, params, do_refresh=True):
     ignored the settings (Curves on Krita < 5.3)."""
     k = Krita.instance()
     title, ltype, kid = KINDS[kind]
+    if kind == "clarity":
+        params = clarity_params(params)
+        if native_clarity():
+            kid = "pscameraraw"
     if ltype == "baked":
         from . import baked
         if is_baked_node(node, kind):

@@ -1,0 +1,664 @@
+diff --git a/krita/CMakeLists.txt b/krita/CMakeLists.txt
+index 00763ce..af654d2 100644
+--- a/krita/CMakeLists.txt
++++ b/krita/CMakeLists.txt
+@@ -127,11 +127,11 @@ endif()
+ # you specify should always be one higher than any version number you see here,
+ # no matter what you're doing. Do not re-use versions.
+ # ps_tools patch (0027): Content-Aware Fill and Select and Mask in the menus
+-set(KRITA5_XMLGUI_VERSION 545)
++set(KRITA5_XMLGUI_VERSION 546)   # 0031: Remove
+ 
+ # After updating the version number properly, put the new hash that the CMake
+ # error lists as the "actual hash" here.
+-set(krita5_xmlgui_hash_expected "4a38e1df1078afad93a4deb01cb63f2e")
++set(krita5_xmlgui_hash_expected "252bd2ea9622d53570e60ce5f165264f")
+ 
+ # You can stop reading now, the stuff that follows doesn't need to be modified.
+ # ==============================================================================
+diff --git a/krita/krita5.xmlgui b/krita/krita5.xmlgui
+index 4f27b54..8ab95ff 100644
+--- a/krita/krita5.xmlgui
++++ b/krita/krita5.xmlgui
+@@ -67,6 +67,7 @@ xsi:schemaLocation="http://www.kde.org/standards/kxmlgui/1.0  http://www.kde.org
+       <Action name="fill_selection_background_color"/>
+       <Action name="fill_selection_pattern"/>
+       <Action name="ps_content_aware_fill"/>
++      <Action name="ps_remove_selected"/>
+       <Menu name="fill_special">
+         <text>Fill Special</text>
+         <Action name="fill_selection_foreground_color_opacity"/>
+diff --git a/krita/kritamenu.action b/krita/kritamenu.action
+index b91a7e9..289a9d5 100644
+--- a/krita/kritamenu.action
++++ b/krita/kritamenu.action
+@@ -332,6 +332,18 @@
+       <isCheckable>false</isCheckable>
+       <statusTip></statusTip>
+     </Action>
++    <Action name="ps_remove_selected">
++      <icon>edit-delete</icon>
++      <text>Remove</text>
++      <whatsThis></whatsThis>
++      <toolTip>Remove: the selected object is removed and its place filled from around it</toolTip>
++      <iconText>Remove</iconText>
++      <activationFlags>100000000</activationFlags>
++      <activationConditions>0</activationConditions>
++      <shortcut></shortcut>
++      <isCheckable>false</isCheckable>
++      <statusTip></statusTip>
++    </Action>
+     <Action name="ps_select_and_mask">
+       <icon>selection-mode_mask</icon>
+       <text>Select and Mask...</text>
+diff --git a/libs/ui/kis_selection_actions_panel.cpp b/libs/ui/kis_selection_actions_panel.cpp
+index 8e49bee..3d6c8d5 100644
+--- a/libs/ui/kis_selection_actions_panel.cpp
++++ b/libs/ui/kis_selection_actions_panel.cpp
+@@ -92,6 +92,7 @@ struct KisSelectionActionsPanel::Private {
+             {"krita_tool_color_fill", i18n("Fill Selection with Color"), &KisSelectionManager::fillForegroundColor},
+             {"krita_tool_smart_patch", i18n("Content-Aware Fill"), &KisSelectionManager::contentAwareFill},   // ps_tools patch (0024)
+             {"selection-mode_mask", i18n("Select and Mask"), &KisSelectionManager::selectAndMask},            // ps_tools patch (0027)
++            {"edit-delete", i18n("Remove (fill from around it)"), &KisSelectionManager::removeSelected},     // ps_tools patch (0031)
+             {"draw-eraser", i18n("Clear Selection"), &KisSelectionManager::clear},
+             {"duplicatelayer", i18n("Copy To New Layer"), &KisSelectionManager::copySelectionToNewLayer},
+             {"tool_crop", i18n("Crop to Selection"), &KisSelectionManager::imageResizeToSelection},
+diff --git a/libs/ui/kis_selection_manager.cc b/libs/ui/kis_selection_manager.cc
+index e65ebd3..ef0dfc1 100644
+--- a/libs/ui/kis_selection_manager.cc
++++ b/libs/ui/kis_selection_manager.cc
+@@ -125,6 +125,10 @@ void KisSelectionManager::setup(KisActionManager* actionManager)
+     action = actionManager->createAction("ps_select_and_mask");
+     connect(action, SIGNAL(triggered()), this, SLOT(selectAndMask()));
+ 
++    // ps_tools patch (0031)
++    action = actionManager->createAction("ps_remove_selected");
++    connect(action, SIGNAL(triggered()), this, SLOT(removeSelected()));
++
+     m_pasteNew = actionManager->createAction("paste_new");
+     connect(m_pasteNew, SIGNAL(triggered()), this, SLOT(pasteNew()));
+ 
+@@ -580,6 +584,40 @@ void KisSelectionManager::contentAwareFill()
+     KisPsContentAwareFillJob::start(m_view, request);
+ }
+ 
++/**
++ * ps_tools patch (0031): like Photoshop's Remove on the contextual task bar -
++ * the selected object is removed and its place filled from around it (the
++ * AI fill when it is there), the selection a little wider so that the
++ * object's rim goes too; then nothing is selected.
++ */
++void KisSelectionManager::removeSelected()
++{
++    KisImageSP image = m_view->image();
++    KisSelectionSP selection = m_view->selection();
++    KisNodeSP node = m_view->activeNode();
++    if (!image) return;
++    if (!selection) {
++        m_view->showFloatingMessage(i18n("Remove: select the object first"), QIcon());
++        return;
++    }
++    if (!node || !node->inherits("KisPaintLayer") || !node->paintDevice() || !node->isEditable()) {
++        m_view->showFloatingMessage(i18n("Remove works on an editable paint layer"), QIcon());
++        return;
++    }
++    if (KisPsContentAwareFillJob::busy()) return;
++
++    KisPsContentAwareFillJob::Request request;
++    request.image = image;
++    request.node = node;
++    request.hole = selection->projection();
++    request.grow = 4;
++    request.name = kundo2_i18n("Remove");
++    QPointer<KisSelectionManager> self(this);
++    KisPsContentAwareFillJob::start(m_view, request, [self] (bool ok) {
++        if (ok && self) self->deselect();
++    });
++}
++
+ void KisSelectionManager::selectAndMask()
+ {
+     KisDlgPsSelectAndMask::run(m_view);
+diff --git a/libs/ui/kis_selection_manager.h b/libs/ui/kis_selection_manager.h
+index a59c94e..622dbcb 100644
+--- a/libs/ui/kis_selection_manager.h
++++ b/libs/ui/kis_selection_manager.h
+@@ -85,6 +85,7 @@ public Q_SLOTS:
+     /// on the active paint layer (KisContentAwareFill.h), in a worker thread
+     void contentAwareFill();
+     void selectAndMask();           // ps_tools patch (0027)
++    void removeSelected();          // ps_tools patch (0031): Photoshop's "Remove"
+     void fillBackgroundColor();
+     void fillPattern();
+     void fillForegroundColorOpacity();
+diff --git a/plugins/tools/selectiontools/KisToolSelectObject.cc b/plugins/tools/selectiontools/KisToolSelectObject.cc
+index d69a973..48a8a19 100644
+--- a/plugins/tools/selectiontools/KisToolSelectObject.cc
++++ b/plugins/tools/selectiontools/KisToolSelectObject.cc
+@@ -10,6 +10,15 @@
+ #include <QPointer>
+ #include <QApplication>
+ #include <KoPointerEvent.h>
++#include <KisOptionCollectionWidget.h>
++#include <QComboBox>
++#include <QHBoxLayout>
++#include <QImage>
++#include <QLabel>
++#include <QLayout>
++#include <QPainter>
++#include <KConfigGroup>
++#include <KSharedConfig>
+ 
+ #include <KoColorSpace.h>
+ #include <KoColorSpaceRegistry.h>
+@@ -28,8 +37,60 @@
+ 
+ #include "KisGraphCut.h"
+ 
++void __KisToolSelectObjectLocal::beginPrimaryAction(KoPointerEvent *event)
++{
++    if (!m_lasso) {
++        KisToolRectangleBase::beginPrimaryAction(event);
++        return;
++    }
++    if (!image()) { event->ignore(); return; }
++    m_points.clear();
++    m_points << convertToPixelCoord(event);
++    setMode(KisTool::PAINT_MODE);
++    beginShape();
++}
++
++void __KisToolSelectObjectLocal::continuePrimaryAction(KoPointerEvent *event)
++{
++    if (!m_lasso) {
++        KisToolRectangleBase::continuePrimaryAction(event);
++        return;
++    }
++    CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
++    const QPointF p = convertToPixelCoord(event);
++    if (m_points.isEmpty() || QLineF(m_points.last(), p).length() >= 0.5) {
++        const QRectF dirty = QRectF(m_points.isEmpty() ? p : m_points.last(), p).normalized().adjusted(-2, -2, 2, 2);
++        m_points << p;
++        updateCanvasPixelRect(dirty);
++    }
++}
++
++void __KisToolSelectObjectLocal::paint(QPainter &gc, const KoViewConverter &converter)
++{
++    if (!m_lasso) {
++        KisToolRectangleBase::paint(gc, converter);
++        return;
++    }
++    if (mode() == KisTool::PAINT_MODE && m_points.size() > 1) {
++        QPainterPath path;
++        path.addPolygon(m_points);
++        paintToolOutline(&gc, pixelToView(path));
++    }
++}
++
+ void __KisToolSelectObjectLocal::endPrimaryAction(KoPointerEvent *event)
+ {
++    if (m_lasso) {
++        CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
++        setMode(KisTool::HOVER_MODE);
++        const QPolygonF points = m_points;
++        m_points.clear();
++        updateCanvasPixelRect(image() ? QRectF(image()->bounds()) : QRectF());
++        if (points.size() >= 3) finishLasso(points);
++        endShape();
++        event->accept();
++        return;
++    }
+     /**
+      * Krita cancels a rectangle whose release was not made by the user (the
+      * canvas lost focus...). The ps_tools probes drive the tool with
+@@ -55,6 +116,49 @@ __KisToolSelectObjectLocal::__KisToolSelectObjectLocal(KoCanvasBase *canvas)
+ KisToolSelectObject::KisToolSelectObject(KoCanvasBase *canvas)
+     : KisToolSelectBase<__KisToolSelectObjectLocal>(canvas, i18n("Object Selection"))
+ {
++    m_lasso = KSharedConfig::openConfig()->group("KritaPS").readEntry("objectSelectionMode", 0) == 1;
++}
++
++QWidget *KisToolSelectObject::createOptionWidget()
++{
++    QWidget *widget = KisToolSelectBase<__KisToolSelectObjectLocal>::createOptionWidget();
++    if (!widget) return widget;
++
++    // like Photoshop: Mode Rectangle / Lasso
++    QWidget *row = new QWidget(widget);
++    QHBoxLayout *layout = new QHBoxLayout(row);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->addWidget(new QLabel(i18n("Mode:"), row));
++    QComboBox *mode = new QComboBox(row);
++    mode->setObjectName("psObjectSelectionMode");
++    mode->addItem(i18n("Rectangle"));
++    mode->addItem(i18n("Lasso"));
++    mode->setCurrentIndex(m_lasso ? 1 : 0);
++    connect(mode, SIGNAL(currentIndexChanged(int)), this, SLOT(slotModeChanged(int)));
++    layout->addWidget(mode, 1);
++    // the options are a KisOptionCollectionWidget: rows go in through it
++    // (ps_tools patch 0031 - a plain layout row broke its separators)
++    if (KisOptionCollectionWidget *collection = dynamic_cast<KisOptionCollectionWidget*>(widget)) {
++        collection->appendWidget("psObjectSelectionModeRow", row);
++    } else {
++        widget->layout()->addWidget(row);
++    }
++    return widget;
++}
++
++void KisToolSelectObject::slotModeChanged(int index)
++{
++    m_lasso = index == 1;
++    KSharedConfig::openConfig()->group("KritaPS").writeEntry("objectSelectionMode", index);
++    resetCursorStyle();
++}
++
++void KisToolSelectObject::finishLasso(const QPolygonF &points)
++{
++    QPainterPath path;
++    path.addPolygon(points);
++    path.closeSubpath();
++    finishShape(path);
+ }
+ 
+ void KisToolSelectObject::beginShape()
+@@ -72,15 +176,24 @@ void KisToolSelectObject::finishRect(const QRectF &rect, qreal, qreal)
+     KisCanvas2 *kisCanvas = dynamic_cast<KisCanvas2*>(canvas());
+     KisImageSP image = currentImage();
+     if (!kisCanvas || !image || m_busy) return;
+-
+-    const QRect rc = rect.normalized().toRect() & image->bounds();
+-
+     {
+         KisSelectionToolHelper helper(kisCanvas, kundo2_i18n("Select Object"));
+-        if (helper.tryDeselectCurrentSelection(pixelToView(rc), selectionAction())) {
++        if (helper.tryDeselectCurrentSelection(pixelToView(rect.normalized()), selectionAction())) {
+             return;
+         }
+     }
++    QPainterPath path;
++    path.addRect(rect.normalized());
++    finishShape(path);
++}
++
++void KisToolSelectObject::finishShape(const QPainterPath &shape)
++{
++    KisCanvas2 *kisCanvas = dynamic_cast<KisCanvas2*>(canvas());
++    KisImageSP image = currentImage();
++    if (!kisCanvas || !image || m_busy) return;
++
++    const QRect rc = shape.boundingRect().toAlignedRect() & image->bounds();
+     if (rc.width() < 4 || rc.height() < 4) return;
+ 
+     // what to look at
+@@ -113,16 +226,26 @@ void KisToolSelectObject::finishRect(const QRectF &rect, qreal, qreal)
+     }
+     raw.clear();
+ 
++    // inside the rectangle / lasso: maybe the object; outside: background
++    QImage insideMask(w, h, QImage::Format_Grayscale8);
++    insideMask.fill(0);
++    {
++        QPainter gc(&insideMask);
++        gc.setPen(Qt::NoPen);
++        gc.setBrush(Qt::white);
++        gc.translate(-region.topLeft());
++        gc.drawPath(shape);
++    }
++
+     std::vector<uint8_t> rgb(n * 3);
+     std::vector<uint8_t> trimap(n, 0);
+-    const QRect inside = rc.translated(-region.topLeft());
+     for (int y = 0; y < h; y++) {
+         for (int x = 0; x < w; x++) {
+             const size_t i = size_t(y) * w + x;
+             const quint8 *p = bgra.data() + i * 4;
+             rgb[i * 3 + 0] = p[2]; rgb[i * 3 + 1] = p[1]; rgb[i * 3 + 2] = p[0];
+             // transparent pixels (current layer) are not the object
+-            trimap[i] = (inside.contains(x, y) && p[3] > 8) ? 2 : 0;
++            trimap[i] = (insideMask.constScanLine(y)[x] > 127 && p[3] > 8) ? 2 : 0;
+         }
+     }
+ 
+@@ -153,7 +276,7 @@ void KisToolSelectObject::applyResult(const std::vector<uint8_t> &mask, const QR
+     bool any = false;
+     for (uint8_t v : mask) if (v) { any = true; break; }
+     if (!any) {
+-        kisCanvas->viewManager()->showFloatingMessage(i18n("No object found in the rectangle"), QIcon(), 2000);
++        kisCanvas->viewManager()->showFloatingMessage(i18n("No object found in the area"), QIcon(), 2000);
+         return;
+     }
+ 
+@@ -170,15 +293,15 @@ void KisToolSelectObject::applyResult(const std::vector<uint8_t> &mask, const QR
+ 
+ void KisToolSelectObject::resetCursorStyle()
+ {
+-    if (selectionAction() == SELECTION_ADD) {
+-        useCursor(KisCursor::load("tool_rectangular_selection_cursor_add.png", 6, 6));
+-    } else if (selectionAction() == SELECTION_SUBTRACT) {
+-        useCursor(KisCursor::load("tool_rectangular_selection_cursor_sub.png", 6, 6));
+-    } else if (selectionAction() == SELECTION_INTERSECT) {
+-        useCursor(KisCursor::load("tool_rectangular_selection_cursor_inter.png", 6, 6));
+-    } else if (selectionAction() == SELECTION_SYMMETRICDIFFERENCE) {
+-        useCursor(KisCursor::load("tool_rectangular_selection_cursor_symdiff.png", 6, 6));
+-    } else {
++    const QString shape = m_lasso ? "tool_outline_selection_cursor" : "tool_rectangular_selection_cursor";
++    QString suffix;
++    if (selectionAction() == SELECTION_ADD) suffix = "_add";
++    else if (selectionAction() == SELECTION_SUBTRACT) suffix = "_sub";
++    else if (selectionAction() == SELECTION_INTERSECT) suffix = "_inter";
++    else if (selectionAction() == SELECTION_SYMMETRICDIFFERENCE) suffix = "_symdiff";
++    if (suffix.isEmpty() && !m_lasso) {
+         KisToolSelectBase<__KisToolSelectObjectLocal>::resetCursorStyle();
++    } else {
++        useCursor(KisCursor::load(shape + suffix + ".png", 6, 6));
+     }
+ }
+diff --git a/plugins/tools/selectiontools/KisToolSelectObject.h b/plugins/tools/selectiontools/KisToolSelectObject.h
+index da61477..1433216 100644
+--- a/plugins/tools/selectiontools/KisToolSelectObject.h
++++ b/plugins/tools/selectiontools/KisToolSelectObject.h
+@@ -13,13 +13,24 @@
+ #include <kis_icon.h>
+ #include <QKeySequence>
+ #include <vector>
++#include <QPolygonF>
++#include <QPainterPath>
+ 
+ class __KisToolSelectObjectLocal : public KisToolRectangleBase
+ {
+     Q_OBJECT
+ public:
+     __KisToolSelectObjectLocal(KoCanvasBase *canvas);
++    void beginPrimaryAction(KoPointerEvent *event) override;
++    void continuePrimaryAction(KoPointerEvent *event) override;
+     void endPrimaryAction(KoPointerEvent *event) override;
++    void paint(QPainter &gc, const KoViewConverter &converter) override;
++
++protected:
++    // ps_tools patch (0031): Mode: Lasso - drawn freehand around the object
++    virtual void finishLasso(const QPolygonF &points) = 0;
++    bool m_lasso {false};
++    QPolygonF m_points;             // image pixels
+ };
+ 
+ /**
+@@ -38,8 +49,15 @@ public:
+     bool isPixelOnly() const override { return true; }
+     bool usesColorLabels() const override { return true; }
+ 
++    QWidget *createOptionWidget() override;
++
++private Q_SLOTS:
++    void slotModeChanged(int index);
++
+ private:
+     void finishRect(const QRectF &rect, qreal roundCornersX, qreal roundCornersY) override;
++    void finishLasso(const QPolygonF &points) override;
++    void finishShape(const QPainterPath &shape);
+     void beginShape() override;
+     void endShape() override;
+ 
+@@ -54,7 +72,7 @@ public:
+     KisToolSelectObjectFactory()
+         : KisSelectionToolFactoryBase("KisToolSelectObject")
+     {
+-        setToolTip(i18n("Object Selection Tool: drag a rectangle around an object"));
++        setToolTip(i18n("Object Selection Tool: drag a rectangle or draw a lasso around an object"));
+         setSection(ToolBoxSection::Select);
+         setActivationShapeId(KRITA_TOOL_ACTIVATION_ID);
+         setIconName(koIconNameCStr("tool_object_selection"));
+diff --git a/plugins/tools/selectiontools/KisToolSelectQuick.cc b/plugins/tools/selectiontools/KisToolSelectQuick.cc
+index 66597b6..454b4c9 100644
+--- a/plugins/tools/selectiontools/KisToolSelectQuick.cc
++++ b/plugins/tools/selectiontools/KisToolSelectQuick.cc
+@@ -19,6 +19,7 @@
+ #include <KConfigGroup>
+ #include <KSharedConfig>
+ #include <KoPointerEvent.h>
++#include <KisOptionCollectionWidget.h>
+ #include <KoColorSpace.h>
+ #include <KoColorSpaceRegistry.h>
+ #include <KoColorConversionTransformation.h>
+@@ -182,7 +183,7 @@ void KisToolSelectQuick::activate(const QSet<KoShape*> &shapes)
+ QWidget *KisToolSelectQuick::createOptionWidget()
+ {
+     QWidget *widget = KisToolSelectBase<__KisToolSelectQuickLocal>::createOptionWidget();
+-    if (!widget || !widget->layout()) return widget;
++    if (!widget) return widget;
+ 
+     QWidget *row = new QWidget(widget);
+     QHBoxLayout *layout = new QHBoxLayout(row);
+@@ -196,7 +197,13 @@ QWidget *KisToolSelectQuick::createOptionWidget()
+     size->setValue(qRound(2 * m_radius));
+     connect(size, SIGNAL(valueChanged(int)), this, SLOT(slotSizeChanged(int)));
+     layout->addWidget(size, 1);
+-    widget->layout()->addWidget(row);
++    // the options are a KisOptionCollectionWidget: rows go in through it
++    // (ps_tools patch 0031 - a plain layout row broke its separators)
++    if (KisOptionCollectionWidget *collection = dynamic_cast<KisOptionCollectionWidget*>(widget)) {
++        collection->appendWidget("psQuickSelectionSizeRow", row);
++    } else {
++        widget->layout()->addWidget(row);
++    }
+     m_sizeBox = size;
+     return widget;
+ }
+diff --git a/plugins/tools/tool_crop/kis_tool_crop.cc b/plugins/tools/tool_crop/kis_tool_crop.cc
+index c03eb2d..bf14e00 100644
+--- a/plugins/tools/tool_crop/kis_tool_crop.cc
++++ b/plugins/tools/tool_crop/kis_tool_crop.cc
+@@ -37,6 +37,10 @@
+ #include <kis_floating_message.h>
+ #include <kis_group_layer.h>
+ #include <kis_resources_snapshot.h>
++#include "kis_group_layer.h"
++#include "kis_layer.h"
++#include "kis_random_accessor_ng.h"
++#include <functional>
+ 
+ #include <kundo2command.h>
+ #include <kis_crop_saved_extra_data.h>
+@@ -233,6 +237,25 @@ void KisToolCrop::paint(QPainter &painter, const KoViewConverter &converter)
+ {
+     Q_UNUSED(converter);
+     paintOutlineWithHandles(painter);
++
++    // ps_tools patch (0031): the lines the crop snapped to
++    if (mode() == KisTool::PAINT_MODE && image() && (!m_psShownX.isEmpty() || !m_psShownY.isEmpty())) {
++        painter.save();
++        QPen pen(QColor(255, 0, 200));
++        pen.setCosmetic(true);
++        pen.setWidth(1);
++        painter.setPen(pen);
++        const QRectF view = pixelToView(QRectF(image()->bounds())).adjusted(-4000, -4000, 4000, 4000);
++        for (int x : m_psShownX) {
++            const qreal vx = pixelToView(QPointF(x, 0)).x();
++            painter.drawLine(QPointF(vx, view.top()), QPointF(vx, view.bottom()));
++        }
++        for (int y : m_psShownY) {
++            const qreal vy = pixelToView(QPointF(0, y)).y();
++            painter.drawLine(QPointF(view.left(), vy), QPointF(view.right(), vy));
++        }
++        painter.restore();
++    }
+ }
+ 
+ QMenu *KisToolCrop::popupActionsMenu()
+@@ -301,6 +324,126 @@ void KisToolCrop::beginPrimaryAction(KoPointerEvent *event)
+     } else {
+         m_initialDragRect = m_finalRect.rect();
+     }
++    psCollectSnapLines();
++}
++
++void KisToolCrop::psCollectSnapLines()
++{
++    m_psSnapX.clear();
++    m_psSnapY.clear();
++    m_psShownX.clear();
++    m_psShownY.clear();
++    KisImageSP img = image();
++    if (!img) return;
++    const QRect bounds = img->bounds();
++
++    auto add = [this] (const QRect &r, qreal reach) {
++        m_psSnapX << PsSnapLine{r.left(), reach} << PsSnapLine{r.right() + 1, reach};
++        m_psSnapY << PsSnapLine{r.top(), reach} << PsSnapLine{r.bottom() + 1, reach};
++    };
++    add(bounds, 10.0);
++    m_psSnapX << PsSnapLine{bounds.center().x() + (bounds.width() % 2 ? 0 : 1), 6.0};
++    m_psSnapY << PsSnapLine{bounds.center().y() + (bounds.height() % 2 ? 0 : 1), 6.0};
++
++    // the visible layers' edges; a layer that fills its rectangle (a pasted
++    // photo) pulls hardest
++    std::function<void(KisNodeSP)> visit = [&] (KisNodeSP node) {
++        for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
++            if (!child->visible() || !child->inherits("KisLayer")) continue;
++            if (child->inherits("KisGroupLayer")) { visit(child); continue; }
++            const QRect r = m_finalRect.canGrow() ? child->exactBounds() : (child->exactBounds() & bounds);
++            if (r.width() < 4 || r.height() < 4) continue;
++            if (r == bounds) continue;                    // covers the image: its edges are there already
++            bool rectangular = false;
++            KisPaintDeviceSP dev = child->projection() ? child->projection() : child->paintDevice();
++            if (dev && dev->colorSpace()) {
++                rectangular = true;
++                const QPoint probes[8] = {r.topLeft(), QPoint(r.right(), r.top()), QPoint(r.left(), r.bottom()), r.bottomRight(),
++                                          QPoint(r.center().x(), r.top()), QPoint(r.center().x(), r.bottom()),
++                                          QPoint(r.left(), r.center().y()), QPoint(r.right(), r.center().y())};
++                KisRandomConstAccessorSP it = dev->createRandomConstAccessorNG();
++                for (const QPoint &p : probes) {
++                    it->moveTo(p.x(), p.y());
++                    if (dev->colorSpace()->opacityU8(it->oldRawData()) < 200) { rectangular = false; break; }
++                }
++            }
++            add(r, rectangular ? 14.0 : 7.0);
++        }
++    };
++    visit(img->root());
++}
++
++void KisToolCrop::psSnapRect()
++{
++    m_psShownX.clear();
++    m_psShownY.clear();
++    if (m_finalRect.ratioLocked() || m_finalRect.widthLocked() || m_finalRect.heightLocked() || m_finalRect.centered()) {
++        return;
++    }
++    const QRect r0 = m_finalRect.rect().normalized();
++    if (r0.isEmpty()) return;
++
++    // screen pixels -> image pixels
++    const qreal perPixel = 1.0 / qMax(1e-6, pixelToView(QRectF(0, 0, 100, 100)).width() / 100.0);
++
++    // the edge (of the moving ones) nearest to a line, and where it would go
++    auto best = [perPixel] (const QVector<int> &edges, const QVector<PsSnapLine> &lines, int &shift, int &line) {
++        qreal bestDist = 1e9;
++        bool found = false;
++        for (int e : edges) {
++            for (const PsSnapLine &l : lines) {
++                const qreal d = qAbs(l.pos - e);
++                if (d <= l.reach * perPixel && d / l.reach < bestDist) {
++                    bestDist = d / l.reach;
++                    shift = l.pos - e;
++                    line = l.pos;
++                    found = true;
++                }
++            }
++        }
++        return found;
++    };
++
++    const KisConstrainedRect::HandleType h = KisConstrainedRect::HandleType(m_mouseOnHandleType);
++    int left = r0.left(), right = r0.right() + 1, top = r0.top(), bottom = r0.bottom() + 1;
++    bool moveLeft = false, moveRight = false, moveTop = false, moveBottom = false;
++    switch (h) {
++    case KisConstrainedRect::UpperLeft: moveLeft = moveTop = true; break;
++    case KisConstrainedRect::UpperRight: moveRight = moveTop = true; break;
++    case KisConstrainedRect::LowerLeft: moveLeft = moveBottom = true; break;
++    case KisConstrainedRect::LowerRight: moveRight = moveBottom = true; break;
++    case KisConstrainedRect::Upper: moveTop = true; break;
++    case KisConstrainedRect::Lower: moveBottom = true; break;
++    case KisConstrainedRect::Left: moveLeft = true; break;
++    case KisConstrainedRect::Right: moveRight = true; break;
++    case KisConstrainedRect::Creation:
++        // the corner at the mouse moves, the start stays
++        (left == m_dragStart.x() ? moveRight : moveLeft) = true;
++        (top == m_dragStart.y() ? moveBottom : moveTop) = true;
++        break;
++    default:
++        break;
++    }
++
++    int shift = 0, line = 0;
++    if (h == KisConstrainedRect::Inside) {
++        // the whole rectangle moves: an edge or its centre to a line
++        if (best({left, right, (left + right) / 2}, m_psSnapX, shift, line)) {
++            left += shift; right += shift; m_psShownX << line;
++        }
++        if (best({top, bottom, (top + bottom) / 2}, m_psSnapY, shift, line)) {
++            top += shift; bottom += shift; m_psShownY << line;
++        }
++    } else {
++        if (moveLeft && best({left}, m_psSnapX, shift, line) && left + shift < right - 1) { left += shift; m_psShownX << line; }
++        if (moveRight && best({right}, m_psSnapX, shift, line) && right + shift > left + 1) { right += shift; m_psShownX << line; }
++        if (moveTop && best({top}, m_psSnapY, shift, line) && top + shift < bottom - 1) { top += shift; m_psShownY << line; }
++        if (moveBottom && best({bottom}, m_psSnapY, shift, line) && bottom + shift > top + 1) { bottom += shift; m_psShownY << line; }
++    }
++    const QRect snapped(QPoint(left, top), QPoint(right - 1, bottom - 1));
++    if (snapped != r0) {
++        m_finalRect.setRectInitial(snapped);
++    }
+ }
+ 
+ void KisToolCrop::continuePrimaryAction(KoPointerEvent *event)
+@@ -311,6 +454,14 @@ void KisToolCrop::continuePrimaryAction(KoPointerEvent *event)
+     const QPoint drag = pos.toPoint() - m_dragStart;
+ 
+     m_finalRect.moveHandle(KisConstrainedRect::HandleType(m_mouseOnHandleType), drag, m_initialDragRect);
++
++    // ps_tools patch (0031): snapping (Ctrl: none)
++    if (event->modifiers() & Qt::ControlModifier) {
++        m_psShownX.clear();
++        m_psShownY.clear();
++    } else {
++        psSnapRect();
++    }
+ }
+ 
+ bool KisToolCrop::tryContinueLastCropAction()
+@@ -352,6 +503,11 @@ void KisToolCrop::endPrimaryAction(KoPointerEvent *event)
+ {
+     CHECK_MODE_SANITY_OR_RETURN(KisTool::PAINT_MODE);
+     setMode(KisTool::HOVER_MODE);
++    if (!m_psShownX.isEmpty() || !m_psShownY.isEmpty()) {
++        m_psShownX.clear();
++        m_psShownY.clear();
++        canvas()->updateCanvas(canvas()->canvasWidget()->rect());
++    }
+ 
+     QRectF viewCropRect = pixelToView(m_finalRect.rect());
+     const bool haveValidRect =
+diff --git a/plugins/tools/tool_crop/kis_tool_crop.h b/plugins/tools/tool_crop/kis_tool_crop.h
+index be68467..6f72b6e 100644
+--- a/plugins/tools/tool_crop/kis_tool_crop.h
++++ b/plugins/tools/tool_crop/kis_tool_crop.h
+@@ -165,6 +165,18 @@ private:
+ private:
+     QPoint m_dragStart;
+ 
++    /**
++     * ps_tools patch (0031): while the crop rectangle is drawn, moved or
++     * resized, its edges snap to the edges of the layers (most to big
++     * rectangular ones - pasted photos), to the image's edges and centre;
++     * the line it snapped to is shown. Ctrl: no snapping.
++     */
++    struct PsSnapLine { int pos; qreal reach; };   // reach: in screen pixels
++    QVector<PsSnapLine> m_psSnapX, m_psSnapY;
++    QVector<int> m_psShownX, m_psShownY;
++    void psCollectSnapLines();
++    void psSnapRect();
++
+     qint32 m_handleSize {13};
+     bool m_haveCropSelection {false};
+     qint32 m_mouseOnHandleType {0};

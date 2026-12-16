@@ -165,7 +165,11 @@ class Probe(object):
                   self.c_object_selection, self.c_content_aware_fill,
                   self.c_below_cache, self.c_spot_healing, self.c_clone_current_below,
                   self.c_quick_selection, self.c_select_and_mask, self.c_adjustment_stack_added,
-                  self.c_caf_railing]
+                  self.c_caf_railing, self.c_object_selection_lasso, self.c_remove_selected,
+                  self.c_crop_snap, self.c_clarity_dehaze, self.c_group_toggle]
+        only = os.environ.get("PROBE_ONLY")
+        if only:        # (local runs) a comma-separated list of check names
+            checks = [c for c in checks if c.__name__[2:] in only.split(",")]
         for c in checks:
             try:
                 yield from self.fresh()
@@ -1583,6 +1587,314 @@ class Probe(object):
                    if got[(y * W + x) * 4 + 2] > 200 and got[(y * W + x) * 4 + 1] < 30)
         act("deselect")
         check("caf_railing", reds == 0 and bars > 0 and hits >= 0.7 * bars, bar_pixels=bars, kept=hits, red_left=reds)
+
+
+    # ------------------------------------------------- engine 21 (0031)
+    def path_drag(self, canvas, points):
+        """a mouse drag through several points (spaced moves)"""
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, points[0], Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        yield 0.05
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseButtonPress, points[0], Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        yield 0.05
+        for a, b in zip(points, points[1:]):
+            for i in range(1, 4):
+                p = QPointF(a.x() + (b.x() - a.x()) * i / 3, a.y() + (b.y() - a.y()) * i / 3)
+                QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, p, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+                yield 0.04
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseButtonRelease, points[-1], Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+
+    def c_object_selection_lasso(self, view):
+        """Object Selection, Mode Lasso: a lasso drawn around a red disc selects
+        the disc; a red blob outside the lasso stays unselected"""
+        import math
+        import random
+        from PyQt5.QtWidgets import QComboBox as _C
+        k = Krita.instance()
+        bg = self.doc.createNode("Lasso disc", "paintlayer")
+        self.root.addChildNode(bg, None)
+        data = bytearray(W * H * 4)
+        rnd = random.Random(4)
+        for y in range(H):
+            for x in range(W):
+                n = rnd.randint(0, 25)
+                if (x - 32) ** 2 + (y - 32) ** 2 < 14 ** 2 or (3 <= x < 9 and 3 <= y < 9):
+                    px = (30 + n, 40 + n, 200 + n // 2, 255)
+                else:
+                    px = (200 + n // 2, 120 + n, (40 if (x // 4) % 2 else 70) + n, 255)
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        bg.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(bg)
+        act("deselect")
+        k.action("KisToolSelectObject").trigger()
+        yield 0.8
+        canvas, to_widget = self.canvas_and_mapping()
+        yield 0.8
+        if canvas is None:
+            check("object_selection_lasso", False, error="no canvas")
+            return
+        win = k.activeWindow().qwindow()
+        win.activateWindow()
+        win.raise_()
+        yield 0.3
+        canvas.setFocus(Qt.OtherFocusReason)
+        yield 0.2
+        shot = canvas.grab().toImage()
+        xs, ys = [], []
+        for yy in range(0, shot.height(), 2):
+            for xx in range(0, shot.width(), 2):
+                c = shot.pixelColor(xx, yy)
+                if c.red() > 170 and c.blue() < 110 and c.green() < 110:
+                    xs.append(xx); ys.append(yy)
+        # the disc (18..46) - leave out the small blob near the corner
+        xs2 = [x for x, y in zip(xs, ys)]
+        if xs:
+            big = sorted(zip(xs, ys), key=lambda p: (p[0] - sum(xs) / len(xs)) ** 2 + (p[1] - sum(ys) / len(ys)) ** 2)
+            pts = big[: int(len(big) * 0.9)]
+            bx = [p[0] for p in pts]; by = [p[1] for p in pts]
+            cx, cy = (max(bx) + min(bx)) / 2.0, (max(by) + min(by)) / 2.0
+            sx = (max(bx) - min(bx)) / 27.0
+            sy = (max(by) - min(by)) / 27.0
+            dpr = canvas.devicePixelRatioF() or 1.0
+            to_widget = (lambda x, y: QPointF((cx + (x - 32) * sx) / dpr, (cy + (y - 32) * sy) / dpr))
+        for box in win.findChildren(_C, "psObjectSelectionMode"):
+            box.setCurrentIndex(1)
+        yield 0.3
+        ring = [to_widget(32 + 20 * math.cos(a * math.pi / 8), 32 + 20 * math.sin(a * math.pi / 8)) for a in range(17)]
+        yield from self.path_drag(canvas, ring)
+        for _ in range(40):
+            yield 0.2
+            if self.doc.selection() is not None:
+                break
+        yield from self.wait_idle()
+        sel = self.doc.selection()
+        vals = {}
+        if sel is not None:
+            for name, (x, y) in (("centre", (32, 32)), ("disc_edge", (32, 20)), ("bg_in_lasso", (32, 49)),
+                                 ("blob_outside", (5, 5))):
+                vals[name] = bytes(sel.pixelData(x, y, 1, 1))[0]
+        for box in win.findChildren(_C, "psObjectSelectionMode"):
+            box.setCurrentIndex(0)
+        k.action("KritaShape/KisToolBrush").trigger()
+        act("deselect")
+        yield 0.3
+        ok = (vals.get("centre") == 255 and vals.get("disc_edge", 0) > 128 and vals.get("bg_in_lasso", 255) == 0
+              and vals.get("blob_outside", 255) == 0)
+        check("object_selection_lasso", ok, **vals)
+
+
+    def c_remove_selected(self, view):
+        """Remove (selection bar): a red disc selected a little too tight on
+        stripes is removed with its rim, the stripes go on, one undo step, and
+        nothing is selected afterwards"""
+        from krita import Selection
+        k = Krita.instance()
+        layer = self.doc.createNode("Remove", "paintlayer")
+        self.root.addChildNode(layer, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                px = (30, 40, 200, 255) if (y // 6) % 2 else (200, 120, 40, 255)
+                d2 = (x - 32) ** 2 + (y - 32) ** 2
+                if d2 < 10 ** 2:
+                    px = (0, 0, 255, 255)
+                elif d2 < 11 ** 2:
+                    px = (20, 20, 120, 255)                      # a dark rim, outside the selection
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        layer.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(layer)
+        sel = Selection()
+        mask = bytearray(W * H)
+        for y in range(H):
+            for x in range(W):
+                if (x - 32) ** 2 + (y - 32) ** 2 < 10 ** 2:
+                    mask[y * W + x] = 255
+        sel.setPixelData(bytes(mask), 0, 0, W, H)
+        self.doc.setSelection(sel)
+        yield from self.wait_idle()
+        k.action("ps_remove_selected").trigger()
+        for _ in range(120):
+            yield 0.25
+            if self.doc.selection() is None:
+                break
+        yield from self.wait_idle()
+        yield 0.3
+        got = bytes(layer.pixelData(0, 0, W, H))
+        reds = rims = ok = total = 0
+        for y in range(19, 46):
+            for x in range(19, 46):
+                d2 = (x - 32) ** 2 + (y - 32) ** 2
+                if d2 >= 11 ** 2:
+                    continue
+                b, g, r = got[(y * W + x) * 4], got[(y * W + x) * 4 + 1], got[(y * W + x) * 4 + 2]
+                total += 1
+                reds += r > 235 and g < 20 and b < 20
+                rims += 100 < r < 140 and g < 30 and b < 30
+                expect = (200, 40, 30) if (y // 6) % 2 else (40, 120, 200)
+                ok += abs(r - expect[0]) + abs(g - expect[1]) + abs(b - expect[2]) < 80
+        deselected = self.doc.selection() is None
+        for _ in range(2):                                     # the deselection, the fill
+            k.action("edit_undo").trigger()
+            yield from self.wait_idle()
+            yield 0.3
+        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+        undone = r > 235 and g < 20 and b < 20
+        act("deselect")
+        check("remove_selected", undone and reds == 0 and rims <= 2 and ok > 0.8 * total and deselected,
+              red_left=reds, rim_left=rims, stripes_ok=ok, of=total, deselected=deselected, undone_fill=undone)
+
+
+    def c_crop_snap(self, view):
+        """Crop Tool: a crop rectangle drawn to 1 px short of a pasted photo's
+        corner snaps to its edges (Ctrl: no snapping)"""
+        from PyQt5.QtWidgets import QSpinBox
+        k = Krita.instance()
+        bg = self.doc.createNode("Crop bg", "paintlayer")
+        self.root.addChildNode(bg, None)
+        bg.setPixelData(bytes((200, 200, 200, 255)) * (W * H), 0, 0, W, H)
+        photo = self.doc.createNode("Pasted photo", "paintlayer")
+        self.root.addChildNode(photo, None)
+        pw, ph = 28, 28                                   # x 20..47, y 14..41
+        photo.setPixelData(bytes((0, 0, 255, 255)) * (pw * ph), 20, 14, pw, ph)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(photo)
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        # the red square for the canvas mapping: the photo (20..48)
+        canvas, to_widget = self.canvas_and_mapping()
+        yield 0.8
+        if canvas is None:
+            check("crop_snap", False, error="no canvas")
+            return
+        win = k.activeWindow().qwindow()
+        win.activateWindow(); win.raise_()
+        yield 0.3
+        canvas.setFocus(Qt.OtherFocusReason)
+        yield 0.2
+        shot = canvas.grab().toImage()
+        xs, ys = [], []
+        for yy in range(shot.height()):
+            for xx in range(shot.width()):
+                c = shot.pixelColor(xx, yy)
+                if c.red() > 200 and c.blue() < 60 and c.green() < 60:
+                    xs.append(xx); ys.append(yy)
+        if xs:
+            sx = (max(xs) - min(xs) + 1) / 28.0
+            sy = (max(ys) - min(ys) + 1) / 28.0
+            ox, oy = min(xs) - 20 * sx, min(ys) - 14 * sy
+            dpr = canvas.devicePixelRatioF() or 1.0
+            to_widget = (lambda x, y: QPointF((ox + x * sx) / dpr, (oy + y * sy) / dpr))
+
+        def crop_values():
+            vals = {}
+            for name in ("intX", "intY", "intWidth", "intHeight"):
+                for box in win.findChildren(QSpinBox, name):
+                    if box.isVisible() or name not in vals:
+                        vals[name] = box.value()
+            return vals
+
+        k.action("KisToolCrop").trigger()
+        yield 0.6
+        yield from self.drag(canvas, to_widget(5.5, 5.5), to_widget(47.0, 41.0), steps=10)
+        yield 0.5
+        snapped = crop_values()
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        k.action("KisToolCrop").trigger()
+        yield 0.6
+        # Ctrl held: no snapping
+        a, b = to_widget(5.5, 5.5), to_widget(47.0, 41.0)
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, a, Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        yield 0.05
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseButtonPress, a, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier))
+        yield 0.05
+        for i in range(1, 11):
+            p = QPointF(a.x() + (b.x() - a.x()) * i / 10, a.y() + (b.y() - a.y()) * i / 10)
+            QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseMove, p, Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier))
+            yield 0.05
+        QApplication.sendEvent(canvas, QMouseEvent(QEvent.MouseButtonRelease, b, Qt.LeftButton, Qt.NoButton, Qt.ControlModifier))
+        yield 0.5
+        free = crop_values()
+        k.action("KritaShape/KisToolBrush").trigger()
+        yield 0.3
+        ok = (snapped.get("intX", -1) + snapped.get("intWidth", -1) == 48 and
+              snapped.get("intY", -1) + snapped.get("intHeight", -1) == 42 and
+              free.get("intX", -1) + free.get("intWidth", -1) != 48)
+        check("crop_snap", ok, snapped=snapped, with_ctrl=free)
+
+
+    def c_clarity_dehaze(self, view):
+        """Krita PS: the Clarity / Dehaze layer is the native Camera Raw filter
+        (live) with Clarity, Dehaze and Texture; zero = no change"""
+        import importlib
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        base = self.doc.createNode("Photo", "paintlayer")
+        self.root.addChildNode(base, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                v = 90 + (60 if (x // 8 + y // 8) % 2 else 0) + x
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes((min(255, v), min(255, v + 10), min(255, v + 20), 255))
+        base.setPixelData(bytes(data), 0, 0, W, H)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(base)
+        before = bytes(self.doc.pixelData(0, 0, W, H))
+        node = adjustments.create("clarity", {"clarity": 60, "dehaze": 40, "texture": 0})
+        yield from self.wait_idle()
+        yield 0.3
+        after = bytes(self.doc.pixelData(0, 0, W, H))
+        fname = node.filter().name() if node is not None and node.type() == "filterlayer" else ""
+        back = adjustments.params_from_node(self.doc, node, "clarity") if node is not None else {}
+        changed = sum(1 for i in range(0, len(after), 4) if after[i:i + 3] != before[i:i + 3])
+        adjustments.apply(self.doc, node, "clarity", {"clarity": 0, "dehaze": 0, "texture": 0})
+        yield from self.wait_idle()
+        yield 0.3
+        zero = bytes(self.doc.pixelData(0, 0, W, H))
+        off = max(abs(zero[i] - before[i]) for i in range(len(zero)))
+        ok = (fname == "pscameraraw" and changed > W * H // 2 and back.get("clarity") == 60
+              and back.get("dehaze") == 40 and off <= 2)
+        check("clarity_dehaze", ok, filter=fname, changed=changed, params=back, zero_max_diff=off)
+
+    def c_group_toggle(self, view):
+        """a group hidden / shown with the eye (one command, the canvas
+        updated at once when the image is idle): the image is right after
+        each toggle and after undo"""
+        import importlib
+        adjustments = importlib.import_module("ps_tools.adjustments")
+        bg = self.paint("BG", (40, 80, 120))
+        group = self.doc.createGroupLayer("G")
+        self.root.addChildNode(group, bg)
+        self.paint("G1", (200, 30, 30), parent=group)
+        yield from self.wait_idle()
+        yield self.activate(group)
+        adjustments.create("invert")
+        yield from self.wait_idle()
+        def centre():
+            d = bytes(self.doc.pixelData(W // 2, H // 2, 1, 1))
+            return (d[2], d[1], d[0])
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        shown = centre()
+        yield self.activate(group)
+        act("toggle_layer_visibility")
+        yield from self.wait_idle()
+        yield 0.3
+        hidden = centre()
+        act("edit_undo")
+        yield from self.wait_idle()
+        yield 0.3
+        undone = centre()
+        act("toggle_layer_visibility")
+        yield from self.wait_idle()
+        yield 0.3
+        again = centre()
+        ok = (shown == (55, 225, 225) and hidden == (215, 175, 135) and undone == shown and again == hidden)
+        check("group_toggle", ok, shown=shown, hidden=hidden, again=again, undone=undone)
 
 
 class LayersProbeExtension(Extension):

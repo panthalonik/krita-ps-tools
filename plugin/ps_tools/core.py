@@ -290,7 +290,9 @@ def engine_level():
     19 = + Spot Healing Brush, Clone / Healing "Current & Below", Quick
           Selection Tool, Select and Mask,
     20 = + AI Content-Aware Fill (LaMa), structure-aware classic fill,
-          faster adding of adjustment layers."""
+          faster adding of adjustment layers.
+    21 = + AI fill at full resolution on the GPU, Object Selection lasso,
+          Remove, crop snapping, layer / group shown or hidden at once."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

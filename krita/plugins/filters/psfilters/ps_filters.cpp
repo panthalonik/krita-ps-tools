@@ -120,7 +120,11 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///       Runtime loaded at run time), else the better of PatchMatch and the
 ///       dominant-offsets graph cut; layers added on top of the last changed
 ///       one reuse the image under them (psBelowCache through) (0028)
-static const int PS_TOOLS_ENGINE_LEVEL = 20;
+///  21 = AI fill at any size on the GPU (DirectML), seamless colour and
+///       grain (0030); Object Selection lasso, Edit > Remove, crop snapping
+///       to layer edges; showing / hiding a layer updates the canvas at
+///       once (0031)
+static const int PS_TOOLS_ENGINE_LEVEL = 21;
 
 namespace {
 void watchCameraRawGpuSetting();
