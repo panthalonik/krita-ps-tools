@@ -295,7 +295,8 @@ def engine_level():
           Remove, crop snapping, layer / group shown or hidden at once.
     22 = + AI fill of big objects without streaks (detail from the photo).
     23 = + Content-Aware Fill / Remove sample Current & Below, on a new layer.
-    24 = + sharp texture in big AI fills."""
+    24 = + sharp texture in big AI fills.
+    25 = + RORem (diffusion) for Content-Aware Fill / Remove on the GPU."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

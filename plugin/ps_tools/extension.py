@@ -457,7 +457,14 @@ class PSToolsExtension(Extension):
         QApplication.instance().aboutToQuit.connect(self._shutdown)
 
     def setup(self):
-        pass
+        # the AI model of Content-Aware Fill / Remove: downloaded the first
+        # time (a window with the progress; Krita starts when it is done)
+        try:
+            from . import ai_models
+            ai_models.ensure()
+        except Exception:
+            import traceback
+            traceback.print_exc()
 
     def createActions(self, window):
         defs = [

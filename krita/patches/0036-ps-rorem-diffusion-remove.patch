@@ -1,0 +1,390 @@
+diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
+index 56f9b68..e6fcb28 100644
+--- a/libs/image/KisPsAiInpaint.cpp
++++ b/libs/image/KisPsAiInpaint.cpp
+@@ -17,6 +17,12 @@
+ #include <thread>
+ #include <vector>
+ 
++#include <QFile>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QString>
++
+ #ifdef HAVE_ONNXRUNTIME
+ // the library is loaded when first needed (no link-time dependency: Krita
+ // starts without it, and a MinGW build can use the official MSVC DLL - only
+@@ -113,22 +119,198 @@ bool appendGpu(Ort::SessionOptions &options)
+ #endif
+ }
+ 
+-std::unique_ptr<Ort::Session> createSession(bool gpu)
++std::unique_ptr<Ort::Session> createSessionFor(const std::string &path, bool gpu)
+ {
+     Ort::SessionOptions options;
+     options.SetIntraOpNumThreads(int(std::max(1u, std::thread::hardware_concurrency())));
+     options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+     if (gpu && !appendGpu(options)) return nullptr;
+ #ifdef _WIN32
+-    const int len = MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, nullptr, 0);
++    const int len = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+     std::wstring wpath(size_t(std::max(0, len)), L'\0');
+-    MultiByteToWideChar(CP_UTF8, 0, s_modelPath.c_str(), -1, &wpath[0], len);
++    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], len);
+     return std::unique_ptr<Ort::Session>(new Ort::Session(*s_env, wpath.c_str(), options));
+ #else
+-    return std::unique_ptr<Ort::Session>(new Ort::Session(*s_env, s_modelPath.c_str(), options));
++    return std::unique_ptr<Ort::Session>(new Ort::Session(*s_env, path.c_str(), options));
+ #endif
+ }
+ 
++std::unique_ptr<Ort::Session> createSession(bool gpu)
++{
++    return createSessionFor(s_modelPath, gpu);
++}
++
++// ---------------------------------------------------------------- RORem
++// ps_tools patch (0036): RORem (Li et al. 2025, "Training a Robust Object
++// Remover with Human-in-the-Loop", Apache-2.0): SDXL-inpainting fine-tuned
++// for object removal, 4 steps (LCM), as ONNX (.github/rorem/export_rorem.py):
++// the pipeline of diffusers' StableDiffusionXLInpaintPipeline, LCM scheduler,
++// strength 0.99, no guidance, the VAE's mean as the latents
++std::string s_roremDir;
++bool s_roremFailed = false;
++SessionHolder s_unet, s_encoder, s_decoder;
++struct RoremStep { float t, alpha, alphaPrev, cSkip, cOut; bool noise; };
++std::vector<RoremStep> s_roremSteps;
++float s_roremScaling = 0.13025f;
++
++bool roremFiles(const std::string &dir)
++{
++    if (dir.empty()) return false;
++    for (const char *f : {"rorem.json", "rorem_unet.onnx", "rorem_unet.onnx.data",
++                          "rorem_vae_encoder.onnx", "rorem_vae_decoder.onnx"}) {
++        std::ifstream in(dir + "/" + f, std::ios::binary);
++        if (!in) return false;
++    }
++    return true;
++}
++
++/// the three sessions; on the graphics card only (the processor would take
++/// minutes: LaMa is used there) unless KRITA_PS_ROREM_CPU is set
++bool roremLoad()
++{
++    if (s_unet && s_encoder && s_decoder) return true;
++    if (s_roremFailed || !roremFiles(s_roremDir) || getenv("KRITA_PS_NO_ROREM")) return false;
++    if (!loadApi()) { s_roremFailed = true; return false; }
++    try {
++        QFile f(QString::fromStdString(s_roremDir + "/rorem.json"));
++        if (!f.open(QIODevice::ReadOnly)) { s_roremFailed = true; return false; }
++        const QJsonObject manifest = QJsonDocument::fromJson(f.readAll()).object();
++        s_roremScaling = float(manifest.value("scaling_factor").toDouble(0.13025));
++        s_roremSteps.clear();
++        Q_FOREACH (const QJsonValue &v, manifest.value("steps").toArray()) {
++            const QJsonObject o = v.toObject();
++            s_roremSteps.push_back({float(o.value("t").toDouble()), float(o.value("alpha").toDouble()),
++                                    float(o.value("alpha_prev").toDouble()), float(o.value("c_skip").toDouble()),
++                                    float(o.value("c_out").toDouble()), o.value("noise").toBool()});
++        }
++        if (s_roremSteps.empty()) { s_roremFailed = true; return false; }
++        if (!s_env) s_env = new Ort::Env(ORT_LOGGING_LEVEL_ERROR, "KritaPS");
++        const bool cpu = getenv("KRITA_PS_ROREM_CPU") != nullptr;
++        s_unet = createSessionFor(s_roremDir + "/rorem_unet.onnx", !cpu);
++        s_encoder = createSessionFor(s_roremDir + "/rorem_vae_encoder.onnx", !cpu);
++        s_decoder = createSessionFor(s_roremDir + "/rorem_vae_decoder.onnx", !cpu);
++        if (!s_unet || !s_encoder || !s_decoder) {
++            s_unet.reset(); s_encoder.reset(); s_decoder.reset();
++            s_roremFailed = true;
++            return false;
++        }
++    } catch (const std::exception &e) {
++        fprintf(stderr, "Krita PS: RORem not loaded: %s\n", e.what());
++        s_unet.reset(); s_encoder.reset(); s_decoder.reset();
++        s_roremFailed = true;
++        return false;
++    } catch (...) {
++        s_unet.reset(); s_encoder.reset(); s_decoder.reset();
++        s_roremFailed = true;
++        return false;
++    }
++    return true;
++}
++
++/// runs a one-input, one-output session on float data (fp16 models: converted)
++std::vector<float> runOne(Ort::Session *s, const char *inName, const char *outName,
++                          const std::vector<std::vector<float>> &inputs, const std::vector<std::vector<int64_t>> &shapes,
++                          const std::vector<const char *> &names, std::vector<int64_t> *outShape)
++{
++    Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
++    std::vector<Ort::Value> values;
++    std::vector<std::vector<Ort::Float16_t>> halves(inputs.size());
++    for (size_t k = 0; k < inputs.size(); k++) {
++        const bool half = s->GetInputTypeInfo(k).GetTensorTypeAndShapeInfo().GetElementType()
++                          == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
++        if (half) {
++            halves[k].reserve(inputs[k].size());
++            for (float v : inputs[k]) halves[k].push_back(Ort::Float16_t(v));
++            values.push_back(Ort::Value::CreateTensor<Ort::Float16_t>(info, halves[k].data(), halves[k].size(),
++                                                                      shapes[k].data(), shapes[k].size()));
++        } else {
++            values.push_back(Ort::Value::CreateTensor<float>(info, const_cast<float *>(inputs[k].data()), inputs[k].size(),
++                                                             shapes[k].data(), shapes[k].size()));
++        }
++    }
++    (void)inName;
++    std::vector<Ort::Value> out = s->Run(Ort::RunOptions{nullptr}, names.data(), values.data(), values.size(),
++                                         &outName, 1);
++    Ort::TensorTypeAndShapeInfo ti = out[0].GetTensorTypeAndShapeInfo();
++    if (outShape) *outShape = ti.GetShape();
++    const size_t n = ti.GetElementCount();
++    std::vector<float> result(n);
++    if (ti.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
++        const Ort::Float16_t *o = out[0].GetTensorData<Ort::Float16_t>();
++        for (size_t i = 0; i < n; i++) result[i] = o[i].ToFloat();
++    } else {
++        const float *o = out[0].GetTensorData<float>();
++        std::copy(o, o + n, result.begin());
++    }
++    return result;
++}
++
++/// RORem on \p image (planar RGB 0..1, mw x mh, multiples of 64) with
++/// \p mask (0/1); \p output: planar RGB 0..255
++bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, int mw, int mh,
++              std::vector<float> &output)
++{
++    const size_t n = size_t(mw) * mh;
++    std::vector<float> x(3 * n), masked(3 * n);
++    for (size_t i = 0; i < 3 * n; i++) {
++        x[i] = image[i] * 2.0f - 1.0f;
++        masked[i] = mask[i % n] >= 0.5f ? 0.0f : x[i];
++    }
++    const std::vector<int64_t> imageShape = {1, 3, mh, mw};
++    std::vector<int64_t> latShape;
++    std::vector<float> imageLat = runOne(s_encoder.get(), "image", "latent", {x}, {imageShape}, {"image"}, &latShape);
++    std::vector<float> maskedLat = runOne(s_encoder.get(), "image", "latent", {masked}, {imageShape}, {"image"}, nullptr);
++    if (latShape.size() != 4) return false;
++    const int lh = int(latShape[2]), lw = int(latShape[3]);
++    const size_t ln = size_t(lw) * lh;
++    for (float &v : imageLat) v *= s_roremScaling;
++    for (float &v : maskedLat) v *= s_roremScaling;
++    // the mask at the latents' size: nearest (torch's interpolate)
++    std::vector<float> mlat(ln);
++    for (int y = 0; y < lh; y++) for (int xx = 0; xx < lw; xx++) {
++        mlat[size_t(y) * lw + xx] = mask[size_t(y * mh / lh) * mw + size_t(xx * mw / lw)] >= 0.5f ? 1.0f : 0.0f;
++    }
++    std::mt19937 rng(20250101u);
++    std::normal_distribution<float> normal(0.0f, 1.0f);
++    const char *dump = getenv("KRITA_PS_ROREM_DUMP");     // (tests: the inputs, noise, output)
++    std::vector<float> noises;
++    auto draw = [&] () { const float v = normal(rng); if (dump) noises.push_back(v); return v; };
++    const float a0 = s_roremSteps[0].alpha;
++    std::vector<float> lat(4 * ln);
++    for (size_t i = 0; i < lat.size(); i++) lat[i] = std::sqrt(a0) * imageLat[i] + std::sqrt(1.0f - a0) * draw();
++    const std::vector<float> timeIds = {float(mh), float(mw), 0.0f, 0.0f, float(mh), float(mw)};
++    std::vector<float> sample(9 * ln);
++    for (const RoremStep &st : s_roremSteps) {
++        std::copy(lat.begin(), lat.end(), sample.begin());
++        std::copy(mlat.begin(), mlat.end(), sample.begin() + 4 * ln);
++        std::copy(maskedLat.begin(), maskedLat.end(), sample.begin() + 5 * ln);
++        const std::vector<float> eps = runOne(s_unet.get(), "sample", "noise", {sample, {st.t}, timeIds},
++                                              {{1, 9, lh, lw}, {1}, {1, 6}}, {"sample", "timestep", "time_ids"}, nullptr);
++        const float sa = std::sqrt(st.alpha), sb = std::sqrt(1.0f - st.alpha);
++        const float spa = std::sqrt(st.alphaPrev), spb = std::sqrt(1.0f - st.alphaPrev);
++        for (size_t i = 0; i < lat.size(); i++) {
++            const float x0 = (lat[i] - sb * eps[i]) / sa;
++            const float den = st.cOut * x0 + st.cSkip * lat[i];
++            lat[i] = st.noise ? spa * den + spb * draw() : den;
++        }
++    }
++    for (float &v : lat) v /= s_roremScaling;
++    std::vector<float> decoded = runOne(s_decoder.get(), "latents", "image", {lat}, {{1, 4, lh, lw}}, {"latents"}, nullptr);
++    if (decoded.size() != 3 * n) return false;
++    output.resize(3 * n);
++    for (size_t i = 0; i < 3 * n; i++) output[i] = std::max(0.0f, std::min(255.0f, (decoded[i] + 1.0f) * 127.5f));
++    if (dump) {
++        auto save = [dump] (const char *name, const std::vector<float> &v) {
++            std::ofstream o(std::string(dump) + "/" + name, std::ios::binary);
++            o.write(reinterpret_cast<const char *>(v.data()), std::streamsize(v.size() * sizeof(float)));
++        };
++        save("image.f32", image); save("mask.f32", mask); save("noise.f32", noises); save("out.f32", decoded);
++        const std::vector<float> dims = {float(mw), float(mh), float(lw), float(lh)};
++        save("dims.f32", dims);
++    }
++    return true;
++}
++
+ Ort::Session *session()
+ {
+     if (s_session) return s_session.get();
+@@ -267,6 +449,30 @@ std::string modelPath()
+     return s_modelPath;
+ }
+ 
++void setRoremDir(const std::string &dir)
++{
++    std::lock_guard<std::mutex> lock(s_mutex);
++#ifdef HAVE_ONNXRUNTIME
++    if (dir != s_roremDir) {
++        s_roremDir = dir;
++        s_unet.reset(); s_encoder.reset(); s_decoder.reset();
++        s_roremFailed = false;
++    }
++#else
++    (void)dir;
++#endif
++}
++
++bool roremAvailable()
++{
++#ifdef HAVE_ONNXRUNTIME
++    std::lock_guard<std::mutex> lock(s_mutex);
++    return !s_roremFailed && roremFiles(s_roremDir) && !getenv("KRITA_PS_NO_ROREM");
++#else
++    return false;
++#endif
++}
++
+ void setMaxSize(int cpu, int gpu)
+ {
+     std::lock_guard<std::mutex> lock(s_mutex);
+@@ -278,6 +484,7 @@ bool available()
+ {
+ #ifdef HAVE_ONNXRUNTIME
+     std::lock_guard<std::mutex> lock(s_mutex);
++    if (!s_roremFailed && roremFiles(s_roremDir) && loadApi()) return true;
+     if (s_failed || s_modelPath.empty()) return false;
+     std::ifstream f(s_modelPath, std::ios::binary);
+     return bool(f) && loadApi();
+@@ -310,13 +517,16 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+     }
+     if (x1 < 0) return true;
+ 
+-    bool anySize = false, gpu = false;
++    bool anySize = false, gpu = false, rorem = false;
+     int maxSide = 512;
+     {
+         std::lock_guard<std::mutex> lock(s_mutex);
+-        if (!session()) return false;
+-        anySize = s_anySize; gpu = s_gpu;
+-        maxSide = anySize ? (gpu ? s_maxGpu : s_maxCpu) : 512;
++        rorem = roremLoad();
++        if (!rorem) {
++            if (!session()) return false;
++            anySize = s_anySize; gpu = s_gpu;
++            maxSide = anySize ? (gpu ? s_maxGpu : s_maxCpu) : 512;
++        }
+     }
+ 
+     // the area the network sees: the hole and as much around it again
+@@ -329,7 +539,15 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+     // the network's size: the area itself (rounded to 16) when it fits,
+     // else reduced; a fixed-size network: 512 x 512
+     int mw = 512, mh = 512;
+-    if (anySize) {
++    if (rorem) {
++        // RORem: about a megapixel (its training: 512 and 1024 px), sides
++        // multiples of 64; a small area is enlarged (up to twice)
++        double s = std::sqrt(double(cw) * ch / (1024.0 * 1024.0));
++        s = std::max(s, 0.5);
++        mw = std::max(256, int(std::lround(cw / s / 64.0)) * 64);
++        mh = std::max(256, int(std::lround(ch / s / 64.0)) * 64);
++        if (getenv("KRITA_PS_ROREM_SIDE")) mw = mh = atoi(getenv("KRITA_PS_ROREM_SIDE"));     // (tests)
++    } else if (anySize) {
+         // at least 512: the network was trained at 256-512 and makes up
+         // things (keeps the removed colours) on small images
+         const double longSide = std::max(cw, ch);
+@@ -348,7 +566,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+     }
+     const float sx = float(cw) / mw, sy = float(ch) / mh;
+     if (scaleOut) *scaleOut = std::max(sx, sy);
+-    if (getenv("KRITA_PS_AI_DEBUG")) fprintf(stderr, "ai: any=%d gpu=%d crop %dx%d -> %dx%d\n", int(anySize), int(gpu), cw, ch, mw, mh);
++    if (getenv("KRITA_PS_AI_DEBUG")) fprintf(stderr, "ai: rorem=%d any=%d gpu=%d crop %dx%d -> %dx%d\n", int(rorem), int(anySize), int(gpu), cw, ch, mw, mh);
+ 
+     const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
+     // the network knows no transparency
+@@ -404,7 +622,17 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+     }
+ 
+     std::vector<float> output;
+-    {
++    if (rorem) {
++        std::lock_guard<std::mutex> lock(s_mutex);
++        try {
++            if (!roremLoad() || !roremRun(image, mask, mw, mh, output)) return false;
++        } catch (const std::exception &e) {
++            fprintf(stderr, "Krita PS: RORem failed: %s\n", e.what());
++            return false;
++        } catch (...) {
++            return false;
++        }
++    } else {
+         std::lock_guard<std::mutex> lock(s_mutex);
+         Ort::Session *s = session();
+         if (!s) return false;
+diff --git a/libs/image/KisPsAiInpaint.h b/libs/image/KisPsAiInpaint.h
+index b83986f..f058ecb 100644
+--- a/libs/image/KisPsAiInpaint.h
++++ b/libs/image/KisPsAiInpaint.h
+@@ -23,6 +23,15 @@ namespace KisPsAiInpaint {
+ KRITAIMAGE_EXPORT void setModelPath(const std::string &path);
+ KRITAIMAGE_EXPORT std::string modelPath();
+ 
++/**
++ * ps_tools patch (0036): the folder of RORem (rorem.json, rorem_unet.onnx
++ * + .data, rorem_vae_encoder.onnx, rorem_vae_decoder.onnx - downloaded by
++ * Krita PS the first time it starts): object removal by diffusion (SDXL,
++ * 4 steps) on the graphics card; LaMa where it can't run
++ */
++KRITAIMAGE_EXPORT void setRoremDir(const std::string &dir);
++KRITAIMAGE_EXPORT bool roremAvailable();
++
+ /// built with ONNX Runtime and the model file is there
+ KRITAIMAGE_EXPORT bool available();
+ 
+diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
+index 2687b56..9532b2b 100644
+--- a/libs/ui/KisPsContentAwareFillJob.cpp
++++ b/libs/ui/KisPsContentAwareFillJob.cpp
+@@ -26,6 +26,7 @@
+ #include <KConfigGroup>
+ #include <KSharedConfig>
+ #include <QFileInfo>
++#include <QStandardPaths>
+ #include "kis_image.h"
+ #include "kis_node.h"
+ #include "kis_paint_device.h"
+@@ -101,6 +102,21 @@ bool aiAvailable()
+             }
+         }
+     }
++    // ps_tools patch (0036): RORem, where Krita PS downloaded it (the
++    // installation's share/krita/ps_models/rorem, else the user's data)
++    {
++        QStringList dirs;
++        if (qEnvironmentVariableIsSet("KRITA_PS_ROREM_DIR")) dirs << qEnvironmentVariable("KRITA_PS_ROREM_DIR");
++        dirs << KoResourcePaths::getApplicationRoot() + "/share/krita/ps_models/rorem"
++             << QCoreApplication::applicationDirPath() + "/../share/krita/ps_models/rorem"
++             << QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/ps_models/rorem";
++        Q_FOREACH (const QString &d, dirs) {
++            if (QFileInfo(d + "/rorem.json").isFile() && QFileInfo(d + "/rorem_unet.onnx.data").isFile()) {
++                KisPsAiInpaint::setRoremDir(QFileInfo(d).absoluteFilePath().toUtf8().toStdString());
++                break;
++            }
++        }
++    }
+     const KConfigGroup cfg = KSharedConfig::openConfig()->group("KritaPS");
+     KisPsAiInpaint::setMaxSize(cfg.readEntry("contentAwareFillAiMaxCpu", 1024),
+                                cfg.readEntry("contentAwareFillAiMaxGpu", 2048));
+@@ -215,7 +231,9 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+     options.useAi = aiEnabled() && aiAvailable();
+ 
+     s_busy = true;
+-    if (view) view->showFloatingMessage(options.useAi ? i18n("Content-Aware Fill (AI)…") : i18n("Content-Aware Fill…"),
++    if (view) view->showFloatingMessage(options.useAi ? (KisPsAiInpaint::roremAvailable() ? i18n("Content-Aware Fill (AI: RORem)…")
++                                                                                          : i18n("Content-Aware Fill (AI)…"))
++                                                     : i18n("Content-Aware Fill…"),
+                                         QIcon(), 2000);
+     QApplication::setOverrideCursor(Qt::BusyCursor);
+ 

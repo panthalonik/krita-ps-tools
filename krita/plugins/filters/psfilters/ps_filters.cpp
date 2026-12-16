@@ -132,7 +132,10 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///  24 = the AI fill's detail from patches found coarse to fine (sharp
 ///       texture on big areas: carpet, grass), guided by the network's
 ///       edges (0035)
-static const int PS_TOOLS_ENGINE_LEVEL = 24;
+///  25 = RORem (object removal by diffusion: SDXL-inpainting + LCM, 4 steps)
+///       on the graphics card for Content-Aware Fill / Remove, downloaded the
+///       first time Krita starts (plugin: ai_models.py); LaMa otherwise (0036)
+static const int PS_TOOLS_ENGINE_LEVEL = 25;
 
 namespace {
 void watchCameraRawGpuSetting();

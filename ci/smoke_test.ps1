@@ -5,6 +5,8 @@
 $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent $PSScriptRoot
 $KB   = if ($env:KB) { $env:KB } else { 'C:\kb' }
+# the AI model's download window (plugin/ps_tools/ai_models.py) must not wait for a click here
+$env:KRITA_PS_NO_MODEL_DOWNLOAD = '1'
 $out  = Join-Path $KB 'out\smoke'
 New-Item -ItemType Directory -Force $out | Out-Null
 
