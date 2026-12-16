@@ -1,8 +1,15 @@
 diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
-index 56f9b68..23ff107 100644
+index 56f9b68..5b8e6db 100644
 --- a/libs/image/KisPsAiInpaint.cpp
 +++ b/libs/image/KisPsAiInpaint.cpp
-@@ -17,6 +17,12 @@
+@@ -11,12 +11,19 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <random>
  #include <thread>
  #include <vector>
  
@@ -15,7 +22,7 @@ index 56f9b68..23ff107 100644
  #ifdef HAVE_ONNXRUNTIME
  // the library is loaded when first needed (no link-time dependency: Krita
  // starts without it, and a MinGW build can use the official MSVC DLL - only
-@@ -113,22 +119,198 @@ bool appendGpu(Ort::SessionOptions &options)
+@@ -113,22 +120,216 @@ bool appendGpu(Ort::SessionOptions &options)
  #endif
  }
  
@@ -53,8 +60,13 @@ index 56f9b68..23ff107 100644
 +std::string s_roremDir;
 +bool s_roremFailed = false;
 +SessionHolder s_unet, s_encoder, s_decoder;
-+struct RoremStep { float t, alpha, alphaPrev, cSkip, cOut; bool noise; };
-+std::vector<RoremStep> s_roremSteps;
++// a schedule (any scheduler, exported as numbers): latents = p * image + q * noise;
++// per step: eps = unet(latents * s, t); latents = a * latents + b * eps + c * noise
++struct RoremStep { float t, s, a, b, c; };
++struct RoremSchedule { float p = 1.0f, q = 1.0f; std::vector<RoremStep> steps; };
++std::map<int, RoremSchedule> s_roremSchedules;
++int s_roremDefaultSteps = 20;
++int s_roremWantedSteps = 0;     // 0: the manifest's default
 +float s_roremScaling = 0.13025f;
 +
 +bool roremFiles(const std::string &dir)
@@ -80,14 +92,23 @@ index 56f9b68..23ff107 100644
 +        if (!f.open(QIODevice::ReadOnly)) { s_roremFailed = true; return false; }
 +        const QJsonObject manifest = QJsonDocument::fromJson(f.readAll()).object();
 +        s_roremScaling = float(manifest.value("scaling_factor").toDouble(0.13025));
-+        s_roremSteps.clear();
-+        Q_FOREACH (const QJsonValue &v, manifest.value("steps").toArray()) {
-+            const QJsonObject o = v.toObject();
-+            s_roremSteps.push_back({float(o.value("t").toDouble()), float(o.value("alpha").toDouble()),
-+                                    float(o.value("alpha_prev").toDouble()), float(o.value("c_skip").toDouble()),
-+                                    float(o.value("c_out").toDouble()), o.value("noise").toBool()});
++        s_roremDefaultSteps = manifest.value("default_steps").toInt(20);
++        s_roremSchedules.clear();
++        const QJsonObject schedules = manifest.value("schedules").toObject();
++        for (auto it = schedules.begin(); it != schedules.end(); ++it) {
++            const QJsonObject o = it.value().toObject();
++            RoremSchedule sc;
++            sc.p = float(o.value("init").toObject().value("p").toDouble());
++            sc.q = float(o.value("init").toObject().value("q").toDouble());
++            Q_FOREACH (const QJsonValue &v, o.value("step").toArray()) {
++                const QJsonObject st = v.toObject();
++                sc.steps.push_back({float(st.value("t").toDouble()), float(st.value("s").toDouble()),
++                                    float(st.value("a").toDouble()), float(st.value("b").toDouble()),
++                                    float(st.value("c").toDouble())});
++            }
++            if (!sc.steps.empty()) s_roremSchedules[it.key().toInt()] = sc;
 +        }
-+        if (s_roremSteps.empty()) { s_roremFailed = true; return false; }
++        if (s_roremSchedules.empty()) { s_roremFailed = true; return false; }
 +        if (!s_env) s_env = new Ort::Env(ORT_LOGGING_LEVEL_ERROR, "KritaPS");
 +        const bool cpu = getenv("KRITA_PS_ROREM_CPU") != nullptr;
 +        s_unet = createSessionFor(s_roremDir + "/rorem_unet.onnx", !cpu);
@@ -174,28 +195,32 @@ index 56f9b68..23ff107 100644
 +    for (int y = 0; y < lh; y++) for (int xx = 0; xx < lw; xx++) {
 +        mlat[size_t(y) * lw + xx] = mask[size_t(y * mh / lh) * mw + size_t(xx * mw / lw)] >= 0.5f ? 1.0f : 0.0f;
 +    }
++    // the schedule of the wanted number of steps (the nearest there is)
++    const int wanted = s_roremWantedSteps > 0 ? s_roremWantedSteps : s_roremDefaultSteps;
++    const RoremSchedule *sched = nullptr;
++    int best = 1 << 30;
++    for (const auto &kv : s_roremSchedules) {
++        if (std::abs(kv.first - wanted) < best) { best = std::abs(kv.first - wanted); sched = &kv.second; }
++    }
++    if (!sched) return false;
 +    std::mt19937 rng(20250101u);
 +    std::normal_distribution<float> normal(0.0f, 1.0f);
 +    const char *dump = getenv("KRITA_PS_ROREM_DUMP");     // (tests: the inputs, noise, output)
 +    std::vector<float> noises;
 +    auto draw = [&] () { const float v = normal(rng); if (dump) noises.push_back(v); return v; };
-+    const float a0 = s_roremSteps[0].alpha;
 +    std::vector<float> lat(4 * ln);
-+    for (size_t i = 0; i < lat.size(); i++) lat[i] = std::sqrt(a0) * imageLat[i] + std::sqrt(1.0f - a0) * draw();
++    for (size_t i = 0; i < lat.size(); i++) lat[i] = sched->p * imageLat[i] + sched->q * draw();
 +    const std::vector<float> timeIds = {float(mh), float(mw), 0.0f, 0.0f, float(mh), float(mw)};
 +    std::vector<float> sample(9 * ln);
-+    for (const RoremStep &st : s_roremSteps) {
-+        std::copy(lat.begin(), lat.end(), sample.begin());
++    for (const RoremStep &st : sched->steps) {
++        for (size_t i = 0; i < lat.size(); i++) sample[i] = lat[i] * st.s;
 +        std::copy(mlat.begin(), mlat.end(), sample.begin() + 4 * ln);
 +        std::copy(maskedLat.begin(), maskedLat.end(), sample.begin() + 5 * ln);
 +        const std::vector<float> eps = runOne(s_unet.get(), "sample", "noise", {sample, {st.t}, timeIds},
 +                                              {{1, 9, lh, lw}, {1}, {1, 6}}, {"sample", "timestep", "time_ids"}, nullptr);
-+        const float sa = std::sqrt(st.alpha), sb = std::sqrt(1.0f - st.alpha);
-+        const float spa = std::sqrt(st.alphaPrev), spb = std::sqrt(1.0f - st.alphaPrev);
 +        for (size_t i = 0; i < lat.size(); i++) {
-+            const float x0 = (lat[i] - sb * eps[i]) / sa;
-+            const float den = st.cOut * x0 + st.cSkip * lat[i];
-+            lat[i] = st.noise ? spa * den + spb * draw() : den;
++            lat[i] = st.a * lat[i] + st.b * eps[i];
++            if (st.c != 0.0f) lat[i] += st.c * draw();
 +        }
 +    }
 +    for (float &v : lat) v /= s_roremScaling;
@@ -218,7 +243,7 @@ index 56f9b68..23ff107 100644
  Ort::Session *session()
  {
      if (s_session) return s_session.get();
-@@ -267,6 +449,30 @@ std::string modelPath()
+@@ -267,6 +468,40 @@ std::string modelPath()
      return s_modelPath;
  }
  
@@ -236,6 +261,16 @@ index 56f9b68..23ff107 100644
 +#endif
 +}
 +
++void setRoremSteps(int steps)
++{
++    std::lock_guard<std::mutex> lock(s_mutex);
++#ifdef HAVE_ONNXRUNTIME
++    s_roremWantedSteps = steps;
++#else
++    (void)steps;
++#endif
++}
++
 +bool roremAvailable()
 +{
 +#ifdef HAVE_ONNXRUNTIME
@@ -249,7 +284,7 @@ index 56f9b68..23ff107 100644
  void setMaxSize(int cpu, int gpu)
  {
      std::lock_guard<std::mutex> lock(s_mutex);
-@@ -278,6 +484,7 @@ bool available()
+@@ -278,6 +513,7 @@ bool available()
  {
  #ifdef HAVE_ONNXRUNTIME
      std::lock_guard<std::mutex> lock(s_mutex);
@@ -257,7 +292,7 @@ index 56f9b68..23ff107 100644
      if (s_failed || s_modelPath.empty()) return false;
      std::ifstream f(s_modelPath, std::ios::binary);
      return bool(f) && loadApi();
-@@ -310,13 +517,16 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -310,13 +546,16 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
      if (x1 < 0) return true;
  
@@ -278,7 +313,7 @@ index 56f9b68..23ff107 100644
      }
  
      // the area the network sees: the hole and as much around it again
-@@ -329,7 +539,15 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -329,7 +568,15 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      // the network's size: the area itself (rounded to 16) when it fits,
      // else reduced; a fixed-size network: 512 x 512
      int mw = 512, mh = 512;
@@ -295,7 +330,7 @@ index 56f9b68..23ff107 100644
          // at least 512: the network was trained at 256-512 and makes up
          // things (keeps the removed colours) on small images
          const double longSide = std::max(cw, ch);
-@@ -348,7 +566,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -348,7 +595,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
      const float sx = float(cw) / mw, sy = float(ch) / mh;
      if (scaleOut) *scaleOut = std::max(sx, sy);
@@ -304,7 +339,7 @@ index 56f9b68..23ff107 100644
  
      const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
      // the network knows no transparency
-@@ -404,7 +622,24 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -404,7 +651,24 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
  
      std::vector<float> output;
@@ -331,10 +366,10 @@ index 56f9b68..23ff107 100644
          Ort::Session *s = session();
          if (!s) return false;
 diff --git a/libs/image/KisPsAiInpaint.h b/libs/image/KisPsAiInpaint.h
-index b83986f..f058ecb 100644
+index b83986f..0f53f57 100644
 --- a/libs/image/KisPsAiInpaint.h
 +++ b/libs/image/KisPsAiInpaint.h
-@@ -23,6 +23,15 @@ namespace KisPsAiInpaint {
+@@ -23,6 +23,17 @@ namespace KisPsAiInpaint {
  KRITAIMAGE_EXPORT void setModelPath(const std::string &path);
  KRITAIMAGE_EXPORT std::string modelPath();
  
@@ -346,12 +381,14 @@ index b83986f..f058ecb 100644
 + */
 +KRITAIMAGE_EXPORT void setRoremDir(const std::string &dir);
 +KRITAIMAGE_EXPORT bool roremAvailable();
++/// the diffusion's steps (the schedules of rorem.json: 12, 20, 30; 0: its default)
++KRITAIMAGE_EXPORT void setRoremSteps(int steps);
 +
  /// built with ONNX Runtime and the model file is there
  KRITAIMAGE_EXPORT bool available();
  
 diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
-index 2687b56..9532b2b 100644
+index 2687b56..0c246a8 100644
 --- a/libs/ui/KisPsContentAwareFillJob.cpp
 +++ b/libs/ui/KisPsContentAwareFillJob.cpp
 @@ -26,6 +26,7 @@
@@ -362,7 +399,7 @@ index 2687b56..9532b2b 100644
  #include "kis_image.h"
  #include "kis_node.h"
  #include "kis_paint_device.h"
-@@ -101,6 +102,21 @@ bool aiAvailable()
+@@ -101,7 +102,23 @@ bool aiAvailable()
              }
          }
      }
@@ -382,9 +419,11 @@ index 2687b56..9532b2b 100644
 +        }
 +    }
      const KConfigGroup cfg = KSharedConfig::openConfig()->group("KritaPS");
++    KisPsAiInpaint::setRoremSteps(cfg.readEntry("contentAwareFillAiSteps", 0));
      KisPsAiInpaint::setMaxSize(cfg.readEntry("contentAwareFillAiMaxCpu", 1024),
                                 cfg.readEntry("contentAwareFillAiMaxGpu", 2048));
-@@ -215,7 +231,9 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+     return KisPsAiInpaint::available();
+@@ -215,7 +232,9 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
      options.useAi = aiEnabled() && aiAvailable();
  
      s_busy = true;

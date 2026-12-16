@@ -20,9 +20,11 @@ version adds an LCM LoRA. Exported here:
       the files
 
 The pipeline Krita runs (KisPsAiInpaint.cpp) is the one of diffusers'
-StableDiffusionXLInpaintPipeline with the LCMScheduler, 4 steps, strength
+StableDiffusionXLInpaintPipeline with its Euler scheduler (or LCM), strength
 0.99, guidance 1, latents from the VAE's mean; reimplemented in numpy here
-(reference_pipeline) and checked against diffusers on the same noise.
+(reference_pipeline) and checked against diffusers on the same noise. The
+schedules (12, 20, 30 steps) go into rorem.json as numbers of one form for
+any scheduler (see schedule()).
 
 --tiny builds random small models (no downloads) to test this script.
 """
@@ -40,7 +42,6 @@ import torch
 
 PROMPT = ("4K, high quality, masterpiece, Highly detailed, Sharp focus, Professional, "
           "photorealistic, realistic")
-STEPS = 4
 STRENGTH = 0.99
 
 
@@ -90,7 +91,8 @@ def real_pipeline(args):
                            UNet2DConditionModel)
     from diffusers import StableDiffusionXLPipeline
     log("text encoders from", args.base)
-    tp = StableDiffusionXLPipeline.from_pretrained(args.base, unet=None, vae=None,
+    vae = AutoencoderKL.from_pretrained(args.base, subfolder="vae", torch_dtype=torch.float32)
+    tp = StableDiffusionXLPipeline.from_pretrained(args.base, unet=None, vae=vae,
                                                    torch_dtype=torch.float32)
     prompt_embeds, _, pooled, _ = tp.encode_prompt(
         PROMPT, device="cpu", num_images_per_prompt=1, do_classifier_free_guidance=False)
@@ -99,11 +101,11 @@ def real_pipeline(args):
     gc.collect()
     unet = UNet2DConditionModel.from_pretrained(args.unet, torch_dtype=torch.float32)
     log("RORem UNet", args.unet, sum(p.numel() for p in unet.parameters()) / 1e9, "G params")
-    vae = AutoencoderKL.from_pretrained(args.base, subfolder="vae", torch_dtype=torch.float32)
     pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
         args.base, unet=unet, vae=vae, text_encoder=None, text_encoder_2=None,
         tokenizer=None, tokenizer_2=None, torch_dtype=torch.float32)
-    pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
+    if args.scheduler == "lcm":
+        pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
     if args.lora:
         log("LCM LoRA", args.lora)
         pipe.load_lora_weights(args.lora)
@@ -115,28 +117,46 @@ def real_pipeline(args):
 
 # -------------------------------------------------------- the pipeline
 
-def schedule(pipe):
-    """The steps of diffusers' pipeline (LCM, 4 steps, strength 0.99) as numbers"""
-    s = pipe.scheduler
-    s.set_timesteps(STEPS)
-    init = min(int(STEPS * STRENGTH), STEPS)
-    t_start = max(STEPS - init, 0)
-    ts = [int(t) for t in s.timesteps[t_start:]]
-    all_ts = [int(t) for t in s.timesteps]
-    ac = s.alphas_cumprod
-    steps = []
-    for k, t in enumerate(ts):
-        idx = t_start + k
-        prev = all_ts[idx + 1] if idx + 1 < len(all_ts) else t
-        a_t = float(ac[t])
-        a_prev = float(ac[prev]) if prev >= 0 else float(s.final_alpha_cumprod)
-        c_skip, c_out = s.get_scalings_for_boundary_condition_discrete(t)
-        steps.append(dict(t=t, alpha=a_t, alpha_prev=a_prev, c_skip=float(c_skip),
-                          c_out=float(c_out), noise=idx != STEPS - 1))
-    return steps
+def schedule(pipe, steps_n):
+    """diffusers' inpainting pipeline (strength 0.99) with the pipeline's
+    scheduler as numbers, in one form for every scheduler:
+      latents = p * image_latents + q * noise
+      per step:  eps = unet(latents * s, t);  latents = a * latents + b * eps + c * noise"""
+    import diffusers
+    sch = pipe.scheduler
+    sch.set_timesteps(steps_n)
+    init = min(int(steps_n * STRENGTH), steps_n)
+    t_start = max(steps_n - init, 0)
+    all_ts = [float(t) for t in sch.timesteps]
+    out = []
+    if isinstance(sch, diffusers.LCMScheduler):
+        ac = sch.alphas_cumprod
+        t0 = int(all_ts[t_start])
+        first = dict(p=math.sqrt(float(ac[t0])), q=math.sqrt(1 - float(ac[t0])))
+        for k in range(t_start, len(all_ts)):
+            t = int(all_ts[k])
+            prev = int(all_ts[k + 1]) if k + 1 < len(all_ts) else t
+            a_t = float(ac[t])
+            a_prev = float(ac[prev]) if prev >= 0 else float(sch.final_alpha_cumprod)
+            c_skip, c_out = sch.get_scalings_for_boundary_condition_discrete(t)
+            c_skip, c_out = float(c_skip), float(c_out)
+            noisy = k != steps_n - 1
+            g = math.sqrt(a_prev) if noisy else 1.0
+            out.append(dict(t=float(t), s=1.0, a=g * (c_out / math.sqrt(a_t) + c_skip),
+                            b=-g * c_out * math.sqrt(1 - a_t) / math.sqrt(a_t),
+                            c=math.sqrt(1 - a_prev) if noisy else 0.0))
+    elif isinstance(sch, diffusers.EulerDiscreteScheduler):
+        sig = [float(v) for v in sch.sigmas]
+        first = dict(p=1.0, q=sig[t_start])
+        for k in range(t_start, len(all_ts)):
+            out.append(dict(t=all_ts[k], s=1.0 / math.sqrt(sig[k] ** 2 + 1.0), a=1.0,
+                            b=sig[k + 1] - sig[k], c=0.0))
+    else:
+        raise SystemExit("scheduler %s: not supported" % type(sch).__name__)
+    return dict(steps=steps_n, init=first, step=out)
 
 
-def reference_pipeline(unet_fn, enc_fn, dec_fn, steps, scaling, image, mask, noises, f=8):
+def reference_pipeline(unet_fn, enc_fn, dec_fn, sched, scaling, image, mask, noises, f=8):
     """What Krita does, in numpy. image: float32 [H, W, 3] in 0..1, mask:
     [H, W] 0/1, noises: the initial noise and one per noisy step."""
     H, W = mask.shape
@@ -150,22 +170,16 @@ def reference_pipeline(unet_fn, enc_fn, dec_fn, steps, scaling, image, mask, noi
     ys = (np.arange(h) * H // h)
     xs = (np.arange(w) * W // w)
     mlat = m[ys][:, xs][None, None].astype(np.float32)
-    a0 = steps[0]["alpha"]
-    lat = math.sqrt(a0) * image_latents + math.sqrt(1 - a0) * noises[0]
+    lat = sched["init"]["p"] * image_latents + sched["init"]["q"] * noises[0]
     ni = 1
     time_ids = np.array([[H, W, 0, 0, H, W]], np.float32)
-    for st in steps:
-        inp = np.concatenate([lat, mlat, masked_latents], axis=1)
+    for st in sched["step"]:
+        inp = np.concatenate([lat * st["s"], mlat, masked_latents], axis=1)
         eps = unet_fn(inp, np.array([st["t"]], np.float32), time_ids)
-        a = st["alpha"]
-        x0 = (lat - math.sqrt(1 - a) * eps) / math.sqrt(a)
-        den = st["c_out"] * x0 + st["c_skip"] * lat
-        if st["noise"]:
-            ap = st["alpha_prev"]
-            lat = math.sqrt(ap) * den + math.sqrt(1 - ap) * noises[ni]
+        lat = st["a"] * lat + st["b"] * eps
+        if st["c"]:
+            lat = lat + st["c"] * noises[ni]
             ni += 1
-        else:
-            lat = den
     out = dec_fn(lat / scaling)
     return np.clip((out[0].transpose(1, 2, 0) + 1.0) / 2.0, 0.0, 1.0)
 
@@ -249,18 +263,25 @@ def main():
     ap.add_argument("--res", type=int, default=512)
     ap.add_argument("--split", type=int, default=1900 * 1024 * 1024)
     ap.add_argument("--skip-reference", action="store_true")
+    ap.add_argument("--scheduler", choices=["euler", "lcm"], default="euler")
+    ap.add_argument("--schedules", default="12,20,30", help="step counts offered in Krita")
+    ap.add_argument("--default-steps", type=int, default=20)
+    ap.add_argument("--check-steps", type=int, default=8, help="steps of the check against diffusers")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     torch.set_grad_enabled(False)
 
     if args.tiny:
         pipe = tiny_pipeline()
+        if args.scheduler == "euler":
+            from diffusers import EulerDiscreteScheduler
+            pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)
         prompt_embeds = torch.randn(1, 77, 64)
         pooled = torch.randn(1, 32)
     else:
         pipe, prompt_embeds, pooled = real_pipeline(args)
-    steps = schedule(pipe)
-    log("schedule", json.dumps(steps))
+    check = schedule(pipe, args.check_steps)
+    log("schedule (check)", json.dumps(check))
     scaling = float(pipe.vae.config.scaling_factor)
 
     log("prompt embeds", tuple(prompt_embeds.shape), tuple(pooled.shape))
@@ -300,7 +321,7 @@ def main():
         out = pipe(prompt_embeds=prompt_embeds, pooled_prompt_embeds=pooled,
                    image=Image.fromarray((image * 255).round().astype(np.uint8)),
                    mask_image=Image.fromarray((mask * 255).astype(np.uint8)),
-                   height=res, width=res, guidance_scale=1.0, num_inference_steps=STEPS,
+                   height=res, width=res, guidance_scale=1.0, num_inference_steps=args.check_steps,
                    strength=STRENGTH, generator=g, output_type="np").images[0]
         log("diffusers", time.time() - t0, "s; noises", len(noises))
         img8 = (image * 255).round() / 255.0
@@ -311,7 +332,7 @@ def main():
                         return_dict=False)[0].numpy()
         ours = reference_pipeline(unet_fn, lambda x: vae.encode(torch.from_numpy(x).float()).latent_dist.mean.numpy(),
                                   lambda z: vae.decode(torch.from_numpy(z).float(), return_dict=False)[0].numpy(),
-                                  steps, scaling, img8, mask, noises, pipe.vae_scale_factor)
+                                  check, scaling, img8, mask, noises, pipe.vae_scale_factor)
         diff = np.abs(ours - out).max()
         log("numpy pipeline vs diffusers: max diff", diff)
         if diff > 0.02:
@@ -336,15 +357,15 @@ def main():
     unet = unet.to(dtype)
     vae16 = vae16.to(dtype)
     wrap = UnetForOnnx(unet, prompt_embeds.to(dtype), pooled.to(dtype)).eval()
+    wrap_check = wrap
     lh = res // pipe.vae_scale_factor
     s = torch.randn(1, 9, lh, lh, dtype=dtype)
-    t = torch.tensor([steps[0]["t"]], dtype=dtype)
+    t = torch.tensor([check["step"][0]["t"]], dtype=dtype)
     ids = torch.tensor([[res, res, 0, 0, res, res]], dtype=dtype)
     unet_path = os.path.join(args.out, "rorem_unet.onnx")
     export(wrap, (s, t, ids), ["sample", "timestep", "time_ids"], ["noise"],
            {"sample": {2: "h", 3: "w"}, "noise": {2: "h", 3: "w"}}, unet_path,
            external=not args.tiny or bool(os.environ.get("TINY_EXTERNAL")))
-    del wrap
     enc_path = os.path.join(args.out, "rorem_vae_encoder.onnx")
     dec_path = os.path.join(args.out, "rorem_vae_decoder.onnx")
     export(Encoder(vae16), (torch.randn(1, 3, res, res, dtype=dtype),), ["image"], ["latent"],
@@ -362,15 +383,26 @@ def main():
         np_dtype = np.float16 if half else np.float32
         if args.skip_reference:
             rng = np.random.default_rng(5)
-            noises = [rng.standard_normal((1, 4, lh, lh)).astype(np.float32) for _ in range(len(steps) + 1)]
+            noises = [rng.standard_normal((1, 4, lh, lh)).astype(np.float32) for _ in range(len(check["step"]) + 1)]
         t0 = time.time()
         onnx_out = reference_pipeline(
             lambda a, b, c: su.run(None, {"sample": a.astype(np_dtype), "timestep": b.astype(np_dtype),
                                           "time_ids": c.astype(np_dtype)})[0].astype(np.float32),
             lambda x: se.run(None, {"image": x.astype(np_dtype)})[0].astype(np.float32),
             lambda z: sd.run(None, {"latents": z.astype(np_dtype)})[0].astype(np.float32),
-            steps, scaling, image, mask, noises, pipe.vae_scale_factor)
+            check, scaling, image, mask, noises, pipe.vae_scale_factor)
         log("ONNX pipeline", time.time() - t0, "s")
+        # another size, not square: the shapes are free (UNet: ONNX vs torch)
+        f = pipe.vae_scale_factor
+        hh, ww = lh + 8, max(8, lh - 16)
+        smp = torch.randn(1, 9, hh, ww, dtype=dtype)
+        tt = torch.tensor([check["step"][0]["t"]], dtype=dtype)
+        ii = torch.tensor([[hh * f, ww * f, 0, 0, hh * f, ww * f]], dtype=dtype)
+        ref = wrap_check(smp, tt, ii).float().numpy()
+        got = su.run(None, {"sample": smp.numpy(), "timestep": tt.numpy(), "time_ids": ii.numpy()})[0].astype(np.float32)
+        log("UNet %dx%d latents: ONNX vs torch max diff %.4f (scale %.3f)" % (hh, ww, np.abs(got - ref).max(), np.abs(ref).max()))
+        if np.abs(got - ref).max() > 0.05 * max(1.0, np.abs(ref).max()):
+            sys.exit("the ONNX UNet does not take other sizes")
         if not args.skip_reference:
             d = np.abs(onnx_out - out)
             log("ONNX (%s) vs diffusers (fp32): mean diff %.4f, max %.4f" % (np_dtype.__name__, d.mean(), d.max()))
@@ -402,9 +434,11 @@ def main():
                     k += 1
             os.remove(p)
         files.append(entry)
-    manifest = dict(model="RORem (SDXL-inpainting, LCM 4 steps)", version=1,
+    schedules = {str(n): schedule(pipe, n) for n in [int(v) for v in args.schedules.split(",")]}
+    manifest = dict(model="RORem-mixed (SDXL-inpainting), %s" % args.scheduler, version=2,
+                    schedules=schedules, default_steps=args.default_steps,
                     license="Apache-2.0 (RORem), CreativeML Open RAIL++-M (SDXL), MIT (sdxl-vae-fp16-fix)",
-                    prompt=PROMPT, scaling_factor=scaling, steps=steps, strength=STRENGTH,
+                    prompt=PROMPT, scaling_factor=scaling, strength=STRENGTH,
                     dtype="float16" if half else "float32", files=files)
     with open(os.path.join(args.out, "rorem.json"), "w") as f:
         json.dump(manifest, f, indent=1)

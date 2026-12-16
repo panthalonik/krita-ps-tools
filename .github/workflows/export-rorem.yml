@@ -1,4 +1,4 @@
-# Krita PS: RORem (object removal, SDXL-inpainting + LCM, Apache-2.0) as
+# Krita PS: RORem-mixed (object removal, SDXL-inpainting, Apache-2.0) as
 # ONNX for Krita's Content-Aware Fill / Remove. Exported once, published as
 # the assets of the release "rorem-onnx-1" (Krita downloads them the first
 # time it starts: plugin/ps_tools/ai_models.py). The UNet's weights (5 GB)
@@ -54,29 +54,31 @@ jobs:
           pip install diffusers==0.31.0 transformers==4.46.3 peft==0.13.2 accelerate==1.1.1 \
             safetensors huggingface_hub onnx==1.17.0 onnxruntime==1.20.1 gdown pillow numpy==1.26.4
 
-      - name: RORem weights (the authors' Google Drive folders)
+      - name: RORem-mixed (the authors' Google Drive; its Hugging Face copy when Drive is over its quota)
         if: steps.have.outputs.skip != '1'
         run: |
           cd /mnt/src
           git clone --depth 1 https://github.com/leeruibin/RORem.git
-          # RORem-mixed (512 and 1024 px) and the 4-step LCM LoRA
           gdown --folder 1G46Rs0-fZvoJ55OLQrC35dbRohFM917z -O mixed || true
-          gdown --folder 1QK8qcqT7SKRzD2AyGtgfwWwlQrUesAc1 -O lcm || true
-          find /mnt/src/mixed /mnt/src/lcm -type f -exec ls -la {} \; || true
+          ls -la mixed || true
+          if ls mixed/diffusion_pytorch_model-0000*-of-*.safetensors >/dev/null 2>&1 && \
+             [ "$(ls mixed/diffusion_pytorch_model-0000*-of-*.safetensors | wc -l)" = "2" ]; then
+            echo "UNET=/mnt/src/mixed" >> $GITHUB_ENV
+          else
+            python -c "from huggingface_hub import snapshot_download as s; print(s('tamnvvn/RORem_mixed', local_dir='/mnt/src/hf_mixed'))"
+            # the same model as the authors' folder: its tensor map
+            if [ -f mixed/diffusion_pytorch_model.safetensors.index.json ]; then
+              python -c "import json,sys; a=json.load(open('mixed/diffusion_pytorch_model.safetensors.index.json')); b=json.load(open('hf_mixed/diffusion_pytorch_model.safetensors.index.json')); assert a['weight_map']==b['weight_map'] and a['metadata']==b['metadata'], 'not RORem-mixed'; print('index matches the authors')"
+              cmp mixed/config.json hf_mixed/config.json && echo "config matches the authors"
+            fi
+            echo "UNET=/mnt/src/hf_mixed" >> $GITHUB_ENV
+          fi
 
       - name: Export
         if: steps.have.outputs.skip != '1'
         run: |
-          UNET=$(dirname "$(find /mnt/src/mixed -name config.json | head -1)")
-          if [ -z "$UNET" ] || [ "$UNET" = "." ]; then
-            echo "RORem-mixed not downloadable: the RORem UNet from Hugging Face"
-            python -c "from huggingface_hub import snapshot_download as s; print(s('LetsThink/RORem', allow_patterns=['unet/*'], local_dir='/mnt/src/hf_rorem'))"
-            UNET=/mnt/src/hf_rorem/unet
-          fi
-          LORA=$(dirname "$(find /mnt/src/lcm -name '*.safetensors' | head -1)")
-          echo "UNet: $UNET  LoRA: $LORA"
-          ls -la "$UNET" "$LORA"
-          python .github/rorem/export_rorem.py --out "$OUT" --unet "$UNET" --lora "$LORA" \
+          echo "UNet: $UNET"
+          python .github/rorem/export_rorem.py --out "$OUT" --unet "$UNET" --scheduler euler \
             --image /mnt/src/RORem/validation_data/1.jpg --mask /mnt/src/RORem/validation_data/mask_1.png --res 512
           ls -la "$OUT"
 
@@ -96,7 +98,7 @@ jobs:
         run: |
           cd "$OUT"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease \
-            --title "AI model: RORem (ONNX) for Krita PS" \
+            --title "AI model: RORem-mixed (ONNX) for Krita PS" \
             --notes "RORem (Li et al. 2025, Apache-2.0; https://github.com/leeruibin/RORem) on SDXL-inpainting (CreativeML Open RAIL++-M) with the sdxl-vae-fp16-fix VAE (MIT), as ONNX (fp16) for the Content-Aware Fill / Remove of Krita PS. Krita downloads these files by itself the first time it starts." \
             --target "${GITHUB_SHA}"
           gh release upload "$TAG" rorem_unet.onnx rorem_unet.onnx.data.part* rorem_vae_encoder.onnx rorem_vae_decoder.onnx --clobber
