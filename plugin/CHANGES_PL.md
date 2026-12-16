@@ -145,6 +145,11 @@ Testy: python verification/test_clipping_native.py (21 testów).
 - Łatka 0014: PNG w skali szarości bez profilu ICC jest w sRGB (tak zakłada PNG, Blender, Photoshop i przeglądarki). Krita dawała 16-bitowym szarym PNG liniowy profil (g10): obraz wyglądał za jasno, a konwersja na RGB zmieniała jego wartości. Teraz dostaje profil szarości sRGB; liniowy tylko gdy plik ma gAMA 1.0 bez znacznika sRGB. Test w zbudowanej Kricie sprawdza profil i niezmienione piksele.
 - Łatka 0015: przy otwieraniu dokumentu Krita przelicza cały obraz na potrzeby ekranu w głównym wątku, kawałek po kawałku — okno stało: 4096×4096 PNG 8-bit ok. 0,6 s, 16-bit szary ok. 2–2,6 s (pomiar w prawdziwym oknie). Kawałki są teraz przeliczane równolegle na wszystkich rdzeniach.
 
+## Wersja en35 — jeden plik (łatka `0029`)
+
+- Wtyczka `ps_tools` jest teraz częścią Krita PS: wydanie to jeden plik `Krita-PS-…zip` (Krita + wtyczka + model AI). Wtyczka jest włączona od razu, bez importu i bez *Python Plugin Manager*.
+- Kopia `ps_tools` zaimportowana kiedyś do `%APPDATA%\krita\pykrita` (np. dla oficjalnej Krity) nie zastępuje w Krita PS wersji dołączonej — Krita PS zawsze używa swojej, zgodnej z silnikiem. Oficjalna Krita dalej korzysta z zaimportowanej.
+
 ## Wersja en34 — Content-Aware Fill z AI, szybsze dodawanie korekcji (łatka `0028`)
 
 Wymaga Krita PS z poziomem silnika 20.

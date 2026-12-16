@@ -1,0 +1,110 @@
+diff --git a/plugins/extensions/pykrita/plugin/PythonPluginManager.cpp b/plugins/extensions/pykrita/plugin/PythonPluginManager.cpp
+index 730c0f2..468c0ee 100644
+--- a/plugins/extensions/pykrita/plugin/PythonPluginManager.cpp
++++ b/plugins/extensions/pykrita/plugin/PythonPluginManager.cpp
+@@ -20,6 +20,30 @@
+ #include <KConfigGroup>
+ 
+ #include <KisUsageLogger.h>
++#include <QDir>
++#include <QSet>
++
++namespace {
++/**
++ * ps_tools patch (0029): the Python plugins shipped with Krita PS (its own
++ * ps_tools) come before copies in the user's folder: an older ps_tools
++ * imported into the shared %APPDATA%\\krita (for the official Krita) must
++ * not replace the one made for this engine.
++ */
++QStringList psInstallationFirst(const QStringList &paths)
++{
++    const QString root = QDir::cleanPath(KoResourcePaths::getApplicationRoot());
++    QStringList ours, others;
++    Q_FOREACH (const QString &p, paths) {
++        if (!root.isEmpty() && QDir::cleanPath(QFileInfo(p).absoluteFilePath()).startsWith(root, Qt::CaseInsensitive)) {
++            ours << p;
++        } else {
++            others << p;
++        }
++    }
++    return ours + others;
++}
++}
+ 
+ #include "config.h"
+ #include "version_checker.h"
+@@ -262,7 +286,8 @@ void PythonPluginManager::scanPlugins()
+ 
+     KConfigGroup pluginSettings(KSharedConfig::openConfig(), "python");
+ 
+-    QStringList desktopFiles = KoResourcePaths::findAllAssets("data", "pykrita/*desktop");
++    QStringList desktopFiles = psInstallationFirst(KoResourcePaths::findAllAssets("data", "pykrita/*desktop"));
++    QSet<QString> seenModules;      // ps_tools patch (0029): one plugin per module
+ 
+     Q_FOREACH(const QString &desktopFile, desktopFiles) {
+ 
+@@ -288,6 +313,11 @@ void PythonPluginManager::scanPlugins()
+                 dbgScript << plugin.name() << "is not usable";
+                 continue;
+             }
++            if (seenModules.contains(plugin.moduleName())) {
++                dbgScript << plugin.name() << "is shipped with Krita: the copy in" << desktopFile << "is not used";
++                continue;
++            }
++            seenModules.insert(plugin.moduleName());
+ 
+             if (!verifyModuleExists(plugin)) {
+                 dbgScript << "Cannot load" << plugin.name() << ": broken"
+@@ -298,7 +328,9 @@ void PythonPluginManager::scanPlugins()
+ 
+             verifyDependenciesSetStatus(plugin);
+ 
+-            plugin.m_enabled = pluginSettings.readEntry(QString("enable_") + plugin.moduleName(), false);
++            // ps_tools patch (0029): Krita PS's own plugin is on unless turned off
++            plugin.m_enabled = pluginSettings.readEntry(QString("enable_") + plugin.moduleName(),
++                                                        plugin.moduleName() == QLatin1String("ps_tools"));
+ 
+             m_plugins.append(plugin);
+         }
+diff --git a/plugins/extensions/pykrita/plugin/utilities.cpp b/plugins/extensions/pykrita/plugin/utilities.cpp
+index 757da57..2112002 100644
+--- a/plugins/extensions/pykrita/plugin/utilities.cpp
++++ b/plugins/extensions/pykrita/plugin/utilities.cpp
+@@ -34,6 +34,28 @@
+ 
+ #include "PykritaModule.h"
+ 
++namespace {
++/**
++ * ps_tools patch (0029): the Python plugins shipped with Krita PS (its own
++ * ps_tools) come before copies in the user's folder: an older ps_tools
++ * imported into the shared %APPDATA%\\krita (for the official Krita) must
++ * not replace the one made for this engine.
++ */
++QStringList psInstallationFirst(const QStringList &paths)
++{
++    const QString root = QDir::cleanPath(KoResourcePaths::getApplicationRoot());
++    QStringList ours, others;
++    Q_FOREACH (const QString &p, paths) {
++        if (!root.isEmpty() && QDir::cleanPath(QFileInfo(p).absoluteFilePath()).startsWith(root, Qt::CaseInsensitive)) {
++            ours << p;
++        } else {
++            others << p;
++        }
++    }
++    return ours + others;
++}
++}
++
+ #define THREADED 1
+ 
+ namespace PyKrita
+@@ -55,7 +77,7 @@ namespace PyKrita
+         // Update PYTHONPATH
+         // 0) custom plugin directories (prefer local dir over systems')
+         // 1) shipped krita module's dir
+-        QStringList pluginDirectories = KoResourcePaths::findDirs("pythonscripts");
++        QStringList pluginDirectories = psInstallationFirst(KoResourcePaths::findDirs("pythonscripts"));
+         dbgScript << "Plugin Directories: " << pluginDirectories;
+         if (!Python::setPath(pluginDirectories)) {
+             initStatus = INIT_CANNOT_SET_PYTHON_PATHS;

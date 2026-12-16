@@ -52,13 +52,14 @@ Color zrobionymi w Krita PS wymagają Krita PS.
    folderze (np. `C:\Krita-PS`).
 3. Uruchom `bin\krita.exe` z rozpakowanego folderu.
 
-Oficjalna Krita zostaje nietknięta. Obie wersje korzystają z tych samych
-ustawień, zasobów i wtyczek Pythona (folder `%APPDATA%\krita`), więc wtyczka
-`ps_tools` zainstalowana w Kricie działa też w Krita PS.
+To jeden plik: wtyczka `ps_tools` i model AI są w środku i działają od
+razu, niczego nie trzeba importować ani włączać.
 
-Nową wersję samej wtyczki (`ps_tools_plugin.zip` z tego samego wydania)
-instaluje się w Kricie przez *Tools → Scripts → Import Python Plugin from
-File* i ponowne uruchomienie.
+Oficjalna Krita zostaje nietknięta. Obie wersje korzystają z tych samych
+ustawień i zasobów (folder `%APPDATA%\krita`). Jeśli kiedyś zaimportowałeś
+`ps_tools` do Krity (dla oficjalnej wersji), Krita PS i tak używa swojej,
+dołączonej kopii. `ps_tools_plugin.zip` (na stronie buildu) jest tylko dla
+oficjalnej Krity: *Tools → Scripts → Import Python Plugin from File*.
 
 ## Co jest w repozytorium
 

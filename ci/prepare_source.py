@@ -5,7 +5,8 @@
      source - new plugins such as plugins/filters/psfilters;
   2. registers new plugin folders in their parent CMakeLists.txt;
   3. applies the engine patches <repo>/krita/patches/*.patch (sorted), with
-     `git apply` - a patch that does not apply stops the build.
+     `git apply` - a patch that does not apply stops the build;
+  4. bundles the Python plugin plugin/ps_tools (installed with Krita).
 
 Usage: prepare_source.py --krita <krita source dir> [--repo <this repo>]
 Safe to run twice (already applied patches / registered folders are skipped)."""
@@ -69,6 +70,31 @@ def patch(dst_root, patch_dir):
         subprocess.run(["git", "apply", "--whitespace=nowarn", p], cwd=dst_root, check=True)
 
 
+def bundle_plugin(repo, dst_root):
+    """ps_tools ships with Krita PS (one download): plugin/ goes to
+    plugins/python/ps_tools and is installed like Krita's own Python plugins
+    (share/krita/pykrita, share/krita/actions)"""
+    src = os.path.join(repo, "plugin")
+    dst = os.path.join(dst_root, "plugins", "python", "ps_tools")
+    if os.path.isdir(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(os.path.join(src, "ps_tools"), dst,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copy2(os.path.join(src, "ps_tools.desktop"), os.path.join(dst, "kritapykrita_ps_tools.desktop"))
+    shutil.copy2(os.path.join(src, "ps_tools.action"), os.path.join(dst, "ps_tools.action"))
+    cml = os.path.join(dst_root, "plugins", "python", "CMakeLists.txt")
+    text = open(cml, encoding="utf-8").read()
+    marker = "# ps_tools (Krita PS)"
+    if marker not in text:
+        with open(cml, "a", encoding="utf-8") as f:
+            f.write("\n%s: shipped with the program\n"
+                    "install_pykrita_plugin(ps_tools PATTERNS \"*.cube\" \"*.CUBE\" \"*.3dl\" \"*.3DL\" "
+                    "\"*.look\" \"*.dll\" \"*.so\")\n"
+                    "install(FILES ps_tools/ps_tools.action DESTINATION ${KDE_INSTALL_DATADIR}/krita/actions)\n"
+                    % marker)
+    print("bundled plugin ps_tools")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--krita", required=True)
@@ -78,6 +104,7 @@ def main():
     added = overlay(src, a.krita)
     register(a.krita, added)
     patch(a.krita, os.path.join(src, "patches"))
+    bundle_plugin(a.repo, a.krita)
     print("source prepared")
 
 

@@ -134,6 +134,16 @@ class Probe(object):
         k = Krita.instance()
         yield 1.0
         RES["engine_level"] = QApplication.instance().property("ps_tools_engine")
+        # the plugin shipped with Krita PS is the one in use (not a copy in
+        # the user's folder) and it is on without being turned on
+        try:
+            import ps_tools, os
+            path = os.path.abspath(ps_tools.__file__)
+            user = os.path.abspath(os.environ.get("APPDATA") or os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~"))
+            check("bundled_plugin", not path.lower().startswith(user.lower()) and not getattr(ps_tools, "USER_COPY", False)
+                  and hasattr(ps_tools, "core"), path=path)
+        except Exception:
+            check("bundled_plugin", False, error=traceback.format_exc())
         self.doc = doc = k.createDocument(W, H, "layers probe", "RGBA", "U8", "", 72.0)
         win = k.activeWindow()
         win.addView(doc)

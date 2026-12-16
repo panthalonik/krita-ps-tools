@@ -129,5 +129,5 @@ jobs:
           $final = "C:\kb\out\Krita-PS-5.3.4.1-build${{ github.run_number }}.zip"
           Move-Item $zip.FullName $final
           $tag = "build-${{ github.run_number }}"
-          $notes = "Krita 5.3.4.1 + PS tools, build ${{ github.run_number }} (commit ${{ github.sha }}).`n`nPobierz Krita-PS-*.zip, rozpakuj i uruchom bin\krita.exe. Szczegóły w README."
-          gh release create $tag $final C:\kb\out\ps_tools_plugin.zip --title "Krita PS build ${{ github.run_number }}" --notes $notes --target ${{ github.sha }}
+          $notes = "Krita 5.3.4.1 + PS tools, build ${{ github.run_number }} (commit ${{ github.sha }}).`n`nJeden plik: pobierz Krita-PS-*.zip, rozpakuj i uruchom bin\krita.exe. Wtyczka ps_tools i model AI są w środku, nic nie trzeba instalować. Szczegóły w README."
+          gh release create $tag $final --title "Krita PS build ${{ github.run_number }}" --notes $notes --target ${{ github.sha }}

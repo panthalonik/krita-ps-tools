@@ -60,10 +60,12 @@ jobs:
           New-Item -ItemType Directory -Force $py, (Join-Path $res 'actions') | Out-Null
           Copy-Item -Recurse .github\probe\layers\layers_probe $py
           Copy-Item .github\probe\layers\layers_probe.desktop $py
-          Copy-Item -Recurse plugin\ps_tools $py
+          # the plugin comes with Krita PS (on without being turned on); an
+          # old copy in the user's folder must not be used instead
+          New-Item -ItemType Directory -Force (Join-Path $py 'ps_tools') | Out-Null
+          Set-Content (Join-Path $py 'ps_tools\__init__.py') 'USER_COPY = True'
           Copy-Item plugin\ps_tools.desktop $py
-          Copy-Item plugin\ps_tools.action (Join-Path $res 'actions')
-          Set-Content (Join-Path $env:LOCALAPPDATA 'kritarc') "[python]`nenable_layers_probe=true`nenable_ps_tools=true`n"
+          Set-Content (Join-Path $env:LOCALAPPDATA 'kritarc') "[python]`nenable_layers_probe=true`n"
           $exe = Get-ChildItem -Recurse C:\probe\k -Filter 'krita.exe' | Select-Object -First 1
           $env:PROBE_OUT = 'C:\probe\layers.json'
           $p = Start-Process $exe.FullName -PassThru -RedirectStandardError C:\probe\krita.err -RedirectStandardOutput C:\probe\krita.out
