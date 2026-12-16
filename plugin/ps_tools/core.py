@@ -293,7 +293,8 @@ def engine_level():
           faster adding of adjustment layers.
     21 = + AI fill at full resolution on the GPU, Object Selection lasso,
           Remove, crop snapping, layer / group shown or hidden at once.
-    22 = + AI fill of big objects without streaks (detail from the photo)."""
+    22 = + AI fill of big objects without streaks (detail from the photo).
+    23 = + Content-Aware Fill / Remove sample Current & Below, on a new layer."""
     try:
         from PyQt5.QtWidgets import QApplication
         v = QApplication.instance().property("ps_tools_engine")

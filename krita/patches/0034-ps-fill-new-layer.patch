@@ -1,0 +1,326 @@
+diff --git a/krita/CMakeLists.txt b/krita/CMakeLists.txt
+index af654d2..0530841 100644
+--- a/krita/CMakeLists.txt
++++ b/krita/CMakeLists.txt
+@@ -127,11 +127,11 @@ endif()
+ # you specify should always be one higher than any version number you see here,
+ # no matter what you're doing. Do not re-use versions.
+ # ps_tools patch (0027): Content-Aware Fill and Select and Mask in the menus
+-set(KRITA5_XMLGUI_VERSION 546)   # 0031: Remove
++set(KRITA5_XMLGUI_VERSION 547)   # 0034: Content-Aware Fill Sample
+ 
+ # After updating the version number properly, put the new hash that the CMake
+ # error lists as the "actual hash" here.
+-set(krita5_xmlgui_hash_expected "252bd2ea9622d53570e60ce5f165264f")
++set(krita5_xmlgui_hash_expected "ed41f6370691163a0d9c7b90219374b8")
+ 
+ # You can stop reading now, the stuff that follows doesn't need to be modified.
+ # ==============================================================================
+diff --git a/krita/krita5.xmlgui b/krita/krita5.xmlgui
+index 8ab95ff..d3c572b 100644
+--- a/krita/krita5.xmlgui
++++ b/krita/krita5.xmlgui
+@@ -68,6 +68,11 @@ xsi:schemaLocation="http://www.kde.org/standards/kxmlgui/1.0  http://www.kde.org
+       <Action name="fill_selection_pattern"/>
+       <Action name="ps_content_aware_fill"/>
+       <Action name="ps_remove_selected"/>
++      <Menu name="ps_fill_sample">
++        <text>Content-Aware Fill Sample</text>
++        <Action name="ps_fill_sample_current"/>
++        <Action name="ps_fill_sample_below"/>
++      </Menu>
+       <Menu name="fill_special">
+         <text>Fill Special</text>
+         <Action name="fill_selection_foreground_color_opacity"/>
+diff --git a/krita/kritamenu.action b/krita/kritamenu.action
+index 289a9d5..439f7f7 100644
+--- a/krita/kritamenu.action
++++ b/krita/kritamenu.action
+@@ -344,6 +344,30 @@
+       <isCheckable>false</isCheckable>
+       <statusTip></statusTip>
+     </Action>
++    <Action name="ps_fill_sample_current">
++      <icon></icon>
++      <text>Current Layer</text>
++      <whatsThis></whatsThis>
++      <toolTip>Content-Aware Fill and Remove sample the current layer only</toolTip>
++      <iconText>Current Layer</iconText>
++      <activationFlags>0</activationFlags>
++      <activationConditions>0</activationConditions>
++      <shortcut></shortcut>
++      <isCheckable>true</isCheckable>
++      <statusTip></statusTip>
++    </Action>
++    <Action name="ps_fill_sample_below">
++      <icon></icon>
++      <text>Current &amp;&amp; Below</text>
++      <whatsThis></whatsThis>
++      <toolTip>Content-Aware Fill and Remove sample the current layer and everything under it</toolTip>
++      <iconText>Current &amp; Below</iconText>
++      <activationFlags>0</activationFlags>
++      <activationConditions>0</activationConditions>
++      <shortcut></shortcut>
++      <isCheckable>true</isCheckable>
++      <statusTip></statusTip>
++    </Action>
+     <Action name="ps_select_and_mask">
+       <icon>selection-mode_mask</icon>
+       <text>Select and Mask...</text>
+diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
+index dad94aa..2687b56 100644
+--- a/libs/ui/KisPsContentAwareFillJob.cpp
++++ b/libs/ui/KisPsContentAwareFillJob.cpp
+@@ -36,6 +36,9 @@
+ #include "kis_processing_applicator.h"
+ #include "kis_command_utils.h"
+ #include "kis_ps_adjustment_inplace.h"
++#include "kis_paint_layer.h"
++#include "kis_node_manager.h"
++#include "commands/kis_image_layer_add_command.h"
+ 
+ namespace KisPsContentAwareFillJob {
+ 
+@@ -104,6 +107,17 @@ bool aiAvailable()
+     return KisPsAiInpaint::available();
+ }
+ 
++Sample fillSample()
++{
++    const int v = KSharedConfig::openConfig()->group("KritaPS").readEntry("contentAwareFillSample", int(CurrentAndBelow));
++    return v == CurrentLayer ? CurrentLayer : CurrentAndBelow;
++}
++
++void setFillSample(Sample sample)
++{
++    KSharedConfig::openConfig()->group("KritaPS").writeEntry("contentAwareFillSample", int(sample));
++}
++
+ bool aiEnabled()
+ {
+     return KSharedConfig::openConfig()->group("KritaPS").readEntry("contentAwareFillAi", true);
+@@ -118,7 +132,9 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+ {
+     KisImageSP image = r.image;
+     KisNodeSP node = r.node;
+-    if (!image || !node || !node->paintDevice() || !r.hole) return false;
++    if (!image || !node || !r.hole) return false;
++    if (!r.newLayer && !node->paintDevice()) return false;
++    if (r.newLayer && !node->parent()) return false;
+     if (s_busy) return false;
+ 
+     const QRect bounds = image->bounds();
+@@ -143,7 +159,9 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+         source = image->projection();
+         break;
+     default:
+-        source = node->paintDevice();
++        // a paint layer's pixels; a group (or another layer) as it looks
++        source = node->inherits("KisPaintLayer") && node->paintDevice() ? node->paintDevice() : node->projection();
++        if (!source) return false;
+     }
+     std::vector<quint8> pixels = toRgba8(source, region);
+ 
+@@ -204,8 +222,10 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+     QPointer<KisViewManager> viewPtr(view);
+     KisNodeWSP weakNode(node);
+     const KUndo2MagicString name = r.name.isEmpty() ? kundo2_i18n("Content-Aware Fill") : r.name;
++    const bool newLayer = r.newLayer;
++    const QString layerName = r.layerName.isEmpty() ? i18n("Content-Aware Fill") : r.layerName;
+     std::thread([viewPtr, weakNode, image, writeThrough, region, pixels = std::move(pixels),
+-                 hole = std::move(hole), w, h, name, done, options] () mutable {
++                 hole = std::move(hole), w, h, name, done, options, newLayer, layerName] () mutable {
+         const std::vector<quint8> original(pixels);
+         const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data(), options);
+         // what the fill changed around the hole too (the AI fill blends into
+@@ -222,11 +242,11 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+         }
+         QMetaObject::invokeMethod(qApp, [viewPtr, weakNode, image, writeThrough, region, ok,
+                                          pixels = std::move(pixels), changed = std::move(changed),
+-                                         ringChanged, name, done] () mutable {
++                                         ringChanged, name, done, newLayer, layerName] () mutable {
+             QApplication::restoreOverrideCursor();
+             s_busy = false;
+             KisNodeSP node = weakNode;
+-            if (!ok || !node || !node->paintDevice()) {
++            if (!ok || !node || (newLayer ? !node->parent() : !node->paintDevice())) {
+                 if (viewPtr) {
+                     viewPtr->showFloatingMessage(i18n("Content-Aware Fill: nothing around the area to fill it with"), QIcon());
+                 }
+@@ -242,11 +262,38 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+                 widened->updateProjection(region);
+                 writeThrough = widened;
+             }
+-            KisPaintDeviceSP device = node->paintDevice();
+-            const KoColorSpace *cs = device->colorSpace();
+             const KoColorSpace *rgba8 = KoColorSpaceRegistry::instance()->rgb8();
+             KisPaintDeviceSP filled = new KisPaintDevice(rgba8);
+             filled->writeBytes(pixels.data(), region);
++
++            if (newLayer) {
++                // a new layer above the node with the filled area only (soft
++                // edges as alpha); the layers stay as they were
++                KisPaintLayerSP layer = new KisPaintLayer(image, image->nextLayerName(layerName),
++                                                          OPACITY_OPAQUE_U8, image->colorSpace());
++                KisPaintDeviceSP device = layer->paintDevice();
++                if (!(*device->colorSpace() == *rgba8)) filled->convertTo(device->colorSpace());
++                {
++                    KisPainter gc(device);
++                    gc.setSelection(writeThrough);
++                    gc.setCompositeOpId(COMPOSITE_COPY);
++                    gc.bitBlt(region.topLeft(), filled, region);
++                    gc.end();
++                }
++                KisProcessingApplicator applicator(image, nullptr, KisProcessingApplicator::NONE,
++                                                   KisImageSignalVector(), name);
++                applicator.applyCommand(new KisImageLayerAddCommand(image, layer, node->parent(), node, true, true),
++                                        KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);
++                applicator.end();
++                if (viewPtr && viewPtr->nodeManager()) {
++                    viewPtr->nodeManager()->slotNonUiActivatedNode(layer);
++                }
++                if (done) done(true);
++                return;
++            }
++
++            KisPaintDeviceSP device = node->paintDevice();
++            const KoColorSpace *cs = device->colorSpace();
+             if (!(*cs == *rgba8)) filled->convertTo(cs);
+ 
+             KisProcessingApplicator applicator(image, node, KisProcessingApplicator::NONE,
+diff --git a/libs/ui/KisPsContentAwareFillJob.h b/libs/ui/KisPsContentAwareFillJob.h
+index e74f9bd..a0a3e51 100644
+--- a/libs/ui/KisPsContentAwareFillJob.h
++++ b/libs/ui/KisPsContentAwareFillJob.h
+@@ -11,6 +11,8 @@
+ 
+ #include <functional>
+ 
++#include <QString>
++
+ #include <kundo2magicstring.h>
+ 
+ #include "kis_types.h"
+@@ -36,8 +38,18 @@ struct Request {
+     KisSelectionSP limit;           // the hole is limited to it (an active selection)
+     Sample sample = CurrentLayer;
+     KUndo2MagicString name;
++    /// ps_tools patch (0034): the result goes on a new paint layer above
++    /// \p node (only the filled area, the rest transparent), \p node is
++    /// left as it is - Content-Aware Fill and Remove
++    bool newLayer = false;
++    QString layerName;              // its name (numbered)
+ };
+ 
++/// ps_tools patch (0034): what Content-Aware Fill and Remove sample
++/// (Current Layer or Current & Below; KritaPS / contentAwareFillSample)
++KRITAUI_EXPORT Sample fillSample();
++KRITAUI_EXPORT void setFillSample(Sample sample);
++
+ /// true while a fill runs (one at a time)
+ KRITAUI_EXPORT bool busy();
+ 
+diff --git a/libs/ui/kis_selection_manager.cc b/libs/ui/kis_selection_manager.cc
+index ef0dfc1..8a3187f 100644
+--- a/libs/ui/kis_selection_manager.cc
++++ b/libs/ui/kis_selection_manager.cc
+@@ -28,6 +28,7 @@
+ #include <QMimeData>
+ 
+ #include <QAction>
++#include <QActionGroup>
+ #include <ktoggleaction.h>
+ #include <klocalizedstring.h>
+ #include <kstandardaction.h>
+@@ -129,6 +130,25 @@ void KisSelectionManager::setup(KisActionManager* actionManager)
+     action = actionManager->createAction("ps_remove_selected");
+     connect(action, SIGNAL(triggered()), this, SLOT(removeSelected()));
+ 
++    // ps_tools patch (0034): what Content-Aware Fill and Remove sample
++    {
++        KisAction *current = actionManager->createAction("ps_fill_sample_current");
++        KisAction *below = actionManager->createAction("ps_fill_sample_below");
++        QActionGroup *group = new QActionGroup(this);
++        group->setExclusive(true);
++        group->addAction(current);
++        group->addAction(below);
++        const bool isBelow = KisPsContentAwareFillJob::fillSample() == KisPsContentAwareFillJob::CurrentAndBelow;
++        current->setChecked(!isBelow);
++        below->setChecked(isBelow);
++        connect(current, &QAction::triggered, [] () {
++            KisPsContentAwareFillJob::setFillSample(KisPsContentAwareFillJob::CurrentLayer);
++        });
++        connect(below, &QAction::triggered, [] () {
++            KisPsContentAwareFillJob::setFillSample(KisPsContentAwareFillJob::CurrentAndBelow);
++        });
++    }
++
+     m_pasteNew = actionManager->createAction("paste_new");
+     connect(m_pasteNew, SIGNAL(triggered()), this, SLOT(pasteNew()));
+ 
+@@ -557,6 +577,16 @@ void KisSelectionManager::clear()
+     factory.run(m_view);
+ }
+ 
++/**
++ * ps_tools patch (0034): the layer Content-Aware Fill and Remove start from -
++ * the active one (a mask: its layer); the new layer goes above it.
++ */
++static KisNodeSP psFillTarget(KisNodeSP node)
++{
++    while (node && !node->inherits("KisLayer")) node = node->parent();
++    return node && node->parent() ? node : KisNodeSP();
++}
++
+ void KisSelectionManager::contentAwareFill()
+ {
+     KisImageSP image = m_view->image();
+@@ -568,18 +598,24 @@ void KisSelectionManager::contentAwareFill()
+         m_view->showFloatingMessage(i18n("Content-Aware Fill: select the area to fill first"), QIcon());
+         return;
+     }
+-    if (!node || !node->inherits("KisPaintLayer") || !node->paintDevice() || !node->isEditable()) {
+-        m_view->showFloatingMessage(i18n("Content-Aware Fill works on an editable paint layer"), QIcon());
++    node = psFillTarget(node);
++    if (!node) {
++        m_view->showFloatingMessage(i18n("Content-Aware Fill: select a layer"), QIcon());
+         return;
+     }
+     if (KisPsContentAwareFillJob::busy()) return;
+ 
++    // ps_tools patch (0034): like Photoshop's "Output To: New Layer" - what
++    // the layer and the ones under it show, filled on a new layer above it
+     KisPsContentAwareFillJob::Request request;
+     request.image = image;
+     request.node = node;
+     request.hole = selection->projection();
+     request.grow = 2;
+     request.writeThrough = selection;           // soft edges of the selection blend
++    request.sample = KisPsContentAwareFillJob::fillSample();
++    request.newLayer = true;
++    request.layerName = i18n("Content-Aware Fill");
+     request.name = kundo2_i18n("Content-Aware Fill");
+     KisPsContentAwareFillJob::start(m_view, request);
+ }
+@@ -600,8 +636,9 @@ void KisSelectionManager::removeSelected()
+         m_view->showFloatingMessage(i18n("Remove: select the object first"), QIcon());
+         return;
+     }
+-    if (!node || !node->inherits("KisPaintLayer") || !node->paintDevice() || !node->isEditable()) {
+-        m_view->showFloatingMessage(i18n("Remove works on an editable paint layer"), QIcon());
++    node = psFillTarget(node);
++    if (!node) {
++        m_view->showFloatingMessage(i18n("Remove: select a layer"), QIcon());
+         return;
+     }
+     if (KisPsContentAwareFillJob::busy()) return;
+@@ -611,6 +648,9 @@ void KisSelectionManager::removeSelected()
+     request.node = node;
+     request.hole = selection->projection();
+     request.grow = 4;
++    request.sample = KisPsContentAwareFillJob::fillSample();
++    request.newLayer = true;                    // ps_tools patch (0034)
++    request.layerName = i18n("Remove");
+     request.name = kundo2_i18n("Remove");
+     QPointer<KisSelectionManager> self(this);
+     KisPsContentAwareFillJob::start(m_view, request, [self] (bool ok) {

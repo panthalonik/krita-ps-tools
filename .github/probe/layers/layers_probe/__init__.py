@@ -167,7 +167,8 @@ class Probe(object):
                   self.c_quick_selection, self.c_select_and_mask, self.c_adjustment_stack_added,
                   self.c_caf_railing, self.c_object_selection_lasso, self.c_remove_selected,
                   self.c_crop_snap, self.c_clarity_dehaze, self.c_group_toggle,
-                  self.c_sampler_below_filters, self.c_sampler_group_mask]
+                  self.c_sampler_below_filters, self.c_sampler_group_mask,
+                  self.c_remove_layers]
         only = os.environ.get("PROBE_ONLY")
         if only:        # (local runs) a comma-separated list of check names
             checks = [c for c in checks if c.__name__[2:] in only.split(",")]
@@ -986,7 +987,8 @@ class Probe(object):
 
     def c_content_aware_fill(self, view):
         """Content-Aware Fill (selection bar / action): a red square on
-        horizontal stripes is replaced by stripes; one undo step"""
+        horizontal stripes is replaced by stripes - on a new layer above
+        (engine 22: the layer stays as it was); one undo step"""
         from krita import Selection
         k = Krita.instance()
         layer = self.doc.createNode("Stripes", "paintlayer")
@@ -1006,20 +1008,26 @@ class Probe(object):
         sel.select(24, 24, 16, 16, 255)
         self.doc.setSelection(sel)
         yield from self.wait_idle()
+        before = names(self.root)
         k.action("ps_content_aware_fill").trigger()
         result = None
         for _ in range(60):
             yield 0.25
-            b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+            r, g, b, a = pixel(self.doc, 32, 32)
             if not (r > 200 and g < 30 and b < 30):
                 result = [r, g, b]
                 break
         yield from self.wait_idle()
+        added = [n for n in names(self.root) if n not in before]
+        new = self.find(added[0]) if len(added) == 1 else None
+        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
+        layer_kept = r > 200 and g < 30 and b < 30
+        outside_clear = new is not None and bytes(new.pixelData(2, 2, 1, 1))[3] == 0
         reds = 0
         stripes_ok = 0
         for y in range(24, 40):
             for x in range(24, 40):
-                b, g, r, a = bytes(layer.pixelData(x, y, 1, 1))[:4]
+                r, g, b, a = pixel(self.doc, x, y)
                 if r > 200 and g < 30 and b < 30:
                     reds += 1
                 expect = (200, 40, 30) if (y // 6) % 2 else (40, 120, 200)
@@ -1028,12 +1036,14 @@ class Probe(object):
         k.action("edit_undo").trigger()
         yield from self.wait_idle()
         yield 0.5
-        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
-        undone = r > 200 and g < 30 and b < 30
+        r, g, b, a = pixel(self.doc, 32, 32)
+        undone = r > 200 and g < 30 and b < 30 and names(self.root) == before
         act("deselect")
         yield from self.wait_idle()
-        check("content_aware_fill", result is not None and reds == 0 and stripes_ok > 200 and undone,
-              centre=result, red_left=reds, stripes_ok=stripes_ok, of=256, undone=undone)
+        check("content_aware_fill", result is not None and reds == 0 and stripes_ok > 200 and undone
+              and layer_kept and outside_clear and bool(added) and added[0].startswith("Content-Aware Fill"),
+              centre=result, red_left=reds, stripes_ok=stripes_ok, of=256, undone=undone,
+              new_layer=added, layer_kept=layer_kept, outside_clear=outside_clear)
 
 
     # ------------------------------------------------- engine 18 (0025)
@@ -1571,11 +1581,13 @@ class Probe(object):
         k.action("ps_content_aware_fill").trigger()
         for _ in range(80):
             yield 0.25
-            b, g, r, a = bytes(layer.pixelData(32, 35, 1, 1))[:4]
+            r, g, b, a = pixel(self.doc, 32, 35)
             if not (r > 200 and g < 30 and b < 30):
                 break
         yield from self.wait_idle()
-        got = bytes(layer.pixelData(0, 0, W, H))
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        got = bytes(self.doc.pixelData(0, 0, W, H))
         bars = hits = 0
         for y in range(24, 47):
             for x in range(27, 38):
@@ -1688,7 +1700,7 @@ class Probe(object):
     def c_remove_selected(self, view):
         """Remove (selection bar): a red disc selected a little too tight on
         stripes is removed with its rim, the stripes go on, one undo step, and
-        nothing is selected afterwards"""
+        nothing is selected afterwards; the result on a new layer (engine 22)"""
         from krita import Selection
         k = Krita.instance()
         layer = self.doc.createNode("Remove", "paintlayer")
@@ -1716,6 +1728,7 @@ class Probe(object):
         sel.setPixelData(bytes(mask), 0, 0, W, H)
         self.doc.setSelection(sel)
         yield from self.wait_idle()
+        before = names(self.root)
         k.action("ps_remove_selected").trigger()
         for _ in range(120):
             yield 0.25
@@ -1723,7 +1736,8 @@ class Probe(object):
                 break
         yield from self.wait_idle()
         yield 0.3
-        got = bytes(layer.pixelData(0, 0, W, H))
+        added = [n for n in names(self.root) if n not in before]
+        got = bytes(self.doc.pixelData(0, 0, W, H))
         reds = rims = ok = total = 0
         for y in range(19, 46):
             for x in range(19, 46):
@@ -1741,11 +1755,13 @@ class Probe(object):
             k.action("edit_undo").trigger()
             yield from self.wait_idle()
             yield 0.3
-        b, g, r, a = bytes(layer.pixelData(32, 32, 1, 1))[:4]
-        undone = r > 235 and g < 20 and b < 20
+        r, g, b, a = pixel(self.doc, 32, 32)
+        undone = r > 235 and g < 20 and b < 20 and names(self.root) == before
         act("deselect")
-        check("remove_selected", undone and reds == 0 and rims <= 2 and ok > 0.8 * total and deselected,
-              red_left=reds, rim_left=rims, stripes_ok=ok, of=total, deselected=deselected, undone_fill=undone)
+        check("remove_selected", undone and reds == 0 and rims <= 2 and ok > 0.8 * total and deselected
+              and len(added) == 1 and added[0].startswith("Remove"),
+              red_left=reds, rim_left=rims, stripes_ok=ok, of=total, deselected=deselected, undone_fill=undone,
+              new_layer=added)
 
 
     def c_crop_snap(self, view):
@@ -2021,6 +2037,60 @@ class Probe(object):
         yield 0.5
         diff = max(abs(a - b) for a, b in zip(got, shown[:3])) if got else 999
         res.update(ok=got is not None and diff <= 2, sampled=got, image=shown, stack=names(group))
+
+    def c_remove_layers(self, view):
+        """Remove over several layers (engine 22): stripes on one layer, a red
+        object on another, an empty layer on top active - the object goes
+        from the image (Current & Below), on a new layer above the empty
+        one; the layers stay as they were"""
+        from krita import Selection
+        k = Krita.instance()
+        bg = self.doc.createNode("Stripes", "paintlayer")
+        self.root.addChildNode(bg, None)
+        data = bytearray(W * H * 4)
+        for y in range(H):
+            for x in range(W):
+                px = (30, 40, 200, 255) if (y // 6) % 2 else (200, 120, 40, 255)
+                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
+        bg.setPixelData(bytes(data), 0, 0, W, H)
+        obj = self.doc.createNode("Object", "paintlayer")
+        self.root.addChildNode(obj, None)
+        obj.setPixelData(bytes(b"\x00\x00\xff\xff" * (14 * 14)), 25, 25, 14, 14)
+        empty = self.doc.createNode("Empty", "paintlayer")
+        self.root.addChildNode(empty, None)
+        self.doc.refreshProjection()
+        yield from self.wait_idle()
+        yield self.activate(empty)
+        sel = Selection()
+        sel.select(24, 24, 16, 16, 255)
+        self.doc.setSelection(sel)
+        yield from self.wait_idle()
+        before = names(self.root)
+        k.action("ps_remove_selected").trigger()
+        for _ in range(120):
+            yield 0.25
+            if self.doc.selection() is None:
+                break
+        yield from self.wait_idle()
+        yield 0.3
+        after = names(self.root)
+        added = [n for n in after if n not in before]
+        reds = ok = 0
+        for y in range(24, 40):
+            for x in range(24, 40):
+                r, g, b, a = pixel(self.doc, x, y)
+                reds += r > 200 and g < 30 and b < 30
+                expect = (200, 40, 30) if (y // 6) % 2 else (40, 120, 200)
+                ok += abs(r - expect[0]) + abs(g - expect[1]) + abs(b - expect[2]) < 80
+        b, g, r, a = bytes(obj.pixelData(32, 32, 1, 1))[:4]
+        object_kept = r > 200 and g < 30 and b < 30
+        empty_kept = bytes(empty.pixelData(32, 32, 1, 1))[3] == 0
+        above_empty = bool(added) and after.index(added[0]) == after.index("Empty") + 1
+        active = self.doc.activeNode().name() if self.doc.activeNode() else None
+        check("remove_layers", reds == 0 and ok > 200 and object_kept and empty_kept and above_empty
+              and active == (added[0] if added else ""),
+              red_left=reds, stripes_ok=ok, of=256, object_kept=object_kept, empty_kept=empty_kept,
+              layers=after, active=active)
 
 class LayersProbeExtension(Extension):
     def setup(self):

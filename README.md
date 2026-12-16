@@ -41,7 +41,10 @@ i Select and Mask. Content-Aware Fill i Spot Healing używają lokalnego modelu
 AI Big-LaMa w pełnej rozdzielczości (ONNX Runtime, na karcie graficznej przez
 DirectML, bez karty na procesorze), z dopasowaniem kolorów i ziarna do
 otoczenia. Przycisk „Remove” na pasku zaznaczenia usuwa zaznaczony obiekt i
-wypełnia miejsce po nim. Crop przyciąga się do krawędzi obrazu i warstw
+wypełnia miejsce po nim. Content-Aware Fill i Remove biorą obraz z aktywnej
+warstwy i wszystkiego pod nią (Edit › Content-Aware Fill Sample: Current Layer
+albo Current & Below) i kładą wynik na nowej warstwie nad aktywną, bez
+scalania i bez zmian w istniejących warstwach. Crop przyciąga się do krawędzi obrazu i warstw
 (najmocniej do prostokątnych wklejonych obrazów; Ctrl wyłącza). Warstwa
 korekcyjna Clarity / Dehaze (Clarity, Dehaze, Texture) liczy się na żywo jak
 Camera Raw, a włączenie/wyłączenie grupy lub warstwy pokazuje się na raz,
