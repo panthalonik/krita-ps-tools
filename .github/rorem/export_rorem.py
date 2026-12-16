@@ -84,34 +84,38 @@ def tiny_pipeline():
 
 
 def real_pipeline(args):
-    """RORem's UNet with the LCM LoRA fused in, the SDXL-inpainting VAE and
-    scheduler; the prompt's embeddings first (the text encoders are let go
-    afterwards: the runner has 16 GB)"""
+    """RORem's UNet (with the LCM LoRA fused in, if given), the SDXL-inpainting
+    VAE, text encoders and scheduler; the prompt's embeddings computed, then
+    the text encoders let go (the runner has 16 GB, and swap)"""
     from diffusers import (AutoencoderKL, LCMScheduler, StableDiffusionXLInpaintPipeline,
                            UNet2DConditionModel)
-    from diffusers import StableDiffusionXLPipeline
-    log("text encoders from", args.base)
-    vae = AutoencoderKL.from_pretrained(args.base, subfolder="vae", torch_dtype=torch.float32)
-    tp = StableDiffusionXLPipeline.from_pretrained(args.base, unet=None, vae=vae,
-                                                   torch_dtype=torch.float32)
-    prompt_embeds, _, pooled, _ = tp.encode_prompt(
-        PROMPT, device="cpu", num_images_per_prompt=1, do_classifier_free_guidance=False)
-    del tp
     import gc
-    gc.collect()
     unet = UNet2DConditionModel.from_pretrained(args.unet, torch_dtype=torch.float32)
     log("RORem UNet", args.unet, sum(p.numel() for p in unet.parameters()) / 1e9, "G params")
+    vae = AutoencoderKL.from_pretrained(args.base, subfolder="vae", torch_dtype=torch.float32)
     pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
-        args.base, unet=unet, vae=vae, text_encoder=None, text_encoder_2=None,
-        tokenizer=None, tokenizer_2=None, torch_dtype=torch.float32)
+        args.base, unet=unet, vae=vae, torch_dtype=torch.float32)
+    prompt_embeds, _, pooled, _ = pipe.encode_prompt(
+        PROMPT, device="cpu", num_images_per_prompt=1, do_classifier_free_guidance=False)
+    pipe.text_encoder = None
+    pipe.text_encoder_2 = None
+    gc.collect()
     if args.scheduler == "lcm":
         pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
     if args.lora:
         log("LCM LoRA", args.lora)
-        pipe.load_lora_weights(args.lora)
+        path, name = args.lora, None
+        if os.path.isfile(path):
+            path, name = os.path.dirname(path), os.path.basename(path)
+        else:
+            files = [f for f in os.listdir(path) if f.endswith(".safetensors")]
+            if len(files) == 1:
+                name = files[0]
+        pipe.load_lora_weights(path, weight_name=name)
         pipe.fuse_lora()
         pipe.unload_lora_weights()
     pipe.register_to_config(requires_aesthetics_score=False)
+    log("scheduler", type(pipe.scheduler).__name__)
     return pipe, prompt_embeds, pooled
 
 
