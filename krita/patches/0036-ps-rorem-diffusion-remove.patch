@@ -1,5 +1,5 @@
 diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
-index 56f9b68..5b8e6db 100644
+index 56f9b68..4240a78 100644
 --- a/libs/image/KisPsAiInpaint.cpp
 +++ b/libs/image/KisPsAiInpaint.cpp
 @@ -11,12 +11,19 @@
@@ -313,7 +313,7 @@ index 56f9b68..5b8e6db 100644
      }
  
      // the area the network sees: the hole and as much around it again
-@@ -329,7 +568,15 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -329,7 +568,17 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      // the network's size: the area itself (rounded to 16) when it fits,
      // else reduced; a fixed-size network: 512 x 512
      int mw = 512, mh = 512;
@@ -321,7 +321,9 @@ index 56f9b68..5b8e6db 100644
 +    if (rorem) {
 +        // RORem: about a megapixel (its training: 512 and 1024 px), sides
 +        // multiples of 64; a small area is enlarged (up to twice)
-+        double s = std::sqrt(double(cw) * ch / (1024.0 * 1024.0));
++        double area = 1024.0 * 1024.0;
++        if (getenv("KRITA_PS_ROREM_PIXELS")) area = atof(getenv("KRITA_PS_ROREM_PIXELS"));    // (tests)
++        double s = std::sqrt(double(cw) * ch / area);
 +        s = std::max(s, 0.5);
 +        mw = std::max(256, int(std::lround(cw / s / 64.0)) * 64);
 +        mh = std::max(256, int(std::lround(ch / s / 64.0)) * 64);
@@ -330,7 +332,7 @@ index 56f9b68..5b8e6db 100644
          // at least 512: the network was trained at 256-512 and makes up
          // things (keeps the removed colours) on small images
          const double longSide = std::max(cw, ch);
-@@ -348,7 +595,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -348,7 +597,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
      const float sx = float(cw) / mw, sy = float(ch) / mh;
      if (scaleOut) *scaleOut = std::max(sx, sy);
@@ -339,7 +341,7 @@ index 56f9b68..5b8e6db 100644
  
      const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
      // the network knows no transparency
-@@ -404,7 +651,24 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -404,7 +653,24 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
  
      std::vector<float> output;
