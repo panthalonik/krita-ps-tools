@@ -130,12 +130,14 @@ def real_pipeline(args):
     from transformers import CLIPTextModel, CLIPTextModelWithProjection
     log("loading", args.model)
     # eager attention: the SDPA one exports to fp16 with mixed types
+    # (the repository has the fp16 weights only: model.fp16.safetensors)
     te = CLIPTextModel.from_pretrained(args.model, subfolder="text_encoder", torch_dtype=torch.float32,
-                                       attn_implementation="eager")
+                                       attn_implementation="eager", variant="fp16")
     te2 = CLIPTextModelWithProjection.from_pretrained(args.model, subfolder="text_encoder_2",
-                                                      torch_dtype=torch.float32, attn_implementation="eager")
+                                                      torch_dtype=torch.float32, attn_implementation="eager",
+                                                      variant="fp16")
     pipe = StableDiffusionXLInpaintPipeline.from_pretrained(args.model, text_encoder=te, text_encoder_2=te2,
-                                                            torch_dtype=torch.float32)
+                                                            torch_dtype=torch.float32, variant="fp16")
     pipe.register_to_config(requires_aesthetics_score=False)
     log("scheduler", type(pipe.scheduler).__name__, dict(pipe.scheduler.config))
     return pipe
