@@ -51,8 +51,71 @@ index 439f7f7..83c672b 100644
      <Action name="ps_fill_sample_current">
        <icon></icon>
        <text>Current Layer</text>
+diff --git a/libs/image/KisContentAwareFill.cpp b/libs/image/KisContentAwareFill.cpp
+index 445cbfa..a3a8872 100644
+--- a/libs/image/KisContentAwareFill.cpp
++++ b/libs/image/KisContentAwareFill.cpp
+@@ -1067,11 +1067,29 @@ bool fill(uint8_t *rgba, int width, int height, const uint8_t *hole,
+     const size_t bytes = size_t(width) * height * 4;
+ 
+     // the neural network when there is one
+-    if (options.useAi && KisPsAiInpaint::available()) {
++    if (options.useAi && (options.generative || KisPsAiInpaint::available())) {
+         std::vector<uint8_t> byAi(rgba, rgba + bytes);
+         if (progress && !progress(5)) return false;
+         double scale = 1.0;
+-        if (KisPsAiInpaint::inpaint(byAi.data(), width, height, hole, options.bgra, &scale)) {
++        bool ok = false;
++        if (options.generative) {
++            // ps_tools patch (0038): Generative Fill - the model's shapes,
++            // the detail from the photo's patches below (as with LaMa);
++            // where it can't run: LaMa
++            std::string error;
++            ok = KisPsAiInpaint::generativeFill(byAi.data(), width, height, hole, options.bgra, options.prompt,
++                                                options.aiSeed, &error, &scale);
++            if (!ok) {
++                if (options.aiError) *options.aiError = error.empty() ? std::string("run") : error;
++                byAi.assign(rgba, rgba + bytes);
++                scale = 1.0;
++            }
++            if (getenv("KRITA_PS_SDXL_NODETAIL")) scale = 1.0;
++        }
++        if (!ok && KisPsAiInpaint::available()) {
++            ok = KisPsAiInpaint::inpaint(byAi.data(), width, height, hole, options.bgra, &scale);
++        }
++        if (ok) {
+             if (scale > 1.5 && !getenv("KRITA_PS_AI_NODETAIL")) {
+                 // ps_tools patch (0033, 0035): the network saw the hole
+                 // reduced (it fills big holes well only so): its result has
+diff --git a/libs/image/KisContentAwareFill.h b/libs/image/KisContentAwareFill.h
+index dbb06ca..f59c87e 100644
+--- a/libs/image/KisContentAwareFill.h
++++ b/libs/image/KisContentAwareFill.h
+@@ -10,6 +10,7 @@
+ 
+ #include <cstdint>
+ #include <functional>
++#include <string>
+ 
+ #include "kritaimage_export.h"
+ 
+@@ -24,6 +25,14 @@ struct Options {
+     bool useOffsets = true;         // ps_tools patch (0028): also the dominant offsets
+     bool useAi = true;              // ps_tools patch (0028): LaMa when available (KisPsAiInpaint)
+     bool bgra = false;              // the channel order (for the network)
++    /// ps_tools patch (0038): Generative Fill - the SDXL model with \p prompt
++    /// (KisPsAiInpaint::generativeFill), the photo's patches giving back
++    /// the detail at full resolution; where it can't run: \p aiError set
++    /// ("missing", "load", ...), filled as without it
++    bool generative = false;
++    std::string prompt;
++    uint32_t aiSeed = 0;
++    std::string *aiError = nullptr;
+ };
+ 
+ /**
 diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
-index a480c2a..0138c2d 100644
+index a480c2a..daedbae 100644
 --- a/libs/image/KisPsAiInpaint.cpp
 +++ b/libs/image/KisPsAiInpaint.cpp
 @@ -7,6 +7,8 @@
@@ -80,7 +143,7 @@ index a480c2a..0138c2d 100644
  
  #ifdef HAVE_ONNXRUNTIME
  // the library is loaded when first needed (no link-time dependency: Krita
-@@ -145,133 +149,354 @@ std::unique_ptr<Ort::Session> createSession(bool gpu)
+@@ -145,133 +149,355 @@ std::unique_ptr<Ort::Session> createSession(bool gpu)
      return createSessionFor(s_modelPath, gpu);
  }
  
@@ -113,6 +176,7 @@ index a480c2a..0138c2d 100644
 +std::string s_sdxlDir;
 +bool s_sdxlFailed = false;
 +std::atomic<int> s_progress {0};
++float s_progressLo = 5.0f, s_progressHi = 96.0f;    // this run's part of it
 +SessionHolder s_unet, s_te1, s_te2, s_encoder, s_decoder;
 +struct SdxlStep { float t, s, a, b; };
 +struct SdxlSchedule { float p = 1.0f, q = 1.0f; std::vector<SdxlStep> steps; };
@@ -522,7 +586,7 @@ index a480c2a..0138c2d 100644
  {
      std::vector<double> sigAll(1000);
      double prod = 1.0;
-@@ -288,20 +513,27 @@ RoremSchedule eulerSchedule(int n, float strength)
+@@ -288,20 +514,27 @@ RoremSchedule eulerSchedule(int n, float strength)
          ts[size_t(k)] = (n - 1 - k) * ratio + 1;
          sig[size_t(k)] = sigAll[size_t(ts[size_t(k)])];
      }
@@ -558,7 +622,7 @@ index a480c2a..0138c2d 100644
  {
      const size_t n = size_t(mw) * mh;
      std::vector<float> x(3 * n), masked(3 * n);
-@@ -309,58 +541,62 @@ bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, i
+@@ -309,58 +542,62 @@ bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, i
          x[i] = image[i] * 2.0f - 1.0f;
          masked[i] = mask[i % n] >= 0.5f ? 0.0f : x[i];
      }
@@ -635,7 +699,7 @@ index a480c2a..0138c2d 100644
 +    std::vector<float> sample(2 * 9 * ln);
 +    int done = 0;
 +    for (const SdxlStep &st : sched.steps) {
-+        s_progress = 5 + 90 * done++ / int(sched.steps.size());
++        s_progress = int(s_progressLo + (s_progressHi - s_progressLo) * 0.95f * float(done++) / float(sched.steps.size()));
 +        for (int b = 0; b < 2; b++) {
 +            float *s = sample.data() + size_t(b) * 9 * ln;
 +            for (size_t i = 0; i < lat.size(); i++) s[i] = lat[i] * st.s;
@@ -656,13 +720,13 @@ index a480c2a..0138c2d 100644
      }
 -    for (float &v : lat) v /= s_roremScaling;
 -    std::vector<float> decoded = runOne(s_decoder.get(), "latents", "image", {lat}, {{1, 4, lh, lw}}, {"latents"}, nullptr);
-+    s_progress = 96;
++    s_progress = int(s_progressLo + (s_progressHi - s_progressLo) * 0.96f);
 +    for (float &v : lat) v /= s_cfg.scaling;
 +    std::vector<float> decoded = run(s_decoder.get(), {{"latents", {1, 4, lh, lw}, &lat}}, {"image"})[0];
      if (decoded.size() != 3 * n) return false;
      output.resize(3 * n);
      for (size_t i = 0; i < 3 * n; i++) output[i] = std::max(0.0f, std::min(255.0f, (decoded[i] + 1.0f) * 127.5f));
-@@ -369,8 +605,11 @@ bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, i
+@@ -369,8 +606,11 @@ bool roremRun(const std::vector<float> &image, const std::vector<float> &mask, i
              std::ofstream o(std::string(dump) + "/" + name, std::ios::binary);
              o.write(reinterpret_cast<const char *>(v.data()), std::streamsize(v.size() * sizeof(float)));
          };
@@ -676,7 +740,7 @@ index a480c2a..0138c2d 100644
          save("dims.f32", dims);
      }
      return true;
-@@ -514,35 +753,52 @@ std::string modelPath()
+@@ -514,35 +754,52 @@ std::string modelPath()
      return s_modelPath;
  }
  
@@ -707,13 +771,11 @@ index a480c2a..0138c2d 100644
 -    s_roremWantedSteps = steps;
 +    s_wantedSteps = std::max(0, std::min(60, steps));
 +    s_wantedGuidance = std::max(0.0f, std::min(20.0f, guidance));
- #else
--    (void)steps;
++#else
 +    (void)steps; (void)guidance;
- #endif
- }
- 
--bool roremAvailable()
++#endif
++}
++
 +void resetProgress()
 +{
 +#ifdef HAVE_ONNXRUNTIME
@@ -725,11 +787,13 @@ index a480c2a..0138c2d 100644
 +{
 +#ifdef HAVE_ONNXRUNTIME
 +    return s_progress;
-+#else
+ #else
+-    (void)steps;
 +    return 0;
-+#endif
-+}
-+
+ #endif
+ }
+ 
+-bool roremAvailable()
 +bool sdxlAvailable()
  {
  #ifdef HAVE_ONNXRUNTIME
@@ -739,7 +803,7 @@ index a480c2a..0138c2d 100644
  #else
      return false;
  #endif
-@@ -559,7 +815,6 @@ bool available()
+@@ -559,7 +816,6 @@ bool available()
  {
  #ifdef HAVE_ONNXRUNTIME
      std::lock_guard<std::mutex> lock(s_mutex);
@@ -747,7 +811,7 @@ index a480c2a..0138c2d 100644
      if (s_failed || s_modelPath.empty()) return false;
      std::ifstream f(s_modelPath, std::ios::binary);
      return bool(f) && loadApi();
-@@ -579,12 +834,13 @@ bool usesGpu()
+@@ -579,12 +835,13 @@ bool usesGpu()
  #endif
  }
  
@@ -766,7 +830,7 @@ index a480c2a..0138c2d 100644
      int x0 = w, y0 = h, x1 = -1, y1 = -1;
      for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
          if (!hole[size_t(y) * w + x]) continue;
-@@ -592,12 +848,17 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -592,12 +849,17 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
      if (x1 < 0) return true;
  
@@ -787,7 +851,7 @@ index a480c2a..0138c2d 100644
              if (!session()) return false;
              anySize = s_anySize; gpu = s_gpu;
              maxSide = anySize ? (gpu ? s_maxGpu : s_maxCpu) : 512;
-@@ -606,7 +867,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -606,7 +868,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
  
      // the area the network sees: the hole and as much around it again
      const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
@@ -796,7 +860,7 @@ index a480c2a..0138c2d 100644
      const int cx0 = std::max(0, x0 - m), cy0 = std::max(0, y0 - m);
      const int cx1 = std::min(w, x1 + 1 + m), cy1 = std::min(h, y1 + 1 + m);
      const int cw = cx1 - cx0, ch = cy1 - cy0;
-@@ -614,16 +875,16 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -614,16 +876,16 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      // the network's size: the area itself (rounded to 16) when it fits,
      // else reduced; a fixed-size network: 512 x 512
      int mw = 512, mh = 512;
@@ -817,7 +881,7 @@ index a480c2a..0138c2d 100644
      } else if (anySize) {
          // at least 512: the network was trained at 256-512 and makes up
          // things (keeps the removed colours) on small images
-@@ -643,7 +904,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -643,7 +905,7 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
      const float sx = float(cw) / mw, sy = float(ch) / mh;
      if (scaleOut) *scaleOut = std::max(sx, sy);
@@ -826,7 +890,7 @@ index a480c2a..0138c2d 100644
  
      const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
      // the network knows no transparency
-@@ -699,23 +960,31 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -699,23 +961,31 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
  
      std::vector<float> output;
@@ -872,7 +936,7 @@ index a480c2a..0138c2d 100644
      } else {
          std::lock_guard<std::mutex> lock(s_mutex);
          Ort::Session *s = session();
-@@ -751,98 +1020,8 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -751,101 +1021,6 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
          else band[i] = 1;
      }
  
@@ -968,15 +1032,241 @@ index a480c2a..0138c2d 100644
 -    }
 -    if (rorem && scaleOut && *scaleOut > 1.0) {
 -        // RORem's own texture, not patches from elsewhere
-+    if (sdxl && scaleOut) {
-+        // the model's own texture, not patches from elsewhere
-         *scaleOut = 1.0;
-     }
- 
-@@ -927,6 +1106,52 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+-        *scaleOut = 1.0;
+-    }
+-
+     // seamless: the colour difference on the band around the repainted
+     // area, spread smoothly over it (so that it meets the photo exactly)
+     std::vector<float> diff(size_t(cw) * ch * 3, 0.0f);
+@@ -927,6 +1102,304 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
          if (d == 0.0f) p[3] = 255;
      }
      return true;
++}
++/// a separable blur (three box blurs: nearly Gaussian, sigma) of planar
++/// channels \p c of \p w x \p h
++std::vector<float> blurPlanes(const std::vector<float> &v, int w, int h, int c, float sigma)
++{
++    std::vector<float> a(v), b(v.size());
++    const int r = std::max(1, int(std::lround(std::sqrt(12.0f * sigma * sigma / 3.0f + 1.0f) / 2.0f)));
++    for (int pass = 0; pass < 3; pass++) {
++        for (int k = 0; k < c; k++) {
++            const float *src = a.data() + size_t(k) * w * h;
++            float *dst = b.data() + size_t(k) * w * h;
++            for (int y = 0; y < h; y++) {
++                const float *row = src + size_t(y) * w;
++                float acc = 0;
++                for (int x = -r; x <= r; x++) acc += row[std::max(0, std::min(w - 1, x))];
++                for (int x = 0; x < w; x++) {
++                    dst[size_t(y) * w + x] = acc / float(2 * r + 1);
++                    acc += row[std::min(w - 1, x + r + 1)] - row[std::max(0, x - r)];
++                }
++            }
++            float *col = a.data() + size_t(k) * w * h;
++            for (int x = 0; x < w; x++) {
++                float acc = 0;
++                for (int y = -r; y <= r; y++) acc += dst[size_t(std::max(0, std::min(h - 1, y))) * w + x];
++                for (int y = 0; y < h; y++) {
++                    col[size_t(y) * w + x] = acc / float(2 * r + 1);
++                    acc += dst[size_t(std::min(h - 1, y + r + 1)) * w + x] - dst[size_t(std::max(0, y - r)) * w + x];
++                }
++            }
++        }
++    }
++    return a;
++}
++
++/// the tiles below: only on request (KRITA_PS_SDXL_REFINE) - tried on
++/// foliage: at strength 0.35 the blur stays (the model takes it as the
++/// picture), at 0.6 a tile without the whole in view gets blobs; the detail
++/// comes from the photo's patches instead (KisContentAwareFill)
++bool refineWanted()
++{
++    return getenv("KRITA_PS_SDXL_REFINE") != nullptr;
++}
++
++/**
++ * ps_tools patch (0038): the detail at full resolution. The model paints at
++ * about a megapixel, so a big area comes out enlarged (soft); here it is
++ * painted again in tiles of 1024 x 1024 at the photo's own resolution, part
++ * way (strength 0.35: the shapes stay, leaves, bark, grain come), each
++ * tile's large forms kept from the first pass (no colour shift, no seams),
++ * the tiles overlapping and faded into each other. More than \p maxTiles
++ * tiles: at a lower resolution. True: refined (false: skipped or failed).
++ */
++bool refineTiles(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, const std::string &prompt,
++                 uint32_t seed, double baseScale, std::string *error)
++{
++    float strength = 0.35f;
++    if (getenv("KRITA_PS_SDXL_REFINE_STRENGTH")) strength = float(atof(getenv("KRITA_PS_SDXL_REFINE_STRENGTH")));
++    int T = 1024, maxTiles = 24;
++    if (getenv("KRITA_PS_SDXL_TILE")) T = std::max(128, atoi(getenv("KRITA_PS_SDXL_TILE")) / 64 * 64);
++    if (getenv("KRITA_PS_SDXL_MAX_TILES")) maxTiles = std::max(1, atoi(getenv("KRITA_PS_SDXL_MAX_TILES")));
++    if (strength <= 0.0f || baseScale < 1.25 || getenv("KRITA_PS_SDXL_NO_REFINE")) return false;
++
++    int x0 = w, y0 = h, x1 = -1, y1 = -1;
++    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
++        if (!hole[size_t(y) * w + x]) continue;
++        x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
++    }
++    if (x1 < 0) return false;
++    // what may change: the hole and the band the first pass faded over
++    const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
++    const float grow = std::max(6.0f, std::min(64.0f, 3.0f + 0.045f * std::max(bw, bh))) + 2.0f * float(baseScale);
++    const int g = int(std::ceil(grow)) + 2;
++    const int rx0 = std::max(0, x0 - g), ry0 = std::max(0, y0 - g);
++    const int rx1 = std::min(w, x1 + 1 + g), ry1 = std::min(h, y1 + 1 + g);
++
++    // the working resolution: full, unless too many tiles
++    const int stride0 = T * 3 / 4;
++    auto tilesFor = [&] (double q) {
++        const double ww = (rx1 - rx0) / q, hh = (ry1 - ry0) / q;
++        const int nx = ww <= T ? 1 : int(std::ceil((ww - T) / stride0)) + 1;
++        const int ny = hh <= T ? 1 : int(std::ceil((hh - T) / stride0)) + 1;
++        return nx * ny;
++    };
++    double q = 1.0;
++    while (tilesFor(q) > maxTiles && q < baseScale) q *= 1.15;
++    if (baseScale / q < 1.25) return false;
++
++    // the working image: the region with context around it (for the tiles
++    // at its edge), at 1/q
++    const int cx0 = std::max(0, rx0 - T / 4), cy0 = std::max(0, ry0 - T / 4);
++    const int cx1 = std::min(w, rx1 + T / 4), cy1 = std::min(h, ry1 + T / 4);
++    const int ww = std::max(1, int(std::lround((cx1 - cx0) / q))), wh = std::max(1, int(std::lround((cy1 - cy0) / q)));
++    const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
++    const size_t wn = size_t(ww) * wh;
++    std::vector<float> work(3 * wn), before;
++    std::vector<float> holeDist;
++    {
++        std::vector<uint8_t> hm(wn, 0);
++        for (int y = 0; y < wh; y++) for (int x = 0; x < ww; x++) {
++            const int xa = cx0 + int(x * q), xb = std::min(cx1, cx0 + std::max(int(x * q) + 1, int(std::ceil((x + 1) * q))));
++            const int ya = cy0 + int(y * q), yb = std::min(cy1, cy0 + std::max(int(y * q) + 1, int(std::ceil((y + 1) * q))));
++            float acc[3] = {0, 0, 0};
++            int n = 0;
++            for (int yy = ya; yy < yb; yy++) for (int xx = xa; xx < xb; xx++) {
++                const uint8_t *p = rgba + (size_t(yy) * w + xx) * 4;
++                acc[0] += p[R]; acc[1] += p[1]; acc[2] += p[B];
++                n++;
++                if (hole[size_t(yy) * w + xx]) hm[size_t(y) * ww + x] = 1;
++            }
++            for (int k = 0; k < 3; k++) work[size_t(k) * wn + size_t(y) * ww + x] = acc[k] / std::max(1, n) / 255.0f;
++        }
++        holeDist = distanceTo(hm, ww, wh);
++    }
++    before = work;
++    const float wgrow = grow / float(q);
++    // the change's weight: full in the hole and half the band, fading out
++    auto weight = [&] (size_t i) {
++        const float d = holeDist[i];
++        return d <= 0.5f * wgrow ? 1.0f : std::max(0.0f, 1.0f - (d - 0.5f * wgrow) / (0.5f * wgrow));
++    };
++
++    // the tiles (multiples of 64, at most the working image)
++    const int tw = std::min(T, std::max(64, ww / 64 * 64)), th = std::min(T, std::max(64, wh / 64 * 64));
++    if (ww < 64 || wh < 64) return false;
++    auto starts = [] (int lo, int hi, int size, int total) {
++        // tiles covering [lo, hi) of [0, total)
++        std::vector<int> v;
++        const int stride = size * 3 / 4;
++        int a = std::max(0, std::min(lo, total - size));
++        while (true) {
++            v.push_back(a);
++            if (a + size >= std::min(total, hi)) break;
++            a = std::min(a + stride, total - size);
++        }
++        return v;
++    };
++    const int lx0 = int((rx0 - cx0) / q), lx1 = int(std::ceil((rx1 - cx0) / q));
++    const int ly0 = int((ry0 - cy0) / q), ly1 = int(std::ceil((ry1 - cy0) / q));
++    std::vector<std::pair<int, int>> tiles;
++    for (int ty : starts(ly0, ly1, th, wh)) for (int tx : starts(lx0, lx1, tw, ww)) {
++        bool any = false;
++        for (int y = ty; y < ty + th && !any; y += 4) for (int x = tx; x < tx + tw; x += 4) {
++            if (weight(size_t(y) * ww + x) > 0.0f) { any = true; break; }
++        }
++        if (any) tiles.push_back({tx, ty});
++    }
++    if (getenv("KRITA_PS_AI_DEBUG")) fprintf(stderr, "ai: refine q=%.2f base=%.2f tiles %zu of %dx%d\n", q, baseScale, tiles.size(), tw, th);
++
++    std::lock_guard<std::mutex> lock(s_mutex);
++    try {
++        if (!sdxlLoad()) return false;
++        const bool remove = prompt.empty();
++        const QString text = QString::fromStdString(prompt).simplified();
++        const Embedding cond = encodePrompt(remove ? s_cfg.removePrompt : text + s_cfg.fillSuffix);
++        const Embedding uncond = encodePrompt(remove ? s_cfg.removeNegative : s_cfg.fillNegative);
++        const float sigma = std::max(2.0f, 0.75f * float(baseScale / q));
++        const float lo = s_progressLo, hi = s_progressHi;
++        const size_t tn = size_t(tw) * th;
++        for (size_t k = 0; k < tiles.size(); k++) {
++            const int tx = tiles[k].first, ty = tiles[k].second;
++            s_progressLo = lo + (hi - lo) * float(k) / float(tiles.size());
++            s_progressHi = lo + (hi - lo) * float(k + 1) / float(tiles.size());
++            std::vector<float> tile(3 * tn), mask(tn), out;
++            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) {
++                const size_t i = size_t(ty + y) * ww + tx + x, j = size_t(y) * tw + x;
++                for (int c = 0; c < 3; c++) tile[size_t(c) * tn + j] = work[size_t(c) * wn + i];
++                mask[j] = weight(i) > 0.0f ? 1.0f : 0.0f;
++            }
++            if (!sdxlRun(tile, mask, tw, th, cond, uncond, strength, false, seed + uint32_t(k) * 7919u, out)) return false;
++            for (float &v : out) v /= 255.0f;
++            // the large forms from the first pass, the detail from this one
++            const std::vector<float> bt = blurPlanes(tile, tw, th, 3, sigma), bo = blurPlanes(out, tw, th, 3, sigma);
++            const int ramp = std::max(8, tw / 8);
++            for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) {
++                const size_t i = size_t(ty + y) * ww + tx + x, j = size_t(y) * tw + x;
++                float wgt = weight(i);
++                if (wgt <= 0.0f) continue;
++                // faded at the tile's edges inside the working image
++                auto edge = [ramp] (int d, bool atBorder) { return atBorder ? 1.0f : std::min(1.0f, (d + 0.5f) / float(ramp)); };
++                wgt *= std::min(std::min(edge(x, tx == 0), edge(tw - 1 - x, tx + tw >= ww)),
++                                std::min(edge(y, ty == 0), edge(th - 1 - y, ty + th >= wh)));
++                for (int c = 0; c < 3; c++) {
++                    const size_t p = size_t(c) * tn + j;
++                    const float v = std::max(0.0f, std::min(1.0f, out[p] + bt[p] - bo[p]));
++                    float &dst = work[size_t(c) * wn + i];
++                    dst = dst * (1.0f - wgt) + v * wgt;
++                }
++            }
++        }
++        s_progressLo = lo; s_progressHi = hi;
++    } catch (const std::exception &e) {
++        fprintf(stderr, "Krita PS: SDXL refine failed: %s\n", e.what());
++        if (error) *error = e.what();
++        sdxlReset();
++        return false;
++    } catch (...) {
++        sdxlReset();
++        return false;
++    }
++
++    // back into the image: the change (at 1/q: enlarged)
++    const int ch3[3] = {R, 1, B};
++    for (int y = cy0; y < cy1; y++) for (int x = cx0; x < cx1; x++) {
++        const float fx = (x - cx0 + 0.5f) / float(q) - 0.5f, fy = (y - cy0 + 0.5f) / float(q) - 0.5f;
++        uint8_t *p = rgba + (size_t(y) * w + x) * 4;
++        for (int c = 0; c < 3; c++) {
++            float delta;
++            if (q > 1.0) {
++                const int xi = std::max(0, std::min(ww - 1, int(std::floor(fx)))), yi = std::max(0, std::min(wh - 1, int(std::floor(fy))));
++                const int xj = std::min(ww - 1, xi + 1), yj = std::min(wh - 1, yi + 1);
++                const float ax = std::max(0.0f, std::min(1.0f, fx - xi)), ay = std::max(0.0f, std::min(1.0f, fy - yi));
++                auto dv = [&] (int xx, int yy) {
++                    const size_t i = size_t(c) * wn + size_t(yy) * ww + xx;
++                    return work[i] - before[i];
++                };
++                delta = (dv(xi, yi) * (1 - ax) + dv(xj, yi) * ax) * (1 - ay) + (dv(xi, yj) * (1 - ax) + dv(xj, yj) * ax) * ay;
++            } else {
++                const size_t i = size_t(c) * wn + size_t(y - cy0) * ww + (x - cx0);
++                delta = work[i] - before[i];
++            }
++            if (delta == 0.0f) continue;
++            p[ch3[c]] = uint8_t(std::max(0.0f, std::min(255.0f, p[ch3[c]] + delta * 255.0f + 0.5f)));
++        }
++    }
++    return true;
 +}
 +} // namespace
 +#endif
@@ -992,8 +1282,17 @@ index a480c2a..0138c2d 100644
 +}
 +
 +bool generativeFill(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, const std::string &prompt,
-+                    uint32_t seed, std::string *error)
++                    uint32_t seed, std::string *error, double *scaleOut)
 +{
++    if (scaleOut) *scaleOut = 1.0;
++    if (const char *fake = getenv("KRITA_PS_SDXL_FAKE")) {
++        // (tests: a result made elsewhere - raw RGBA of the same size - and its scale)
++        std::ifstream in(fake, std::ios::binary);
++        if (in.read(reinterpret_cast<char *>(rgba), std::streamsize(size_t(w) * h * 4))) {
++            if (scaleOut && getenv("KRITA_PS_SDXL_FAKE_SCALE")) *scaleOut = atof(getenv("KRITA_PS_SDXL_FAKE_SCALE"));
++            return true;
++        }
++    }
 +#ifdef HAVE_ONNXRUNTIME
 +    if (prompt.empty()) {
 +        // no prompt: the surroundings continued - LaMa's fill first (the
@@ -1011,14 +1310,32 @@ index a480c2a..0138c2d 100644
 +        if (fillImpl(prefilled.data(), w, h, hole, bgra, nullptr, nullptr, 0, nullptr)) {
 +            float strength = 0.6f;
 +            if (getenv("KRITA_PS_SDXL_REMOVE_STRENGTH")) strength = float(atof(getenv("KRITA_PS_SDXL_REMOVE_STRENGTH")));
-+            if (!fillImpl(prefilled.data(), w, h, hole, bgra, nullptr, &prompt, seed, error, std::max(0.05f, std::min(1.0f, strength)))) {
++            double scale = 1.0;
++            s_progressLo = 3.0f; s_progressHi = refineWanted() ? 40.0f : 96.0f;
++            if (!fillImpl(prefilled.data(), w, h, hole, bgra, &scale, &prompt, seed, error, std::max(0.05f, std::min(1.0f, strength)))) {
++                s_progressLo = 5.0f; s_progressHi = 96.0f;
 +                return false;
 +            }
++            if (refineWanted()) {
++                s_progressLo = 40.0f; s_progressHi = 98.0f;
++                if (refineTiles(prefilled.data(), w, h, hole, bgra, prompt, seed, scale, nullptr)) scale = 1.0;
++            }
++            s_progressLo = 5.0f; s_progressHi = 96.0f;
 +            std::copy(prefilled.begin(), prefilled.end(), rgba);
++            if (scaleOut) *scaleOut = scale;
 +            return true;
 +        }
 +    }
-+    return fillImpl(rgba, w, h, hole, bgra, nullptr, &prompt, seed, error);
++    double scale = 1.0;
++    s_progressLo = 3.0f; s_progressHi = refineWanted() ? 40.0f : 96.0f;
++    const bool ok = fillImpl(rgba, w, h, hole, bgra, &scale, &prompt, seed, error);
++    if (ok && refineWanted()) {
++        s_progressLo = 40.0f; s_progressHi = 98.0f;
++        if (refineTiles(rgba, w, h, hole, bgra, prompt, seed, scale, nullptr)) scale = 1.0;
++    }
++    s_progressLo = 5.0f; s_progressHi = 96.0f;
++    if (ok && scaleOut) *scaleOut = scale;
++    return ok;
 +#else
 +    (void)rgba; (void)w; (void)h; (void)hole; (void)bgra; (void)prompt; (void)seed;
 +    if (error) *error = "missing";
@@ -1027,7 +1344,7 @@ index a480c2a..0138c2d 100644
  }
  
 diff --git a/libs/image/KisPsAiInpaint.h b/libs/image/KisPsAiInpaint.h
-index 0f53f57..39a0969 100644
+index 0f53f57..513c305 100644
 --- a/libs/image/KisPsAiInpaint.h
 +++ b/libs/image/KisPsAiInpaint.h
 @@ -24,15 +24,18 @@ KRITAIMAGE_EXPORT void setModelPath(const std::string &path);
@@ -1057,7 +1374,7 @@ index 0f53f57..39a0969 100644
  
  /// built with ONNX Runtime and the model file is there
  KRITAIMAGE_EXPORT bool available();
-@@ -54,6 +57,15 @@ KRITAIMAGE_EXPORT bool usesGpu();
+@@ -54,6 +57,18 @@ KRITAIMAGE_EXPORT bool usesGpu();
  KRITAIMAGE_EXPORT bool inpaint(uint8_t *rgba, int width, int height, const uint8_t *hole, bool bgra,
                                 double *scale = nullptr);
  
@@ -1066,15 +1383,18 @@ index 0f53f57..39a0969 100644
 + * (English; empty: the surroundings continued, objects removed); \p seed:
 + * the variation. False (\p error: "missing" - not downloaded, "load" - no
 + * graphics card / not enough memory, or the error) if it can't run.
++ * \p scale: how much the model's result was enlarged (the detail comes from
++ * the photo's patches then: KisContentAwareFill)
 + */
 +KRITAIMAGE_EXPORT bool generativeFill(uint8_t *rgba, int width, int height, const uint8_t *hole, bool bgra,
-+                                      const std::string &prompt, uint32_t seed, std::string *error = nullptr);
++                                      const std::string &prompt, uint32_t seed, std::string *error = nullptr,
++                                      double *scale = nullptr);
 +
  } // namespace KisPsAiInpaint
  
  #endif // KIS_PS_AI_INPAINT_H
 diff --git a/libs/ui/KisPsContentAwareFillJob.cpp b/libs/ui/KisPsContentAwareFillJob.cpp
-index 0c246a8..e23ad02 100644
+index 0c246a8..26aa0c0 100644
 --- a/libs/ui/KisPsContentAwareFillJob.cpp
 +++ b/libs/ui/KisPsContentAwareFillJob.cpp
 @@ -13,6 +13,8 @@
@@ -1173,7 +1493,7 @@ index 0c246a8..e23ad02 100644
  
      QPointer<KisViewManager> viewPtr(view);
      KisNodeWSP weakNode(node);
-@@ -244,9 +277,21 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+@@ -244,9 +277,26 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
      const bool newLayer = r.newLayer;
      const QString layerName = r.layerName.isEmpty() ? i18n("Content-Aware Fill") : r.layerName;
      std::thread([viewPtr, weakNode, image, writeThrough, region, pixels = std::move(pixels),
@@ -1181,23 +1501,27 @@ index 0c246a8..e23ad02 100644
 +                 hole = std::move(hole), w, h, name, done, options, newLayer, layerName,
 +                 generative, prompt, seed, progressTimer, fallbackNote] () mutable {
          const std::vector<quint8> original(pixels);
--        const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data(), options);
-+        bool ok = false;
++        // Generative Fill: the model, then the photo's patches for the
++        // detail at full resolution (KisContentAwareFill); LaMa where the
++        // model can't run
++        std::string error;
 +        if (generative) {
-+            std::string error;
-+            ok = KisPsAiInpaint::generativeFill(pixels.data(), w, h, hole.data(), true, prompt, seed, &error);
-+            if (!ok) {
-+                pixels = original;
-+                fallbackNote = error == "missing" ? i18n("Generative Fill: the SDXL model isn't downloaded - filled with Content-Aware Fill instead")
-+                             : error == "load" ? i18n("Generative Fill needs a graphics card (DirectX 12) with enough memory - filled with Content-Aware Fill instead")
-+                             : i18n("Generative Fill failed (%1) - filled with Content-Aware Fill instead", QString::fromStdString(error));
-+            }
++            options.generative = true;
++            options.useAi = true;
++            options.prompt = prompt;
++            options.aiSeed = seed;
++            options.aiError = &error;
 +        }
-+        if (!ok) ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data(), options);
+         const bool ok = KisContentAwareFill::fill(pixels.data(), w, h, hole.data(), options);
++        if (generative && !error.empty()) {
++            fallbackNote = error == "missing" ? i18n("Generative Fill: the SDXL model isn't downloaded - filled with Content-Aware Fill instead")
++                         : error == "load" ? i18n("Generative Fill needs a graphics card (DirectX 12) with enough memory - filled with Content-Aware Fill instead")
++                         : i18n("Generative Fill failed (%1) - filled with Content-Aware Fill instead", QString::fromStdString(error));
++        }
          // what the fill changed around the hole too (the AI fill blends into
          // a ring around it): it goes in as well (ps_tools patch 0030)
          std::vector<quint8> changed(size_t(w) * h, 0);
-@@ -261,9 +306,12 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
+@@ -261,9 +311,12 @@ bool start(KisViewManager *view, const Request &r, std::function<void(bool)> don
          }
          QMetaObject::invokeMethod(qApp, [viewPtr, weakNode, image, writeThrough, region, ok,
                                           pixels = std::move(pixels), changed = std::move(changed),

@@ -44,7 +44,10 @@ otoczenia. Przycisk „Remove” na pasku zaznaczenia usuwa zaznaczony obiekt i
 wypełnia miejsce po nim. Generative Fill (Edit › Generative Fill… i przycisk na
 pasku zaznaczenia) maluje zaznaczenie według opisu po angielsku (pusty opis:
 dokończenie otoczenia) modelem SDXL (RealVisXL V4.0 inpainting, CreativeML
-Open RAIL++-M) na karcie graficznej, z postępem w procentach; ok. 7 GB pobiera
+Open RAIL++-M) na karcie graficznej, z postępem w procentach (model maluje
+w ok. 1 MP; przy dużym obszarze ostry detal w pełnej rozdzielczości
+dokładają łatki z samego zdjęcia, prowadzone kształtami z modelu - jak przy
+Content-Aware Fill); ok. 7 GB pobiera
 się raz, przy pierwszym uruchomieniu Kriti (okno z postępem). Każde kolejne
 użycie daje inny wariant. Bez karty graficznej (albo bez pobranego modelu)
 zaznaczenie wypełnia Content-Aware Fill. Content-Aware Fill i Remove biorą obraz z aktywnej
