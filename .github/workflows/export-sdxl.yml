@@ -1,0 +1,89 @@
+# Krita PS: an SDXL inpainting model (RealVisXL V4.0 inpainting, Open
+# RAIL++-M) as ONNX for Krita's Generative Fill / Content-Aware Fill /
+# Remove. Exported once, published as the assets of the release
+# "sdxl-inpaint-onnx-1" (Krita downloads them the first time it starts:
+# plugin/ps_tools/ai_models.py). The UNet's weights (5 GB) go up in parts
+# under 2 GB.
+name: Export SDXL inpainting
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/ai-fill]
+    paths: [".github/sdxl/**", ".github/workflows/export-sdxl.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      TAG: sdxl-inpaint-onnx-1
+      HF_HOME: /mnt/hf
+      OUT: /mnt/sdxl
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Already published?
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q '^sdxl.json$'; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"; echo "already published"
+          fi
+
+      - name: Room (disk, swap)
+        if: steps.have.outputs.skip != '1'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo mkdir -p /mnt/hf /mnt/sdxl /mnt/src && sudo chown -R $USER /mnt/hf /mnt/sdxl /mnt/src
+          sudo fallocate -l 32G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile
+          df -h / /mnt; free -g
+
+      - uses: actions/setup-python@v5
+        if: steps.have.outputs.skip != '1'
+        with:
+          python-version: "3.11"
+
+      - name: Python packages
+        if: steps.have.outputs.skip != '1'
+        run: |
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install diffusers==0.31.0 transformers==4.46.3 peft==0.13.2 accelerate==1.1.1 \
+            safetensors huggingface_hub onnx==1.17.0 onnxruntime==1.20.1 gdown pillow numpy==1.26.4
+
+      - name: Export
+        if: steps.have.outputs.skip != '1'
+        run: |
+          cd /mnt/src && git clone --depth 1 https://github.com/leeruibin/RORem.git && cd -
+          python .github/sdxl/export_sdxl.py --out "$OUT" \
+            --image /mnt/src/RORem/validation_data/1.jpg --mask /mnt/src/RORem/validation_data/mask_1.png --res 512
+          ls -la "$OUT"
+
+      - name: Checks (images)
+        if: steps.have.outputs.skip != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdxl-checks
+          path: |
+            /mnt/sdxl/check_*.png
+            /mnt/sdxl/sdxl.json
+
+      - name: Publish
+        if: steps.have.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$OUT"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --prerelease \
+            --title "AI model: SDXL inpainting (RealVisXL V4.0, ONNX) for Krita PS" \
+            --notes "RealVisXL V4.0 inpainting (https://huggingface.co/OzzyGT/RealVisXL_V4.0_inpainting; SDXL, CreativeML Open RAIL++-M) with the sdxl-vae-fp16-fix VAE (MIT), as ONNX (fp16) for the Generative Fill / Content-Aware Fill / Remove of Krita PS. Krita downloads these files by itself the first time it starts." \
+            --target "${GITHUB_SHA}"
+          gh release upload "$TAG" sdxl_unet.onnx sdxl_unet.onnx.data.part* sdxl_text_encoder.onnx sdxl_text_encoder_2.onnx \
+            sdxl_vae_encoder.onnx sdxl_vae_decoder.onnx vocab.json merges.txt --clobber
+          gh release upload "$TAG" sdxl.json --clobber
