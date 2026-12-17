@@ -132,13 +132,7 @@ K_PLUGIN_FACTORY_WITH_JSON(KritaPsFiltersFactory, "kritapsfilters.json", registe
 ///  24 = the AI fill's detail from patches found coarse to fine (sharp
 ///       texture on big areas: carpet, grass), guided by the network's
 ///       edges (0035)
-///  25 = (RORem for Content-Aware Fill / Remove - replaced by 26) (0036)
-///  26 = Generative Fill (action ps_generative_fill, the selection bar): an
-///       SDXL inpainting model (RealVisXL V4.0) with a prompt on the
-///       graphics card, the result on a new layer; downloaded the first time
-///       Krita starts (plugin: ai_models.py); Content-Aware Fill and Remove
-///       LaMa again (fast) (0038)
-static const int PS_TOOLS_ENGINE_LEVEL = 26;
+static const int PS_TOOLS_ENGINE_LEVEL = 24;
 
 namespace {
 void watchCameraRawGpuSetting();

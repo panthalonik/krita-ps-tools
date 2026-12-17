@@ -457,11 +457,10 @@ class PSToolsExtension(Extension):
         QApplication.instance().aboutToQuit.connect(self._shutdown)
 
     def setup(self):
-        # the AI model of Generative Fill (SDXL): downloaded the first
-        # time (a window with the progress; Krita starts when it is done)
+        # the AI models earlier versions downloaded (RORem, SDXL): removed
         try:
             from . import ai_models
-            ai_models.ensure()
+            ai_models.remove_old()
         except Exception:
             import traceback
             traceback.print_exc()

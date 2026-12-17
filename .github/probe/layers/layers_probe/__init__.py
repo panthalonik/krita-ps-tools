@@ -168,7 +168,7 @@ class Probe(object):
                   self.c_caf_railing, self.c_object_selection_lasso, self.c_remove_selected,
                   self.c_crop_snap, self.c_clarity_dehaze, self.c_group_toggle,
                   self.c_sampler_below_filters, self.c_sampler_group_mask,
-                  self.c_remove_layers, self.c_generative_fill]
+                  self.c_remove_layers]
         only = os.environ.get("PROBE_ONLY")
         if only:        # (local runs) a comma-separated list of check names
             checks = [c for c in checks if c.__name__[2:] in only.split(",")]
@@ -2091,56 +2091,6 @@ class Probe(object):
               and active == (added[0] if added else ""),
               red_left=reds, stripes_ok=ok, of=256, object_kept=object_kept, empty_kept=empty_kept,
               layers=after, active=active)
-
-    def c_generative_fill(self, view):
-        """Generative Fill (engine 26): a prompt (here without the dialog),
-        the result on a new layer named after it above the active one; where
-        the SDXL model isn't there (the CI), Content-Aware Fill fills"""
-        from krita import Selection
-        k = Krita.instance()
-        bg = self.doc.createNode("Stripes", "paintlayer")
-        self.root.addChildNode(bg, None)
-        data = bytearray(W * H * 4)
-        for y in range(H):
-            for x in range(W):
-                px = (30, 40, 200, 255) if (y // 6) % 2 else (200, 120, 40, 255)
-                data[(y * W + x) * 4:(y * W + x) * 4 + 4] = bytes(px)
-        bg.setPixelData(bytes(data), 0, 0, W, H)
-        bg.setPixelData(bytes(b"\x00\x00\xff\xff" * (14 * 14)), 25, 25, 14, 14)
-        self.doc.refreshProjection()
-        yield from self.wait_idle()
-        yield self.activate(bg)
-        sel = Selection()
-        sel.select(24, 24, 16, 16, 255)
-        self.doc.setSelection(sel)
-        yield from self.wait_idle()
-        before = names(self.root)
-        action = k.action("ps_generative_fill")
-        action.setProperty("ps_prompt", "blue and orange stripes")
-        try:
-            action.trigger()
-            for _ in range(240):
-                yield 0.25
-                if len(names(self.root)) > len(before):
-                    break
-        finally:
-            action.setProperty("ps_prompt", None)
-        yield from self.wait_idle()
-        yield 0.3
-        after = names(self.root)
-        added = [n for n in after if n not in before]
-        reds = 0
-        for y in range(24, 40):
-            for x in range(24, 40):
-                r, g, b, a = pixel(self.doc, x, y)
-                reds += r > 200 and g < 30 and b < 30
-        b, g, r, a = bytes(bg.pixelData(32, 32, 1, 1))[:4]
-        kept = r > 200 and g < 30 and b < 30
-        check("generative_fill", reds == 0 and kept and len(added) == 1
-              and added[0].startswith("blue and orange stripes")
-              and after.index(added[0]) == after.index("Stripes") + 1,
-              red_left=reds, layer_kept=kept, layers=after)
-
 
 class LayersProbeExtension(Extension):
     def setup(self):
