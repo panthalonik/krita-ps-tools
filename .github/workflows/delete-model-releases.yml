@@ -1,0 +1,20 @@
+# One-off (the user asked for it): removes the releases with the AI models
+# that were taken out (RORem, SDXL); this file is deleted after the run.
+name: Delete model releases
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  delete:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Delete
+        run: |
+          for t in rorem-onnx-1 sdxl-inpaint-onnx-1; do
+            gh release delete "$t" --yes --cleanup-tag || echo "no $t"
+          done
+          gh release list -L 50
