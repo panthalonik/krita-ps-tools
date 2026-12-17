@@ -41,11 +41,13 @@ i Select and Mask. Content-Aware Fill i Spot Healing używają lokalnego modelu
 AI Big-LaMa w pełnej rozdzielczości (ONNX Runtime, na karcie graficznej przez
 DirectML, bez karty na procesorze), z dopasowaniem kolorów i ziarna do
 otoczenia. Przycisk „Remove” na pasku zaznaczenia usuwa zaznaczony obiekt i
-wypełnia miejsce po nim. Na karcie graficznej Content-Aware Fill i Remove używają modelu dyfuzyjnego
-RORem (SDXL-inpainting wytrenowany do usuwania obiektów, Apache-2.0), który
-dorysowuje gałęzie, liście i fakturę jak Generative Fill; ok. 5,3 GB pobiera
-się raz, przy pierwszym uruchomieniu Kriti (okno z postępem). Bez karty
-graficznej działa LaMa. Content-Aware Fill i Remove biorą obraz z aktywnej
+wypełnia miejsce po nim. Generative Fill (Edit › Generative Fill… i przycisk na
+pasku zaznaczenia) maluje zaznaczenie według opisu po angielsku (pusty opis:
+dokończenie otoczenia) modelem SDXL (RealVisXL V4.0 inpainting, CreativeML
+Open RAIL++-M) na karcie graficznej, z postępem w procentach; ok. 7 GB pobiera
+się raz, przy pierwszym uruchomieniu Kriti (okno z postępem). Każde kolejne
+użycie daje inny wariant. Bez karty graficznej (albo bez pobranego modelu)
+zaznaczenie wypełnia Content-Aware Fill. Content-Aware Fill i Remove biorą obraz z aktywnej
 warstwy i wszystkiego pod nią (Edit › Content-Aware Fill Sample: Current Layer
 albo Current & Below) i kładą wynik na nowej warstwie nad aktywną, bez
 scalania i bez zmian w istniejących warstwach. Crop przyciąga się do krawędzi obrazu i warstw

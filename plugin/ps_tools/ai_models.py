@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Krita PS: the AI model for Content-Aware Fill / Remove (RORem, ~5.3 GB) is
-not in the package (GitHub: files under 2 GB); Krita downloads it the first
-time it starts - a window with the progress, Krita goes on when it is done.
+Krita PS: the AI model of Generative Fill (SDXL inpainting - RealVisXL V4.0,
+~7 GB) is not in the package (GitHub: files under 2 GB); Krita downloads it
+the first time it starts - a window with the progress, Krita goes on when it
+is done. (Content-Aware Fill and Remove use LaMa, in the package.)
 
-Where it goes: the installation's share/krita/ps_models/rorem when that can
-be written to, else the user's data folder (…/krita/ps_models/rorem) - the
+Where it goes: the installation's share/krita/ps_models/sdxl when that can
+be written to, else the user's data folder (…/krita/ps_models/sdxl) - the
 places KisPsContentAwareFillJob looks in. Interrupted downloads go on where
 they stopped; every file is checked (SHA-256) before it is used.
 
 KRITA_PS_NO_MODEL_DOWNLOAD=1: never asks (tests); KRITA_PS_MODEL_URL: another
-place to download from (a folder with rorem.json and the files).
+place to download from (a folder with sdxl.json and the files).
 """
 
 import hashlib
@@ -25,8 +26,10 @@ from PyQt5.QtCore import QCoreApplication, QStandardPaths, Qt, QTimer
 from PyQt5.QtWidgets import (QApplication, QDialog, QHBoxLayout, QLabel, QProgressBar,
                              QPushButton, QVBoxLayout)
 
-RELEASE = "https://github.com/panthalonik/krita-ps-tools/releases/download/rorem-onnx-1"
-SUBDIR = "rorem"
+RELEASE = "https://github.com/panthalonik/krita-ps-tools/releases/download/sdxl-inpaint-onnx-1"
+SUBDIR = "sdxl"
+MANIFEST = "sdxl.json"
+OLD_SUBDIRS = ("rorem",)        # earlier models (RORem): removed
 CHUNK = 256 << 10
 
 
@@ -42,10 +45,10 @@ def candidate_dirs():
 
 
 def installed_dir():
-    """the folder with a complete model (its rorem.json and the files of the sizes in it)"""
+    """the folder with a complete model (its manifest and the files of the sizes in it)"""
     for d in candidate_dirs():
         try:
-            with open(os.path.join(d, "rorem.json"), "r") as f:
+            with open(os.path.join(d, MANIFEST), "r") as f:
                 m = json.load(f)
             if all(os.path.getsize(os.path.join(d, e["name"])) == e["size"] for e in m["files"]):
                 return d
@@ -79,7 +82,7 @@ def _open(url, start=0, timeout=30):
 
 
 def fetch_manifest(timeout=8):
-    with _open(base_url() + "/rorem.json", timeout=timeout) as r:
+    with _open(base_url() + "/" + MANIFEST, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -123,7 +126,7 @@ class Downloader(object):
                 yield
             if self.cancel:
                 return
-        with open(os.path.join(self.folder, "rorem.json"), "w") as f:
+        with open(os.path.join(self.folder, MANIFEST), "w") as f:
             json.dump(self.manifest, f, indent=1)
         self.finished_ok = True
 
@@ -198,8 +201,8 @@ class DownloadDialog(QDialog):
         self.manifest = manifest
         self.folder = folder
         lay = QVBoxLayout(self)
-        intro = QLabel(u"Krita pobiera model AI do Content-Aware Fill i Remove "
-                       u"(RORem, %s, jednorazowo). Gdy skończy, Krita się uruchomi."
+        intro = QLabel(u"Krita pobiera model AI do Generative Fill "
+                       u"(SDXL, %s, jednorazowo). Gdy skończy, Krita się uruchomi."
                        % _gb(sum(e["size"] for e in manifest["files"])))
         intro.setWordWrap(True)
         lay.addWidget(intro)
@@ -277,10 +280,24 @@ class DownloadDialog(QDialog):
         super(DownloadDialog, self).closeEvent(event)
 
 
+def remove_old():
+    """the folders of earlier models (RORem, 5 GB) - not used any more"""
+    for d in candidate_dirs():
+        base = os.path.dirname(d)
+        for old in OLD_SUBDIRS:
+            p = os.path.join(base, old)
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+
+
 def ensure(parent=None):
     """at Krita's start: download the model if it is not there yet"""
     if os.environ.get("KRITA_PS_NO_MODEL_DOWNLOAD") or os.environ.get("PROBE_OUT"):
         return
+    try:
+        remove_old()
+    except Exception:
+        pass
     try:
         from krita import Krita
         if Krita.instance().readSetting("KritaPS", "aiModelDownload", "ask") == "never":
