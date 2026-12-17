@@ -52,7 +52,7 @@ index 439f7f7..83c672b 100644
        <icon></icon>
        <text>Current Layer</text>
 diff --git a/libs/image/KisPsAiInpaint.cpp b/libs/image/KisPsAiInpaint.cpp
-index a480c2a..5efd53e 100644
+index a480c2a..0138c2d 100644
 --- a/libs/image/KisPsAiInpaint.cpp
 +++ b/libs/image/KisPsAiInpaint.cpp
 @@ -7,6 +7,8 @@
@@ -707,11 +707,13 @@ index a480c2a..5efd53e 100644
 -    s_roremWantedSteps = steps;
 +    s_wantedSteps = std::max(0, std::min(60, steps));
 +    s_wantedGuidance = std::max(0.0f, std::min(20.0f, guidance));
-+#else
+ #else
+-    (void)steps;
 +    (void)steps; (void)guidance;
-+#endif
-+}
-+
+ #endif
+ }
+ 
+-bool roremAvailable()
 +void resetProgress()
 +{
 +#ifdef HAVE_ONNXRUNTIME
@@ -723,13 +725,11 @@ index a480c2a..5efd53e 100644
 +{
 +#ifdef HAVE_ONNXRUNTIME
 +    return s_progress;
- #else
--    (void)steps;
++#else
 +    return 0;
- #endif
- }
- 
--bool roremAvailable()
++#endif
++}
++
 +bool sdxlAvailable()
  {
  #ifdef HAVE_ONNXRUNTIME
@@ -757,7 +757,7 @@ index a480c2a..5efd53e 100644
 +/// LaMa (\p prompt null) or SDXL (Generative Fill: \p prompt, empty: the
 +/// surroundings continued)
 +bool fillImpl(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double *scaleOut,
-+              const std::string *prompt, uint32_t seed, std::string *error)
++              const std::string *prompt, uint32_t seed, std::string *error, float strength = 0.0f)
  {
 -#ifndef HAVE_ONNXRUNTIME
 -    (void)rgba; (void)w; (void)h; (void)hole; (void)bgra; (void)scaleOut;
@@ -826,7 +826,7 @@ index a480c2a..5efd53e 100644
  
      const int R = bgra ? 2 : 0, B = bgra ? 0 : 2;
      // the network knows no transparency
-@@ -699,23 +960,28 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -699,23 +960,31 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
      }
  
      std::vector<float> output;
@@ -852,7 +852,10 @@ index a480c2a..5efd53e 100644
 +                const QString text = QString::fromStdString(*prompt).simplified();
 +                const Embedding cond = encodePrompt(remove ? s_cfg.removePrompt : text + s_cfg.fillSuffix);
 +                const Embedding uncond = encodePrompt(remove ? s_cfg.removeNegative : s_cfg.fillNegative);
-+                ok = sdxlRun(image, mask, mw, mh, cond, uncond, s_cfg.strength, remove, seed, output);
++                // strength given: from the image as it is (prefilled), else
++                // removing - from the image without the area
++                ok = sdxlRun(image, mask, mw, mh, cond, uncond, strength > 0.0f ? strength : s_cfg.strength,
++                             remove && strength <= 0.0f, seed, output);
              }
 +        } catch (const std::exception &e) {
 +            fprintf(stderr, "Krita PS: SDXL failed: %s\n", e.what());
@@ -869,7 +872,7 @@ index a480c2a..5efd53e 100644
      } else {
          std::lock_guard<std::mutex> lock(s_mutex);
          Ort::Session *s = session();
-@@ -751,98 +1017,8 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -751,98 +1020,8 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
          else band[i] = 1;
      }
  
@@ -970,7 +973,7 @@ index a480c2a..5efd53e 100644
          *scaleOut = 1.0;
      }
  
-@@ -927,6 +1103,29 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
+@@ -927,6 +1106,52 @@ bool inpaint(uint8_t *rgba, int w, int h, const uint8_t *hole, bool bgra, double
          if (d == 0.0f) p[3] = 255;
      }
      return true;
@@ -992,6 +995,29 @@ index a480c2a..5efd53e 100644
 +                    uint32_t seed, std::string *error)
 +{
 +#ifdef HAVE_ONNXRUNTIME
++    if (prompt.empty()) {
++        // no prompt: the surroundings continued - LaMa's fill first (the
++        // structure: what goes on behind the object), then the diffusion
++        // redraws it part way (branches, leaves, texture: like Photoshop)
++        // (tried: SDXL from the empty area - fog, flat walls)
++        {
++            std::lock_guard<std::mutex> lock(s_mutex);
++            if (!sdxlLoad()) {
++                if (error) *error = s_sdxlFailed && sdxlFiles(s_sdxlDir) ? "load" : "missing";
++                return false;
++            }
++        }
++        std::vector<uint8_t> prefilled(rgba, rgba + size_t(w) * h * 4);
++        if (fillImpl(prefilled.data(), w, h, hole, bgra, nullptr, nullptr, 0, nullptr)) {
++            float strength = 0.6f;
++            if (getenv("KRITA_PS_SDXL_REMOVE_STRENGTH")) strength = float(atof(getenv("KRITA_PS_SDXL_REMOVE_STRENGTH")));
++            if (!fillImpl(prefilled.data(), w, h, hole, bgra, nullptr, &prompt, seed, error, std::max(0.05f, std::min(1.0f, strength)))) {
++                return false;
++            }
++            std::copy(prefilled.begin(), prefilled.end(), rgba);
++            return true;
++        }
++    }
 +    return fillImpl(rgba, w, h, hole, bgra, nullptr, &prompt, seed, error);
 +#else
 +    (void)rgba; (void)w; (void)h; (void)hole; (void)bgra; (void)prompt; (void)seed;
