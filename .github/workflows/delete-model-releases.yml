@@ -3,6 +3,9 @@
 name: Delete model releases
 on:
   workflow_dispatch:
+  push:
+    branches: [perf/ai-fill]
+    paths: [.github/workflows/delete-model-releases.yml]
 permissions:
   contents: write
 jobs:
